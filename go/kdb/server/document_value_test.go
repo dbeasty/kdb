@@ -10,6 +10,7 @@ import (
 	"github.com/limidus/kdb/go/kdb/embed"
 	"github.com/limidus/kdb/go/kdb/schema"
 	"github.com/limidus/kdb/go/kdb/storage"
+	"github.com/limidus/kdb/go/kdb/wire"
 )
 
 const valueNS = "app/data"
@@ -158,5 +159,27 @@ func TestDocumentValueSurvivesReopenAndTruncation(t *testing.T) {
 			commitValueOps(t, rt, document.WriteOp{DocID: a, Patch: `{"n":3}`, Replace: true})
 			wantValue(t, "replace after reopen", readValueDoc(t, rt, a), `{"n":3}`, big)
 		})
+	}
+}
+
+func TestApplyOpValues(t *testing.T) {
+	id := codec.UUID{MSB: 1}
+	tx := document.Transaction{Operations: []document.Op{
+		document.WriteOp{DocID: id, Patch: `{}`, ValueMode: document.ValueSet},
+		document.DeleteOp{DocID: id},
+		document.WriteOp{DocID: id, Patch: `{}`, ValueMode: document.ValueSet, Value: []byte("inline")},
+	}}
+	if err := applyOpValues(&tx, []wire.TxOpValue{{OpIndex: 0, Value: []byte{0, 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	if w := tx.Operations[0].(document.WriteOp); !bytes.Equal(w.Value, []byte{0, 1}) {
+		t.Fatalf("value not applied: %x", w.Value)
+	}
+	for _, bad := range []wire.TxOpValue{{OpIndex: 1}, {OpIndex: 2, Value: []byte{1}}, {OpIndex: 9}, {OpIndex: -1}} {
+		cp := tx
+		cp.Operations = append([]document.Op(nil), tx.Operations...)
+		if err := applyOpValues(&cp, []wire.TxOpValue{bad}); err == nil {
+			t.Fatalf("op value %+v applied", bad)
+		}
 	}
 }

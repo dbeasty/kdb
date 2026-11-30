@@ -20,7 +20,10 @@ type DocumentGetResultMessage struct {
 	Namespace string
 	DocID     string
 	// JSON is nil if the document doesn't exist at CommitHex.
-	JSON      *string
+	JSON *string
+	// Value is the document's value (document.Document.Value), nil for none. Only sent to a
+	// client that agreed WireFeatureDocValues.
+	Value     []byte
 	CommitHex string
 	Error     *string
 	// ErrorCode and RetryAfterMs are additive to Error, exactly as on UpsertResultMessage above
@@ -52,6 +55,11 @@ type UpsertMessage struct {
 	// an older client's upsert is refused while a lease is out rather than quietly allowed
 	// through.
 	SessionID string
+	// Value and ValueMode set or clear the document's value (WireFeatureDocValues): ValueMode
+	// "set" makes Value the value, whole; "clear" removes it; "" keeps the stored one, as every
+	// Upsert that predates values does. The JSON merge is unchanged either way.
+	Value     []byte
+	ValueMode string
 }
 
 func (m UpsertMessage) Header() Header { return m.H }
@@ -79,6 +87,7 @@ type documentGetResultDto struct {
 	Namespace    string     `json:"namespace"`
 	DocID        string     `json:"docId"`
 	JSON         *string    `json:"json,omitempty"`
+	Value        []byte     `json:"value,omitempty"`
 	CommitHex    string     `json:"commitHex"`
 	Error        *string    `json:"error,omitempty"`
 	ErrorCode    *ErrorCode `json:"errorCode,omitempty"`
@@ -90,6 +99,8 @@ type upsertDto struct {
 	DocID     string `json:"docId"`
 	JSON      string `json:"json"`
 	SessionID string `json:"sessionId,omitempty"`
+	Value     []byte `json:"value,omitempty"`
+	ValueMode string `json:"valueMode,omitempty"`
 }
 
 type upsertResultDto struct {
@@ -108,12 +119,13 @@ func encodeDocumentOpMessage(msg Message) (payloadEnvelope, bool, error) {
 		}}, true, nil
 	case DocumentGetResultMessage:
 		return payloadEnvelope{Kind: "documentGetResult", DocumentGetResult: &documentGetResultDto{
-			Namespace: m.Namespace, DocID: m.DocID, JSON: m.JSON, CommitHex: m.CommitHex, Error: m.Error,
+			Namespace: m.Namespace, DocID: m.DocID, JSON: m.JSON, Value: m.Value, CommitHex: m.CommitHex, Error: m.Error,
 			ErrorCode: m.ErrorCode, RetryAfterMs: m.RetryAfterMs,
 		}}, true, nil
 	case UpsertMessage:
 		return payloadEnvelope{Kind: "upsert", Upsert: &upsertDto{
 			Namespace: m.Namespace, DocID: m.DocID, JSON: m.JSON, SessionID: m.SessionID,
+			Value: m.Value, ValueMode: m.ValueMode,
 		}}, true, nil
 	case UpsertResultMessage:
 		return payloadEnvelope{Kind: "upsertResult", UpsertResult: &upsertResultDto{
@@ -139,7 +151,7 @@ func decodeDocumentOpMessage(header Header, env payloadEnvelope) (Message, bool,
 			return nil, true, newDecodeError("missing documentGetResult body")
 		}
 		return DocumentGetResultMessage{
-			H: header, Namespace: d.Namespace, DocID: d.DocID, JSON: d.JSON, CommitHex: d.CommitHex, Error: d.Error,
+			H: header, Namespace: d.Namespace, DocID: d.DocID, JSON: d.JSON, Value: d.Value, CommitHex: d.CommitHex, Error: d.Error,
 			ErrorCode: d.ErrorCode, RetryAfterMs: d.RetryAfterMs,
 		}, true, nil
 	case "upsert":
@@ -149,6 +161,7 @@ func decodeDocumentOpMessage(header Header, env payloadEnvelope) (Message, bool,
 		}
 		return UpsertMessage{
 			H: header, Namespace: d.Namespace, DocID: d.DocID, JSON: d.JSON, SessionID: d.SessionID,
+			Value: d.Value, ValueMode: d.ValueMode,
 		}, true, nil
 	case "upsertResult":
 		d := env.UpsertResult

@@ -59,4 +59,8 @@ const (
 	ErrorCodeNotFound ErrorCode = "NOT_FOUND"
 	// ErrorCodeInternal: unclassified - the fallback when no more specific code applies.
 	ErrorCodeInternal ErrorCode = "INTERNAL"
+	// ErrorCodeValueTooLarge: a write's document value is longer than its namespace allows, or the
+	// namespace takes no values. The write is refused whole - never truncated - and the same
+	// write is refused again.
+	ErrorCodeValueTooLarge ErrorCode = "VALUE_TOO_LARGE"
 )

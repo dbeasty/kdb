@@ -11,7 +11,7 @@ func opToDto(op document.Op) opDto {
 	switch o := op.(type) {
 	case document.WriteOp:
 		id := o.DocID.String()
-		return opDto{Kind: "write", DocID: &id, Patch: &o.Patch, Replace: o.Replace, Value: o.Value, ValueMode: valueModeName(o.ValueMode)}
+		return opDto{Kind: "write", DocID: &id, Patch: &o.Patch, Replace: o.Replace, Value: o.Value, ValueMode: ValueModeName(o.ValueMode)}
 	case document.DeleteOp:
 		id := o.DocID.String()
 		return opDto{Kind: "delete", DocID: &id}
@@ -44,7 +44,7 @@ func opFromDto(d opDto) (document.Op, error) {
 		if err != nil {
 			return nil, err
 		}
-		mode, err := valueModeFromName(d.ValueMode)
+		mode, err := ParseValueMode(d.ValueMode)
 		if err != nil {
 			return nil, err
 		}
@@ -151,8 +151,8 @@ func hintFromDto(d indexHintDto) (IndexHint, error) {
 	}, nil
 }
 
-// valueModeName is a write's ValueMode on the wire: "" (keep), "set" or "clear".
-func valueModeName(m document.ValueMode) string {
+// ValueModeName is a write's ValueMode on the wire: "" (keep), "set" or "clear".
+func ValueModeName(m document.ValueMode) string {
 	switch m {
 	case document.ValueSet:
 		return "set"
@@ -163,9 +163,9 @@ func valueModeName(m document.ValueMode) string {
 	}
 }
 
-// valueModeFromName is valueModeName's strict inverse: a mode this build does not know is an
+// ParseValueMode is ValueModeName's strict inverse: a mode this build does not know is an
 // error, never a silent keep, since a dropped "set" or "clear" would leave the old secret in place.
-func valueModeFromName(s string) (document.ValueMode, error) {
+func ParseValueMode(s string) (document.ValueMode, error) {
 	switch s {
 	case "":
 		return document.ValueKeep, nil

@@ -61,6 +61,12 @@ func appendBinaryBody(b []byte, message Message) ([]byte, bool) {
 		b = appendString(b, 1, m.Namespace)
 		b = appendString(b, 2, m.SessionID)
 		b = appendBytes(b, 3, m.TransactionBytes)
+		for _, v := range m.OpValues {
+			b = appendNested(b, 4, func(b []byte) []byte {
+				b = appendInt(b, 1, int64(v.OpIndex))
+				return appendBytes(b, 2, v.Value)
+			})
+		}
 	case TxRollbackMessage:
 		b = appendString(b, 1, m.Namespace)
 		b = appendString(b, 2, m.SessionID)
@@ -81,11 +87,14 @@ func appendBinaryBody(b []byte, message Message) ([]byte, bool) {
 		b = appendOptString(b, 5, m.Error)
 		b = appendOptErrorCode(b, 6, m.ErrorCode)
 		b = appendOptInt(b, 7, m.RetryAfterMs)
+		b = appendBytes(b, 8, m.Value)
 	case UpsertMessage:
 		b = appendString(b, 1, m.Namespace)
 		b = appendString(b, 2, m.DocID)
 		b = appendString(b, 3, m.JSON)
 		b = appendString(b, 4, m.SessionID)
+		b = appendBytes(b, 5, m.Value)
+		b = appendString(b, 6, m.ValueMode)
 	case UpsertResultMessage:
 		b = appendString(b, 1, m.Namespace)
 		b = appendString(b, 2, m.CommitHex)
@@ -123,12 +132,16 @@ func binarySizeHint(message Message) int {
 		return n
 	case DocumentGetResultMessage:
 		if m.JSON != nil {
-			return fixed + len(*m.JSON)
+			return fixed + len(*m.JSON) + len(m.Value)
 		}
 	case UpsertMessage:
-		return fixed + len(m.JSON)
+		return fixed + len(m.JSON) + len(m.Value)
 	case TxCommitMessage:
-		return fixed + len(m.TransactionBytes)
+		n := fixed + len(m.TransactionBytes)
+		for _, v := range m.OpValues {
+			n += 16 + len(v.Value)
+		}
+		return n
 	case DeltaCommitMessage:
 		n := fixed + len(m.Payload.SchemaDeltaBytes)
 		for _, op := range m.Payload.Operations {
@@ -277,6 +290,21 @@ func decodeBinaryBody(header Header, body []byte) (Message, error) {
 				m.SessionID = r.str(wt)
 			case 3:
 				m.TransactionBytes = cloneBytes(r.bytes(wt))
+			case 4:
+				sub := r.sub(wt)
+				var v TxOpValue
+				for f, wt, ok := sub.next(); ok; f, wt, ok = sub.next() {
+					switch f {
+					case 1:
+						v.OpIndex = int(sub.int(wt))
+					case 2:
+						v.Value = cloneBytes(sub.bytes(wt))
+					default:
+						sub.skip(wt)
+					}
+				}
+				r.adopt(&sub)
+				m.OpValues = append(m.OpValues, v)
 			default:
 				r.skip(wt)
 			}
@@ -345,6 +373,8 @@ func decodeBinaryBody(header Header, body []byte) (Message, error) {
 				m.ErrorCode = r.optErrorCode(wt)
 			case 7:
 				m.RetryAfterMs = r.optInt(wt)
+			case 8:
+				m.Value = cloneBytes(r.bytes(wt))
 			default:
 				r.skip(wt)
 			}
@@ -362,6 +392,10 @@ func decodeBinaryBody(header Header, body []byte) (Message, error) {
 				m.JSON = r.str(wt)
 			case 4:
 				m.SessionID = r.str(wt)
+			case 5:
+				m.Value = cloneBytes(r.bytes(wt))
+			case 6:
+				m.ValueMode = r.str(wt)
 			default:
 				r.skip(wt)
 			}

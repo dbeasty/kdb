@@ -46,6 +46,13 @@ func binaryMessages() []wire.Message {
 		wire.SqlResultMessage{H: h(wire.MsgSqlResult), RowsAffected: -1, RetryAfterMs: intp(-5)},
 		wire.TxCommitMessage{H: h(wire.MsgTxCommit), Namespace: "n", SessionID: "s", TransactionBytes: []byte{0, 1, 2, 255}},
 		wire.TxCommitMessage{H: h(wire.MsgTxCommit)},
+		// Document values (WireFeatureDocValues): raw op values beside the transaction, the get
+		// result's value, Upsert's value and mode.
+		wire.TxCommitMessage{H: h(wire.MsgTxCommit), Namespace: "n", TransactionBytes: []byte("{}"),
+			OpValues: []wire.TxOpValue{{OpIndex: 0, Value: []byte{0, 0xff}}, {OpIndex: 3, Value: []byte{7}}}},
+		wire.DocumentGetResultMessage{H: h(wire.MsgDocumentGetResult), Namespace: "n", DocID: "d", JSON: strp(`{}`), Value: []byte{0, 1, 2}, CommitHex: "bb"},
+		wire.UpsertMessage{H: h(wire.MsgUpsert), Namespace: "n", DocID: "d", JSON: `{}`, Value: []byte{9, 0}, ValueMode: "set"},
+		wire.UpsertMessage{H: h(wire.MsgUpsert), Namespace: "n", DocID: "d", JSON: `{}`, ValueMode: "clear"},
 		wire.TxRollbackMessage{H: h(wire.MsgTxRollback), Namespace: "n", SessionID: "s"},
 		wire.ConflictReportMessage{H: h(wire.MsgConflictReport), Namespace: "n", ReportBytes: []byte(`{"x":1}`), ErrorCode: codep(wire.ErrorCodeConflict), RetryAfterMs: intp(12)},
 		wire.ConflictReportMessage{H: h(wire.MsgConflictReport)},
@@ -168,6 +175,13 @@ func TestBinaryCodecKeepsJSONForMessagesWithoutABinaryForm(t *testing.T) {
 func TestJSONCodecNeverWritesBinary(t *testing.T) {
 	for _, msg := range binaryMessages() {
 		frame, err := wire.NewCodec(wire.EncodingJSON).Encode(msg)
+		if m, ok := msg.(wire.TxCommitMessage); ok && len(m.OpValues) > 0 {
+			// Raw op values are binary-only: a JSON frame would lose them, so it is refused.
+			if err == nil {
+				t.Fatal("a JSON codec encoded TX_COMMIT op values")
+			}
+			continue
+		}
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -1106,7 +1106,7 @@ func (h *sqlWireConnHandler) handleTxCommit(msg wire.TxCommitMessage) wire.Messa
 	if !ok {
 		return sqlResultError(msg.H.CorrelationID, msg.Namespace, msg.SessionID, "unknown session: "+msg.SessionID)
 	}
-	return h.commitSession(msg.H.CorrelationID, msg.Namespace, sess, msg.TransactionBytes)
+	return h.commitSession(msg.H.CorrelationID, msg.Namespace, sess, msg.TransactionBytes, msg.OpValues)
 }
 
 // commitSession commits the session's current transaction: TX_COMMIT, and SQL COMMIT.
@@ -1118,13 +1118,16 @@ func (h *sqlWireConnHandler) handleTxCommit(msg wire.TxCommitMessage) wire.Messa
 //
 // When the transaction also buffered writes in other namespaces (SQL naming another namespace's
 // table), every namespace commits together or none does, through NamespaceSet.CommitAcross.
-func (h *sqlWireConnHandler) commitSession(correlationID int, namespace string, sess *KdbSession, encoded []byte) wire.Message {
+func (h *sqlWireConnHandler) commitSession(correlationID int, namespace string, sess *KdbSession, encoded []byte, opValues []wire.TxOpValue) wire.Message {
 	srv := h.sessionRuntime(sess)
 	var tx *document.Transaction
 	if len(encoded) > 0 {
 		decoded, err := wire.DecodeTransaction(encoded)
 		if err != nil {
 			return sqlResultError(correlationID, namespace, sess.ID.Value, "invalid transactionBytes: "+err.Error())
+		}
+		if err := applyOpValues(&decoded, opValues); err != nil {
+			return sqlResultError(correlationID, namespace, sess.ID.Value, "invalid op values: "+err.Error())
 		}
 		tx = &decoded
 	} else if sess.Pending != nil {
@@ -1297,7 +1300,7 @@ func (h *sqlWireConnHandler) execTransactionControl(msg wire.SqlExecMessage, ses
 	srv := h.sessionRuntime(sess)
 	switch stmt.(type) {
 	case sql.StmtCommit:
-		return h.commitSession(msg.H.CorrelationID, msg.Namespace, sess, nil)
+		return h.commitSession(msg.H.CorrelationID, msg.Namespace, sess, nil, nil)
 	case sql.StmtRollback:
 		return h.rollbackSession(msg.H.CorrelationID, msg.Namespace, msg.SessionID)
 	}
@@ -1441,10 +1444,11 @@ func (h *sqlWireConnHandler) handleDocumentGet(msg wire.DocumentGetMessage) wire
 	if err := rt.AwaitCommit(msg.MinCommit, rt.sessionWait()); err != nil {
 		return documentGetErrorClassified(msg, err)
 	}
-	jsonBody, commitHex, found, err := rt.ReadDocument(msg.Namespace, docID)
+	doc, commitHex, found, err := rt.ReadDocumentFull(msg.Namespace, docID)
 	if err != nil {
 		return documentGetErrorClassified(msg, err)
 	}
+	jsonBody := doc.JSON
 	if adm := rt.admission; adm != nil && found {
 		adm.Costs().ObserveDocSize(msg.Namespace, len(jsonBody))
 		// Actual: the document plus its response copy - the same two terms the estimate models.
@@ -1463,6 +1467,7 @@ func (h *sqlWireConnHandler) handleDocumentGet(msg wire.DocumentGetMessage) wire
 		Namespace: msg.Namespace,
 		DocID:     msg.DocID,
 		JSON:      &jsonBody,
+		Value:     doc.Value,
 		CommitHex: commitHex,
 	}
 }
@@ -1536,7 +1541,11 @@ func (h *sqlWireConnHandler) handleUpsert(msg wire.UpsertMessage) wire.Message {
 	if err := rt.DocumentLocks.AssertUnheldByOthers(msg.Namespace, msg.SessionID, leaseCheck); err != nil {
 		return upsertErrorClassified(msg, err)
 	}
-	commit, err := rt.Upsert(msg.Namespace, docID, msg.JSON, principal)
+	mode, err := wire.ParseValueMode(msg.ValueMode)
+	if err != nil {
+		return upsertError(msg, err.Error())
+	}
+	commit, err := rt.UpsertValue(msg.Namespace, docID, msg.JSON, msg.Value, mode, principal)
 	if err != nil {
 		return upsertErrorClassified(msg, err)
 	}

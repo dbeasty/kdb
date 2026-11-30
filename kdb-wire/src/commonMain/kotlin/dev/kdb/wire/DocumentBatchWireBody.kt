@@ -27,7 +27,18 @@ public data class WireDocumentGetBatchEntry(
     val present: Boolean = false,
     val contentHash: KdbHash? = null,
     val json: String = "",
-)
+    /** The document's value (Go: DocumentGetBatchEntry.Value), null for none. Never printed. */
+    val value: ByteArray? = null,
+) {
+    override fun equals(other: Any?): Boolean =
+        other is WireDocumentGetBatchEntry && id == other.id && present == other.present && contentHash == other.contentHash &&
+            json == other.json && (value ?: ByteArray(0)).contentEquals(other.value ?: ByteArray(0))
+
+    override fun hashCode(): Int = 31 * (31 * id.hashCode() + json.hashCode()) + present.hashCode()
+
+    override fun toString(): String =
+        "WireDocumentGetBatchEntry(id=$id, present=$present, contentHash=$contentHash, json=$json, value=${value?.let { "${it.size} bytes" } ?: "none"})"
+}
 
 /** Whether [type] is one of the always-binary batch-read messages. */
 internal fun documentBatchBinaryForm(type: WireMessageType): Boolean =
@@ -78,8 +89,8 @@ internal fun encodeDocumentBatchBody(w: BinWriter, message: WireMessage): Boolea
                     bool(2, e.present)
                     val h = e.contentHash
                     if (e.present && h != null && !h.bytes.all { it == 0.toByte() }) bytesField(3, h.bytes)
-                    // Field 5 is reserved for the document value.
                     string(4, e.json)
+                    e.value?.let { bytes(5, it) }
                 }
             }
             w.string(4, m.error ?: "")
@@ -127,17 +138,19 @@ internal fun decodeDocumentBatchBody(header: WireHeader, r: BinReader): WireMess
                         var present = false
                         var hash: KdbHash? = null
                         var json = ""
+                        var value: ByteArray? = null
                         e.forEachField { ef, ewt ->
                             when (ef) {
                                 1 -> id = e.uuid16(ewt)
                                 2 -> present = e.long(ewt) != 0L
                                 3 -> hash = e.hash32(ewt)
                                 4 -> json = e.string(ewt)
+                                5 -> value = e.bytes(ewt).takeIf { it.isNotEmpty() }
                                 else -> return@forEachField false
                             }
                             true
                         }
-                        entries.add(WireDocumentGetBatchEntry(id, present, hash, json))
+                        entries.add(WireDocumentGetBatchEntry(id, present, hash, json, value))
                     }
                     4 -> error = r.string(wt)
                     5 -> errorCode = r.string(wt)

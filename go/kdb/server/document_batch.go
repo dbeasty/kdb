@@ -17,6 +17,7 @@ type BatchDocument struct {
 	Present     bool
 	ContentHash codec.Hash
 	JSON        string
+	Value       []byte
 }
 
 // ReadDocumentBatch reads ids against one commit - one HeadCommit, so every entry describes the
@@ -57,7 +58,7 @@ func (s *KdbServerRuntime) ReadDocumentBatch(namespaceID string, ids []codec.UUI
 				} else if body, present, err := s.readThroughBody(id); err != nil {
 					return nil, "", err
 				} else if present {
-					out[i] = s.batchEntry(id, body, true)
+					out[i] = batchEntry(document.Document{ID: id, JSON: body}, true)
 				}
 				continue
 			}
@@ -66,34 +67,38 @@ func (s *KdbServerRuntime) ReadDocumentBatch(namespaceID string, ids []codec.UUI
 		if err != nil {
 			return nil, "", err
 		}
-		var body string
+		var found document.Document
 		present := false
 		if doc != nil {
-			body, present = doc.JSON, !s.isExpiredAtHead(doc.JSON)
-		} else if body, present, err = s.readThroughBody(id); err != nil {
-			return nil, "", err
+			found, present = *doc, !s.isExpiredAtHead(doc.JSON)
+		} else {
+			var body string
+			if body, present, err = s.readThroughBody(id); err != nil {
+				return nil, "", err
+			}
+			found = document.Document{ID: id, JSON: body}
 		}
 		if !present {
 			continue
 		}
 		if !hashesOnly {
-			total += len(body)
+			total += len(found.JSON) + len(found.Value)
 			if maxBytes > 0 && total > maxBytes {
 				return nil, "", &ResourceExhaustedError{
 					Reason: fmt.Sprintf("the first %d of %d documents already exceed %d bytes; ask for fewer ids", i+1, len(ids), maxBytes),
 				}
 			}
 		}
-		out[i] = s.batchEntry(id, body, hashesOnly)
+		out[i] = batchEntry(found, hashesOnly)
 	}
 	return out, head.Hex(), nil
 }
 
-func (s *KdbServerRuntime) batchEntry(id codec.UUID, body string, hashOnly bool) BatchDocument {
+func batchEntry(d document.Document, hashOnly bool) BatchDocument {
 	var h document.ContentHasher
-	e := BatchDocument{Present: true, ContentHash: h.Hash(id, body)}
+	e := BatchDocument{Present: true, ContentHash: h.HashDocument(d)}
 	if !hashOnly {
-		e.JSON = body
+		e.JSON, e.Value = d.JSON, d.Value
 	}
 	return e
 }
@@ -162,8 +167,8 @@ func (h *sqlWireConnHandler) handleDocumentGetBatch(msg wire.DocumentGetBatchMes
 	entries := make([]wire.DocumentGetBatchEntry, len(docs))
 	read := 0
 	for i, d := range docs {
-		entries[i] = wire.DocumentGetBatchEntry{ID: msg.IDs[i], Present: d.Present, ContentHash: d.ContentHash, JSON: d.JSON}
-		read += len(d.JSON)
+		entries[i] = wire.DocumentGetBatchEntry{ID: msg.IDs[i], Present: d.Present, ContentHash: d.ContentHash, JSON: d.JSON, Value: d.Value}
+		read += len(d.JSON) + len(d.Value)
 	}
 	if adm := rt.admission; adm != nil && read > 0 {
 		adm.Costs().ObservePointReadActual(msg.Namespace, estimate, int64(read)*2)

@@ -24,6 +24,12 @@ const (
 	// WireFeatureBinary.
 	WireFeatureDocGetBatch = "doc-get-batch"
 
+	// WireFeatureDocValues: the peer reads and writes document values - Upsert's Value/ValueMode,
+	// DocumentGetResult's and a batch entry's Value, a transaction write's value and valueMode, and
+	// TxCommit's raw OpValues. Only meaningful with WireFeatureBinary. A server acks it whether or
+	// not the namespace has values on; a write of one to a namespace without is refused.
+	WireFeatureDocValues = "doc-values"
+
 	// MaxDocumentGetBatchIDs bounds one batch. More is refused with RESOURCE_EXHAUSTED rather than
 	// served in part.
 	MaxDocumentGetBatchIDs = 256
@@ -53,6 +59,8 @@ type DocumentGetBatchEntry struct {
 	Present     bool
 	ContentHash codec.Hash
 	JSON        string
+	// Value is the document's value (document.Document.Value), nil for none or under HashesOnly.
+	Value []byte
 }
 
 // DocumentGetBatchResultMessage answers DOCUMENT_GET_BATCH (DOCUMENT_GET_BATCH_RESULT 0x59): one
@@ -103,8 +111,8 @@ func appendDocumentBatchBody(b []byte, message Message) ([]byte, bool) {
 				if e.Present {
 					b = appendHash(b, 3, e.ContentHash)
 				}
-				// Field 5 is reserved for the document value.
-				return appendString(b, 4, e.JSON)
+				b = appendString(b, 4, e.JSON)
+				return appendBytes(b, 5, e.Value)
 			})
 		}
 		b = appendErr(b, 4, m.Error, m.ErrorCode)
@@ -155,6 +163,8 @@ func decodeDocumentBatchBody(header Header, r *binReader) (Message, bool) {
 						e.ContentHash = sub.hash(wt)
 					case 4:
 						e.JSON = sub.str(wt)
+					case 5:
+						e.Value = cloneBytes(sub.bytes(wt))
 					default:
 						sub.skip(wt)
 					}

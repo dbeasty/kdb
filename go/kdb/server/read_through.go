@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/limidus/kdb/go/kdb/codec"
+	"github.com/limidus/kdb/go/kdb/document"
 	"github.com/limidus/kdb/go/kdb/peersync"
 )
 
@@ -143,18 +144,25 @@ func (r *ReadThrough) fetchLocked(id codec.UUID, at string) (peersync.ProvenDoc,
 // projection is at. Internal callers - which must see only what the projection holds - use
 // GetDocument.
 func (s *KdbServerRuntime) ReadDocument(namespaceID string, docID codec.UUID) (string, string, bool, error) {
-	body, commitHex, found, err := s.GetDocument(namespaceID, docID)
+	doc, commitHex, found, err := s.ReadDocumentFull(namespaceID, docID)
+	return doc.JSON, commitHex, found, err
+}
+
+// ReadDocumentFull is ReadDocument returning the whole document, its value included. A document
+// read through from a projection's source has none: peer sync does not carry values.
+func (s *KdbServerRuntime) ReadDocumentFull(namespaceID string, docID codec.UUID) (document.Document, string, bool, error) {
+	doc, commitHex, found, err := s.GetDocumentFull(namespaceID, docID)
 	if err != nil || found || s.ReadThrough == nil {
-		return body, commitHex, found, err
+		return doc, commitHex, found, err
 	}
 	at, err := s.ProjectionTarget().LastSource()
 	if err != nil || at == "" {
 		// Not yet synced once: there is no source commit to read consistently at.
-		return "", commitHex, false, err
+		return document.Document{}, commitHex, false, err
 	}
 	body, present, err := s.ReadThrough.Get(docID, at)
 	if err != nil {
-		return "", commitHex, false, err
+		return document.Document{}, commitHex, false, err
 	}
-	return body, commitHex, present, nil
+	return document.Document{ID: docID, JSON: body}, commitHex, present, nil
 }

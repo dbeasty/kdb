@@ -248,3 +248,40 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
 
   passwordjar runs a single node, so that's enough for now. Carrying values through snapshot and
   fetch is a later item.
+
+## Item 1 as built (part 2: wire, server, client)
+
+- **Wire feature.** `doc-values` (`wire.WireFeatureDocValues`). The Go server acks it, and a write
+  of a value to a namespace without values is refused. Kotlin doesn't ack it; its decoders skip the
+  Go-only fields below.
+  - `UpsertMessage` binary fields 5 `value` and 6 `valueMode` (`""`, `"set"`, `"clear"`); in JSON,
+    `value` (base64) and `valueMode`.
+  - `DocumentGetResultMessage` binary field 8 `value`; JSON `value`.
+  - `DocumentGetBatchEntry` field 5 `value`, with a Go/Kotlin golden frame.
+  - `TxCommitMessage` binary field 4, repeated nested `{1 opIndex, 2 value}`. This is the raw
+    side channel. The write it names must have `valueMode: "set"` and an empty `value` in the
+    transaction JSON. The JSON codec refuses side-channel values, because there a value goes
+    inline as base64 in the transaction's op.
+- **Error code.** `VALUE_TOO_LARGE` (`wire.ErrorCodeValueTooLarge`): a value over the namespace
+  cap, or a namespace with values off. It's checked in `admitWrite`, before any admission or
+  gate, and is never truncated.
+- **Server.**
+  - `KdbServerRuntime.UpsertValue` sets or clears a value. That skips the premerge, so the merge
+    happens at the gate.
+  - `GetDocumentFull` and `ReadDocumentFull` return the value.
+  - Batch entries carry the value, and their hash covers it.
+- **Go client.**
+  - `DocWrite.Value` and `DocWrite.ClearValue` are new fields.
+  - New calls: `GetDocument` (JSON, value, and a hash covering both), `UpsertDocument`,
+    `PutDocumentIfAbsent` and `ReplaceDocumentIf`.
+  - `GetBatch` entries now carry `Value`.
+  - Over binary bodies, `commitTransaction` sends values through the side channel.
+  - Every value operation needs `doc-values` to have been agreed.
+- **Service.** `--document-value-max-kb` (`KDB_DOCUMENT_VALUE_MAX_KB`,
+  `storage.documentValueMaxKB`): 0 means off, 256 is the maximum. It marks every namespace the
+  process opens.
+- **Not done.**
+  - Peer sync of values (section above).
+  - Raw op values inside `TxCommitMulti`. Cross-namespace commits carry values as base64 in the
+    transaction JSON.
+  - The TS client.

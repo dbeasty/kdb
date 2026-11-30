@@ -17,6 +17,8 @@ type BatchDocument struct {
 	Present     bool
 	ContentHash string
 	JSON        []byte
+	// Value is the document's value (see GetDocument), nil for none or when hashes-only.
+	Value []byte
 }
 
 // BatchOptions tunes GetBatch. MinCommit is the single get's session token (serve only once main
@@ -77,6 +79,7 @@ func (c *Client) GetBatch(ctx context.Context, ns string, docIDs []string, opts 
 			d.ContentHash = e.ContentHash.Hex()
 			if !opts.HashesOnly {
 				d.JSON = []byte(e.JSON)
+				d.Value = e.Value
 			}
 		}
 		out[i] = d

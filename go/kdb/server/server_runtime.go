@@ -1240,6 +1240,9 @@ func (s *KdbServerRuntime) admitWrite(tx document.Transaction, principal auth.Pr
 	if err := s.Runtime.AssertWritable(); err != nil {
 		return err
 	}
+	if err := s.checkDocumentValues(tx); err != nil {
+		return err
+	}
 	if err := s.fenceErr(); err != nil {
 		return err
 	}
@@ -1294,6 +1297,12 @@ func (s *KdbServerRuntime) treeSizeAt(head codec.Hash) int {
 }
 
 func (s *KdbServerRuntime) GetDocument(namespaceID string, docID codec.UUID) (json string, commitHex string, found bool, err error) {
+	doc, commitHex, found, err := s.GetDocumentFull(namespaceID, docID)
+	return doc.JSON, commitHex, found, err
+}
+
+// GetDocumentFull is GetDocument returning the whole document, its value included.
+func (s *KdbServerRuntime) GetDocumentFull(namespaceID string, docID codec.UUID) (document.Document, string, bool, error) {
 	// One HeadCommit rather than Head + GetCommit: those were two RLock/RUnlock pairs on the
 	// DAG's shared RWMutex, i.e. four atomic read-modify-writes on one cache line for a read
 	// that mutates nothing - measured at 40% of all CPU samples under 1024 concurrent
@@ -1302,24 +1311,24 @@ func (s *KdbServerRuntime) GetDocument(namespaceID string, docID codec.UUID) (js
 	// additionally guarantees head and commit describe the same instant.
 	head, commit, ok, err := s.Runtime.DAG.HeadCommit()
 	if err != nil {
-		return "", "", false, err
+		return document.Document{}, "", false, err
 	}
 	if !ok {
-		return "", "", false, fmt.Errorf("kdb server: head commit %s missing", head.Hex())
+		return document.Document{}, "", false, fmt.Errorf("kdb server: head commit %s missing", head.Hex())
 	}
 	doc, err := s.Runtime.Storage.GetDocument(namespaceID, docID, commit.DocumentTreeHash)
 	if err != nil {
-		return "", "", false, err
+		return document.Document{}, "", false, err
 	}
 	if doc == nil {
-		return "", head.Hex(), false, nil
+		return document.Document{}, head.Hex(), false, nil
 	}
 	// Reads at head honour document expiry between sweeps (kdb-spec-layer16 §9.5): an expired
 	// document is reported absent exactly as if the sweeper had already deleted it.
 	if s.isExpiredAtHead(doc.JSON) {
-		return "", head.Hex(), false, nil
+		return document.Document{}, head.Hex(), false, nil
 	}
-	return doc.JSON, head.Hex(), true, nil
+	return *doc, head.Hex(), true, nil
 }
 
 // authorizeOperations checks every op in tx against principal via s.AuthEngine.Authorizer,
