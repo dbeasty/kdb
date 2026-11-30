@@ -18,6 +18,8 @@ export type ErrorCode =
   | "UNAUTHORIZED"
   | "UNSUPPORTED"
   | "INTEGRITY"
+  | "VALUE_TOO_LARGE"
+  | "NAMESPACE_NOT_FOUND"
   | "INTERNAL";
 
 export interface KdbErrorOptions {

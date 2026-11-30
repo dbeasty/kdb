@@ -23,6 +23,8 @@ pub enum ErrorCode {
     Internal,
     /// A document value over the namespace's cap, or a namespace that takes none.
     ValueTooLarge,
+    /// The request names a namespace the server does not hold (a read never creates one).
+    NamespaceNotFound,
     /// A code this client does not know yet.
     Other(String),
 }
@@ -46,6 +48,7 @@ impl ErrorCode {
             "NOT_FOUND" => ErrorCode::NotFound,
             "INTERNAL" => ErrorCode::Internal,
             "VALUE_TOO_LARGE" => ErrorCode::ValueTooLarge,
+            "NAMESPACE_NOT_FOUND" => ErrorCode::NamespaceNotFound,
             other => ErrorCode::Other(other.to_owned()),
         }
     }

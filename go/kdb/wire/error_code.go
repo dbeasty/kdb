@@ -63,4 +63,8 @@ const (
 	// namespace takes no values. The write is refused whole - never truncated - and the same
 	// write is refused again.
 	ErrorCodeValueTooLarge ErrorCode = "VALUE_TOO_LARGE"
+	// ErrorCodeNamespaceNotFound: the request names a namespace this server does not hold. A
+	// read never creates one; a write that may create it does. Retrying the same request is
+	// refused the same way until something writes the namespace.
+	ErrorCodeNamespaceNotFound ErrorCode = "NAMESPACE_NOT_FOUND"
 )

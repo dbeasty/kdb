@@ -41,6 +41,9 @@ func documentBatchSamples(t *testing.T) []wire.Message {
 			Error: "batch of 257 ids exceeds 256", ErrorCode: wire.ErrorCodeResourceExhausted, RetryAfterMs: 0},
 		wire.DocumentGetBatchResultMessage{H: testHeader(4, wire.MsgDocumentGetBatchResult), Namespace: "vault/items",
 			Error: "busy", ErrorCode: wire.ErrorCodeBusy, RetryAfterMs: 50},
+		// A batch naming a namespace the server does not hold.
+		wire.DocumentGetBatchResultMessage{H: testHeader(6, wire.MsgDocumentGetBatchResult), Namespace: "vault/never",
+			Error: "kdb server: unknown namespace: vault/never", ErrorCode: wire.ErrorCodeNamespaceNotFound},
 		// A document value (WireFeatureDocValues) as raw bytes, field 5 of the entry.
 		wire.DocumentGetBatchResultMessage{H: testHeader(5, wire.MsgDocumentGetBatchResult), Namespace: "vault/items",
 			CommitHex: repeatHex(4).Hex(), Entries: []wire.DocumentGetBatchEntry{
@@ -57,6 +60,7 @@ var documentBatchGoldenFrames = []string{
 	"1a0000005800010003000000020a0b7661756c742f6974656d73",
 	"4c0000005900010003000000020a0b7661756c742f6974656d73221c6261746368206f6620323537206964732065786365656473203235362a125245534f555243455f455848415553544544",
 	"280000005900010004000000020a0b7661756c742f6974656d732204627573792a04425553593032",
+	"5b0000005900010006000000020a0b7661756c742f6e65766572222a6b6462207365727665723a20756e6b6e6f776e206e616d6573706163653a207661756c742f6e657665722a134e414d4553504143455f4e4f545f464f554e44",
 	"a50000005900010005000000020a0b7661756c742f6974656d731240303430343034303430343034303430343034303430343034303430343034303430343034303430343034303430343034303430343034303430343034303430341a470a106f9619ff8b86d011b42d00cf4fc964ff10011a20090909090909090909090909090909090909090909090909090909090909090922097b2262223a2278227d2a04000102ff",
 }
 

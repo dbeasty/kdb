@@ -403,6 +403,26 @@ async fn against_kdb_service() {
         r => panic!("oversized value by transaction: {r:?}"),
     }
 
+    // A namespace that does not exist (but is within the grants) is a typed NAMESPACE_NOT_FOUND,
+    // for a single read and a batch - never INTERNAL, which would make a client match text.
+    match c.get("vault/never-written", &new_id()).await {
+        Err(Error::Server {
+            code: Some(ErrorCode::NamespaceNotFound),
+            ..
+        }) => {}
+        r => panic!("get from an unknown namespace: {r:?}"),
+    }
+    match c
+        .get_batch("vault/never-written", &[new_id()], BatchOptions::default())
+        .await
+    {
+        Err(Error::Server {
+            code: Some(ErrorCode::NamespaceNotFound),
+            ..
+        }) => {}
+        r => panic!("batch from an unknown namespace: {r:?}"),
+    }
+
     // A namespace outside the token's grants is refused.
     let err = c
         .upsert("other/ns", DocWrite::new(new_id(), "{}"))

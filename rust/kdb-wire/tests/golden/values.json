@@ -69,6 +69,32 @@
       }
     },
     {
+      "name": "documentGetBatchResultNamespaceNotFound",
+      "typeCode": 89,
+      "frameHex": "5b000000590001001c000000020a0b7661756c742f6e65766572222a6b6462207365727665723a20756e6b6e6f776e206e616d6573706163653a207661756c742f6e657665722a134e414d4553504143455f4e4f545f464f554e44",
+      "fields": {
+        "commitHex": "",
+        "entries": [],
+        "error": "kdb server: unknown namespace: vault/never",
+        "errorCode": "NAMESPACE_NOT_FOUND",
+        "namespace": "vault/never",
+        "retryAfterMs": 0
+      }
+    },
+    {
+      "name": "documentGetResultNamespaceNotFound",
+      "typeCode": 21,
+      "frameHex": "81000000150001001d000000020a0b7661756c742f6e65766572122436663936313966662d386238362d643031312d623432642d3030636634666339363466662a2a6b6462207365727665723a20756e6b6e6f776e206e616d6573706163653a207661756c742f6e6576657232134e414d4553504143455f4e4f545f464f554e44",
+      "fields": {
+        "commitHex": "",
+        "docId": "6f9619ff-8b86-d011-b42d-00cf4fc964ff",
+        "errorCode": "NAMESPACE_NOT_FOUND",
+        "json": null,
+        "namespace": "vault/never",
+        "valueHex": ""
+      }
+    },
+    {
       "name": "documentGetResultValue",
       "typeCode": 21,
       "frameHex": "930000001500010018000000020a0b7661756c742f6974656d73122436663936313966662d386238362d643031312d623432642d3030636634666339363466661a097b2262223a2278227d2240303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030304204000102ff",

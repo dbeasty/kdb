@@ -51,6 +51,10 @@ class DocumentBatchWireTest {
                 h(4, WireMessageType.DOCUMENT_GET_BATCH_RESULT), "vault/items", error = "busy", errorCode = "BUSY", retryAfterMs = 50,
             ),
             WireMessage.DocumentGetBatchResult(
+                h(6, WireMessageType.DOCUMENT_GET_BATCH_RESULT), "vault/never",
+                error = "kdb server: unknown namespace: vault/never", errorCode = WireErrorCodes.NAMESPACE_NOT_FOUND,
+            ),
+            WireMessage.DocumentGetBatchResult(
                 h(5, WireMessageType.DOCUMENT_GET_BATCH_RESULT), "vault/items", repeatHash(4).toHex(),
                 listOf(WireDocumentGetBatchEntry(a, true, repeatHash(9), """{"b":"x"}""", byteArrayOf(0, 1, 2, 0xff.toByte()))),
             ),
@@ -65,6 +69,7 @@ class DocumentBatchWireTest {
             "1a0000005800010003000000020a0b7661756c742f6974656d73",
             "4c0000005900010003000000020a0b7661756c742f6974656d73221c6261746368206f6620323537206964732065786365656473203235362a125245534f555243455f455848415553544544",
             "280000005900010004000000020a0b7661756c742f6974656d732204627573792a04425553593032",
+            "5b0000005900010006000000020a0b7661756c742f6e65766572222a6b6462207365727665723a20756e6b6e6f776e206e616d6573706163653a207661756c742f6e657665722a134e414d4553504143455f4e4f545f464f554e44",
             "a50000005900010005000000020a0b7661756c742f6974656d731240303430343034303430343034303430343034303430343034303430343034303430343034303430343034303430343034303430343034303430343034303430341a470a106f9619ff8b86d011b42d00cf4fc964ff10011a20090909090909090909090909090909090909090909090909090909090909090922097b2262223a2278227d2a04000102ff",
         )
 
@@ -86,6 +91,8 @@ class DocumentBatchWireTest {
         assertEquals("doc-get-batch", WIRE_FEATURE_DOC_GET_BATCH)
         assertTrue(WIRE_FEATURE_DOC_GET_BATCH in SUPPORTED_WIRE_FEATURES)
         assertEquals(256, MAX_DOCUMENT_GET_BATCH_IDS)
+        assertEquals("NAMESPACE_NOT_FOUND", WireErrorCodes.NAMESPACE_NOT_FOUND)
+        assertEquals("VALUE_TOO_LARGE", WireErrorCodes.VALUE_TOO_LARGE)
     }
 
     @Test
