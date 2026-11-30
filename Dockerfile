@@ -43,4 +43,4 @@ EXPOSE 9090 9091 9092 9093
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s \
     CMD wget -q -O /dev/null http://127.0.0.1:9093/healthz || exit 1
 ENTRYPOINT ["/usr/local/bin/kdb-service"]
-CMD ["--data-dir", "/var/lib/kdb", "--admin-addr", "0.0.0.0:9093", "--sql-addr", "tcp://0.0.0.0:9090?bind=true", "--peer-addr", "tcp://0.0.0.0:9091?bind=true", "--stream-addr", "tcp://0.0.0.0:9092?bind=true"]
+CMD ["--data-dir", "/var/lib/kdb", "--admin-addr", "0.0.0.0:9093", "--sql-addr", "tcp://0.0.0.0:9090?bind=true", "--peer-addr", "tcp://0.0.0.0:9091?bind=true", "--peer-open", "--stream-addr", "tcp://0.0.0.0:9092?bind=true"]
