@@ -97,7 +97,15 @@ func evaluatePreconditions(
 func preconditionHolds(pre document.Precondition, existing *document.Document) (bool, *codec.Hash) {
 	switch pre.Kind {
 	case document.ExpectAbsent:
-		return existing == nil, nil
+		if existing == nil {
+			return true, nil
+		}
+		// Failed: report what is there, so an insert-if-absent that lost a race learns the
+		// winner's hash and can go on to a compare-and-set without reading it again.
+		if h, err := existing.ContentHash(); err == nil {
+			return false, &h
+		}
+		return false, nil
 	case document.ExpectPresent:
 		if existing == nil {
 			return false, nil
