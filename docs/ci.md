@@ -70,8 +70,9 @@ The Rust client (`rust-client`): fmt, clippy, the codec goldens, and the interop
 
 ```bash
 (cd ../go && go build -o bin/kdb-service ./cmd/kdb-service)
-cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+(cd ../go/grpc && go build -o ../bin/kdb-service-grpc ./cmd/kdb-service-grpc)
+cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
 cargo build -p kdb-wire --target wasm32-unknown-unknown
 ```
 

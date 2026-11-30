@@ -344,14 +344,16 @@ jobs:
             git diff -- kdb-wire/tests/golden
             exit 1
           fi
-      - name: Build kdb-service
-        run: cd ../go && go build -o bin/kdb-service ./cmd/kdb-service
+      - name: Build kdb-service and kdb-service-grpc
+        run: |
+          cd ../go && go build -o bin/kdb-service ./cmd/kdb-service
+          cd grpc && go build -o ../bin/kdb-service-grpc ./cmd/kdb-service-grpc
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Test (codec goldens, client, interop against kdb-service)
-        run: cargo test --workspace --locked
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Test (codec goldens, client, interop against kdb-service, gRPC over mTLS)
+        run: cargo test --workspace --all-features --locked
       - name: kdb-wire builds for WebAssembly
         run: cargo build -p kdb-wire --target wasm32-unknown-unknown --locked
       - if: env.SAVE_GO_CACHE == 'true'

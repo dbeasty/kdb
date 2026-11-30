@@ -16,6 +16,8 @@
 
 mod conn;
 mod error;
+#[cfg(feature = "grpc")]
+mod grpc;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -28,6 +30,8 @@ use tokio::net::TcpStream;
 use tokio_rustls::rustls;
 
 pub use error::{Error, ErrorCode, Result};
+#[cfg(feature = "grpc")]
+pub use grpc::{Frame as GrpcFrame, GrpcTls};
 pub use kdb_wire::{Hash, SecretBytes, SecretString, Uuid};
 
 use conn::Conn;
