@@ -327,6 +327,11 @@ type opDto struct {
 	Scheme       *int    `json:"scheme,omitempty"`
 	Size         *int64  `json:"size,omitempty"`
 	Mime         *string `json:"mime,omitempty"`
+	// write: the document's value (document.WriteOp.Value), base64 in JSON, and on a request what
+	// to do with it - "set" or "clear"; omitted means keep. Additive and omitted when unused, so
+	// every existing frame and fixture is unchanged.
+	Value     []byte `json:"value,omitempty"`
+	ValueMode string `json:"valueMode,omitempty"`
 }
 
 type indexHintDto struct {

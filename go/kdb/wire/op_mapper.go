@@ -11,7 +11,7 @@ func opToDto(op document.Op) opDto {
 	switch o := op.(type) {
 	case document.WriteOp:
 		id := o.DocID.String()
-		return opDto{Kind: "write", DocID: &id, Patch: &o.Patch, Replace: o.Replace}
+		return opDto{Kind: "write", DocID: &id, Patch: &o.Patch, Replace: o.Replace, Value: o.Value, ValueMode: ValueModeName(o.ValueMode)}
 	case document.DeleteOp:
 		id := o.DocID.String()
 		return opDto{Kind: "delete", DocID: &id}
@@ -44,7 +44,11 @@ func opFromDto(d opDto) (document.Op, error) {
 		if err != nil {
 			return nil, err
 		}
-		return document.WriteOp{DocID: id, Patch: *d.Patch, Replace: d.Replace}, nil
+		mode, err := ParseValueMode(d.ValueMode)
+		if err != nil {
+			return nil, err
+		}
+		return document.WriteOp{DocID: id, Patch: *d.Patch, Replace: d.Replace, Value: document.NormalizeValue(d.Value), ValueMode: mode}, nil
 	case "delete":
 		if d.DocID == nil {
 			return nil, fmt.Errorf("delete missing docId")
@@ -145,4 +149,31 @@ func hintFromDto(d indexHintDto) (IndexHint, error) {
 		Key:        d.Key,
 		CommitHash: commitHash,
 	}, nil
+}
+
+// ValueModeName is a write's ValueMode on the wire: "" (keep), "set" or "clear".
+func ValueModeName(m document.ValueMode) string {
+	switch m {
+	case document.ValueSet:
+		return "set"
+	case document.ValueClear:
+		return "clear"
+	default:
+		return ""
+	}
+}
+
+// ParseValueMode is ValueModeName's strict inverse: a mode this build does not know is an
+// error, never a silent keep, since a dropped "set" or "clear" would leave the old secret in place.
+func ParseValueMode(s string) (document.ValueMode, error) {
+	switch s {
+	case "":
+		return document.ValueKeep, nil
+	case "set":
+		return document.ValueSet, nil
+	case "clear":
+		return document.ValueClear, nil
+	default:
+		return 0, fmt.Errorf("unknown value mode %q", s)
+	}
 }

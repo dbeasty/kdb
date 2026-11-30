@@ -103,7 +103,7 @@ type DeltaPayloadStreamer interface {
 // patch is borrowed and valid only during the call. A frame that is damaged or will not parse is
 // an error, as it is for ReadCommitAt.
 type DeltaDocumentReader interface {
-	ReadDocumentAt(segment DeltaSegmentRef, frameOffset int64, docID codec.UUID, fn func(patch []byte) bool) error
+	ReadDocumentAt(segment DeltaSegmentRef, frameOffset int64, docID codec.UUID, fn func(patch, value []byte) bool) error
 }
 
 // DeltaSegmentSequencer reports the sequence number of the segment a

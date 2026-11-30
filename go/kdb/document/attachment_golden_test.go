@@ -77,7 +77,7 @@ func TestScanCommitWritesPastAttachments(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got string
-	if err := ScanCommitWrites(payload, doc, func(p []byte) bool { got = string(p); return true }); err != nil {
+	if err := ScanCommitWrites(payload, doc, func(p, _ []byte) bool { got = string(p); return true }); err != nil {
 		t.Fatal(err)
 	}
 	if got != `{"x":1}` {

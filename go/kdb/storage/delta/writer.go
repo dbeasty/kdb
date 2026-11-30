@@ -1036,7 +1036,7 @@ func (r *DefaultReader) ReadPayloadAt(segment storage.DeltaSegmentRef, frameOffs
 	return r.withFramePayload(segmentName, frameOffset, fn)
 }
 
-// ReadDocumentAt implements storage.DeltaDocumentReader: it calls fn with the patch of every write
+// ReadDocumentAt implements storage.DeltaDocumentReader: it calls fn with the patch and value of every write
 // of docID in the commit framed at frameOffset, in order, until fn returns false - without
 // decoding the rest of the commit (see document.ScanCommitWrites). The patch is valid only during
 // the call; a caller that keeps it copies it.
@@ -1044,7 +1044,7 @@ func (r *DefaultReader) ReadPayloadAt(segment storage.DeltaSegmentRef, frameOffs
 // This is the cold point read: one version out of a commit that may hold hundreds. It costs the
 // frame read and decompression ReadCommitAt does (both skipped when the frame cache holds the
 // frame) but none of the decode.
-func (r *DefaultReader) ReadDocumentAt(segment storage.DeltaSegmentRef, frameOffset int64, docID codec.UUID, fn func(patch []byte) bool) error {
+func (r *DefaultReader) ReadDocumentAt(segment storage.DeltaSegmentRef, frameOffset int64, docID codec.UUID, fn func(patch, value []byte) bool) error {
 	segmentName := storio.SegmentNameBuilder.DeltaSequenced(segment.NamespaceID, segment.SequenceNumber)
 	return r.withFramePayload(segmentName, frameOffset, func(payload []byte) error {
 		if err := document.ScanCommitWrites(payload, docID, fn); err != nil {

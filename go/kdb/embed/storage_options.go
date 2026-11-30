@@ -51,6 +51,14 @@ type FileRuntimeOptions struct {
 	// the writer's commits as of the moment it opened; call Refresh to pick up newer ones.
 	ReadOnly bool
 
+	// DocumentValueMaxBytes turns document values on (docs/kdb-document-value-and-batch-get-design.md)
+	// and caps each one: a write whose value is longer is refused. 0 leaves them off for a
+	// namespace that never had them. Turning them on records the namespace's "document-values"
+	// feature, after which builds that do not know values refuse to open it; it cannot be turned
+	// off again, and a namespace that has the feature keeps reading its values with any cap.
+	// At most MaxDocumentValueBytes.
+	DocumentValueMaxBytes int
+
 	// forceHistoryStrategy skips the check that a namespace is being
 	// opened as what it was built as. Reserved for
 	// MigrateHistoryStrategy, which holds the exclusive maintenance lock

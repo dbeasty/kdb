@@ -94,6 +94,9 @@ type ServiceSettings struct {
 	// replaced attachment versions into deltas; a larger version is diffed over several passes
 	// (embed.StorageOptions.AttachmentDeltaStepBytes). 0 uses the default, 4 GiB.
 	AttachmentDeltaStepMB int
+	// DocumentValueMaxKB turns document values on for every namespace this process opens and caps
+	// each value (embed.FileRuntimeOptions.DocumentValueMaxBytes); 0 leaves them off.
+	DocumentValueMaxKB int
 	// AttachmentDeltas re-stores a replaced attachment version as a delta against its successor
 	// when that is worth it. Off, every version is kept as the original file, whole
 	// (embed.StorageOptions.DisableAttachmentDeltas). On by default.
@@ -268,6 +271,7 @@ type ServiceFile struct {
 	MaintenanceMaxDefer    *int            `json:"maintenanceMaxDefer"`
 	AttachmentUploadGrace  *string         `json:"attachmentUploadGrace"`
 	AttachmentDeltaStepMB  *int            `json:"attachmentDeltaStepMb"`
+	DocumentValueMaxKB     *int            `json:"documentValueMaxKb"`
 	AttachmentDeltas       *bool           `json:"attachmentDeltas"`
 	DocumentCopies         *bool           `json:"documentCopies"`
 	TLS                    *ServiceTLSFile `json:"tls"`
@@ -383,6 +387,7 @@ func ResolveService(file *ServiceFile, lookupEnv func(string) (string, bool), fl
 			return s, err
 		}
 		setIf(&s.AttachmentDeltaStepMB, file.AttachmentDeltaStepMB)
+		setIf(&s.DocumentValueMaxKB, file.DocumentValueMaxKB)
 		setIf(&s.AttachmentDeltas, file.AttachmentDeltas)
 		setIf(&s.DocumentCopies, file.DocumentCopies)
 		if file.MaintenanceMaxDefer != nil {
@@ -512,6 +517,9 @@ func ResolveService(file *ServiceFile, lookupEnv func(string) (string, bool), fl
 	if err := envDuration("KDB_ATTACHMENT_UPLOAD_GRACE", &s.AttachmentUploadGrace); err != nil {
 		return s, err
 	}
+	if err := envInt("KDB_DOCUMENT_VALUE_MAX_KB", &s.DocumentValueMaxKB); err != nil {
+		return s, err
+	}
 	if err := envInt("KDB_ATTACHMENT_DELTA_STEP_MB", &s.AttachmentDeltaStepMB); err != nil {
 		return s, err
 	}
@@ -588,6 +596,7 @@ func ResolveService(file *ServiceFile, lookupEnv func(string) (string, bool), fl
 		{"maintenance-sweep", func() { s.MaintenanceSweep = flags.MaintenanceSweep }},
 		{"attachment-upload-grace", func() { s.AttachmentUploadGrace = flags.AttachmentUploadGrace }},
 		{"attachment-delta-step-mb", func() { s.AttachmentDeltaStepMB = flags.AttachmentDeltaStepMB }},
+		{"document-value-max-kb", func() { s.DocumentValueMaxKB = flags.DocumentValueMaxKB }},
 		{"attachment-deltas", func() { s.AttachmentDeltas = flags.AttachmentDeltas }},
 		{"document-copies", func() { s.DocumentCopies = flags.DocumentCopies }},
 		{"maintenance-max-defer", func() { s.MaintenanceMaxDefer = flags.MaintenanceMaxDefer }},

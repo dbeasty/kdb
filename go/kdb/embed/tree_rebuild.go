@@ -124,6 +124,7 @@ func applyCommitToTree(tree document.DocumentTree, c document.Commit) (document.
 			if err != nil {
 				doc = document.Document{ID: o.DocID, JSON: o.Patch}
 			}
+			doc.Value = o.Value
 			puts[o.DocID] = doc
 			delete(deletes, o.DocID)
 		case document.DeleteOp:

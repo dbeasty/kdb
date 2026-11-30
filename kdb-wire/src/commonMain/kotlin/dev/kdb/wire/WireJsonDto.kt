@@ -19,6 +19,10 @@ internal data class OpDto(
     val scheme: Int? = null,
     val size: Long? = null,
     val mime: String? = null,
+    // write: the document's value as standard base64 (Go's []byte in JSON), and on a request what to
+    // do with it - "set" or "clear"; absent means keep (Go: opDto.Value / ValueMode).
+    val value: String? = null,
+    val valueMode: String? = null,
 )
 
 @Serializable

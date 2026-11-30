@@ -195,7 +195,7 @@ private suspend fun resolveDivergenceLocked(
                 // carry over unchanged, since overlapping is empty there's nothing to reconcile.
                 for ((docId, op) in remoteTouched) {
                     when (op) {
-                        is KdbOp.Write -> storage.putDocument(namespaceId, KdbDocument(docId, op.patch))
+                        is KdbOp.Write -> storage.putDocument(namespaceId, KdbDocument(docId, op.patch, op.value))
                         is KdbOp.Delete -> storage.deleteDocument(namespaceId, docId)
                         else -> Unit
                     }

@@ -55,3 +55,6 @@ go/**/wasm_exec.js
 .DS_Store
 .vscode/
 **/bin/
+
+# Rust workspace build output
+/rust/target/

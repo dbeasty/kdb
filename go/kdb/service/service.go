@@ -74,6 +74,8 @@ func Main() {
 	var expireGrace, expireInterval time.Duration
 	fs.StringVar(&expireField, "expire-field", "", "document expiry (kdb-spec-layer16 §9.5): the top-level field (or dotted path) holding each document's expiry timestamp as an RFC 3339 string or epoch milliseconds. Documents whose timestamp has passed are hidden from reads at head and deleted by a periodic sweep; empty (default) disables expiry")
 	var controlOpen bool
+	var peerOpen bool
+	fs.BoolVar(&peerOpen, "peer-open", false, "serve --peer-addr/--peer-http on a non-loopback address without --rbac. Without --rbac any caller can pull and push every commit, so by default peer sync refuses to start anywhere but loopback")
 	fs.BoolVar(&controlOpen, "control-open", false, "serve --control-addr on a non-loopback address without --rbac. Without --rbac the control plane cannot tell one caller from another, so by default it refuses to start anywhere but loopback")
 	var expireNamespaces string
 	fs.StringVar(&expireNamespaces, "expire-namespaces", "", "comma-separated namespaces or patterns (peersync syntax, e.g. qtask/*) that also get the --expire-field policy when they are opened on demand. Empty (default): expiry applies to --namespace alone, since it deletes data")
@@ -118,6 +120,7 @@ func Main() {
 	fs.DurationVar(&flagVals.MaintenanceInterval, "maintenance-interval", flagVals.MaintenanceInterval, "how often to consider a background maintenance pass per namespace - checkpoint, reclaim delta segments past the retention window (history=none), compact the blob store. Ticks with nothing to do are cheap, and a pass waits for a moment with no write in flight (bounded, so sustained load cannot starve it). 0 reclaims only at close")
 	fs.DurationVar(&flagVals.AttachmentUploadGrace, "attachment-upload-grace", flagVals.AttachmentUploadGrace, "how long a finished attachment upload that no commit references yet is kept before maintenance may collect it - the longest a client may take between uploading an attachment and committing it")
 	fs.DurationVar(&flagVals.MaintenanceSweep, "maintenance-sweep", flagVals.MaintenanceSweep, "how long the maintenance loop may go without a pass while a namespace is idle - retention expires by wall clock with no commit involved, so this is what catches a window that aged out of a namespace nobody is writing to")
+	fs.IntVar(&flagVals.DocumentValueMaxKB, "document-value-max-kb", flagVals.DocumentValueMaxKB, "turn document values on and cap each at this many KiB (at most 256; 0: off). Marks every namespace opened, after which older builds must not open it")
 	fs.IntVar(&flagVals.AttachmentDeltaStepMB, "attachment-delta-step-mb", flagVals.AttachmentDeltaStepMB, "how many MiB one maintenance pass reads diffing replaced attachment versions into deltas; a larger version is diffed over several passes (0: 4096)")
 	fs.BoolVar(&flagVals.AttachmentDeltas, "attachment-deltas", flagVals.AttachmentDeltas, "re-store a replaced attachment version as a delta against its successor when that saves space; false keeps every version as the original file, whole, and maintenance turns deltas already stored back into whole files")
 	fs.BoolVar(&flagVals.DocumentCopies, "document-copies", flagVals.DocumentCopies, "trade disk for read CPU: give document versions in bulk commits (16 KiB or more of other bodies in the same commit, rather than 64 KiB) a by-value copy, so a read finds the document alone instead of decompressing its commit. Off by default. Switchable on restart: the next open re-files existing versions in the background, and turning it off gives the copies' disk back as the blob store merges")
@@ -201,6 +204,10 @@ func Main() {
 
 	tlsSettings, err := tlsSettingsFromFlags(cfg.TLSCert, cfg.TLSKey, cfg.TLSCA, cfg.TLSClientAuth)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(2)
+	}
+	if err := checkPeerListeners(peerAddr, peerHTTPAddr, rbac, peerOpen); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(2)
 	}
@@ -292,6 +299,7 @@ func Main() {
 		opts.Storage.AttachmentDeltaStepBytes = int64(cfg.AttachmentDeltaStepMB) << 20
 		opts.Storage.DisableAttachmentDeltas = !cfg.AttachmentDeltas
 		opts.Storage.DocumentCopies = cfg.DocumentCopies
+		opts.DocumentValueMaxBytes = cfg.DocumentValueMaxKB << 10
 		var nodeID codec.UUID
 		if nodeID, err = embed.LoadOrCreateNodeID(dataDir); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: node identity: %v\n", err)

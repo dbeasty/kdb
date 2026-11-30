@@ -28,6 +28,8 @@ var (
 	uuidPrim = schema.Primitive{Physical: schema.PhysicalFixed, Logical: schema.LogicalUUID{}}
 	hashRef  = schema.Ref{FullyQualifiedName: fqnHash32}
 	tsPrim   = schema.Primitive{Physical: schema.PhysicalInt64, Logical: schema.LogicalTimestampMicros{}}
+
+	nullableBytes = schema.Nullable{Inner: schema.Prim(schema.PhysicalBytes)}
 )
 
 var (
@@ -46,6 +48,9 @@ func WireRegistry() *schema.Registry {
 			Fields: []schema.FieldSchema{
 				{ID: 1, Name: "docId", Type: uuidPrim},
 				{ID: 2, Name: "patch", Type: schema.Prim(schema.PhysicalString)},
+				// The document's value as stored (WriteOp.Value). Omitted when it has none, so a
+				// write without one encodes exactly as before the field existed.
+				{ID: 3, Name: "value", Type: nullableBytes, Default: codec.Null},
 			},
 		})
 		r.RegisterRecord(&schema.RecordSchema{
@@ -103,6 +108,9 @@ func WireRegistry() *schema.Registry {
 			Fields: []schema.FieldSchema{
 				{ID: 1, Name: "id", Type: uuidPrim},
 				{ID: 2, Name: "json", Type: schema.Prim(schema.PhysicalString)},
+				// The document's bounded opaque value (Document.Value). Omitted when it has none, so
+				// a document without one hashes exactly as before the field existed.
+				{ID: 3, Name: "value", Type: nullableBytes, Default: codec.Null},
 			},
 		})
 		r.RegisterRecord(&schema.RecordSchema{

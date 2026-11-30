@@ -83,7 +83,7 @@ func TestScanCommitWritesMatchesFullDecode(t *testing.T) {
 				}
 			}
 			var got []string
-			if err := ScanCommitWrites(payload, id, func(p []byte) bool {
+			if err := ScanCommitWrites(payload, id, func(p, _ []byte) bool {
 				got = append(got, string(p))
 				return true
 			}); err != nil {
@@ -94,7 +94,7 @@ func TestScanCommitWritesMatchesFullDecode(t *testing.T) {
 			}
 			// Stopping after the first candidate sees exactly the first.
 			calls := 0
-			if err := ScanCommitWrites(payload, id, func(p []byte) bool {
+			if err := ScanCommitWrites(payload, id, func(p, _ []byte) bool {
 				calls++
 				if string(p) != want[0] {
 					t.Fatalf("first candidate %q, want %q", p, want[0])
@@ -122,11 +122,11 @@ func TestScanCommitWritesRejectsTruncation(t *testing.T) {
 			t.Fatal(err)
 		}
 		for cut := 0; cut < len(payload); cut++ {
-			if err := ScanCommitWrites(payload[:cut], ids[0], func([]byte) bool { return true }); err == nil {
+			if err := ScanCommitWrites(payload[:cut], ids[0], func([]byte, []byte) bool { return true }); err == nil {
 				t.Fatalf("commit %d: prefix of %d/%d bytes accepted", n, cut, len(payload))
 			}
 		}
-		if err := ScanCommitWrites(append(payload[:len(payload):len(payload)], 0), ids[0], func([]byte) bool { return true }); err == nil {
+		if err := ScanCommitWrites(append(payload[:len(payload):len(payload)], 0), ids[0], func([]byte, []byte) bool { return true }); err == nil {
 			t.Fatal("trailing byte accepted")
 		}
 	}
@@ -147,7 +147,7 @@ func TestScanCommitWritesAllocatesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	var found bool
-	fn := func(p []byte) bool { found = string(p) == `{"wanted":true}`; return false }
+	fn := func(p, _ []byte) bool { found = string(p) == `{"wanted":true}`; return false }
 	allocs := testing.AllocsPerRun(100, func() {
 		if err := ScanCommitWrites(payload, id, fn); err != nil {
 			t.Fatal(err)
@@ -162,7 +162,7 @@ func TestContentHasherHashBytesMatchesHash(t *testing.T) {
 	var h ContentHasher
 	id := codec.UUID{MSB: 3, LSB: -4}
 	for _, s := range []string{"", "{}", `{"x":"` + strings.Repeat("y", 300) + `"}`} {
-		if h.HashBytes(id, []byte(s)) != h.Hash(id, s) {
+		if h.HashBytes(id, []byte(s), nil) != h.Hash(id, s) {
 			t.Fatalf("HashBytes differs from Hash for %q", s)
 		}
 	}

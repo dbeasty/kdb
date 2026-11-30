@@ -308,6 +308,13 @@ func serviceSpecs() []settingSpec {
 			inFile: func(f *ServiceFile) bool { return f.AttachmentDeltaStepMB != nil },
 		},
 		{
+			key: "storage.documentValueMaxKB", flag: "document-value-max-kb", env: "KDB_DOCUMENT_VALUE_MAX_KB",
+			scope: ScopeProcess, mutability: MutabilityRestart, unit: "KiB",
+			help:   "turn document values on - a small opaque byte string stored with each document, in its content hash, read and written with it - and cap each at this many KiB (at most 256). 0 leaves them off. Turning them on marks every namespace this process opens, after which builds older than this one must not open it: they would drop the values",
+			value:  num(func(s ServiceSettings) int { return s.DocumentValueMaxKB }),
+			inFile: func(f *ServiceFile) bool { return f.DocumentValueMaxKB != nil },
+		},
+		{
 			key: "governance.attachmentDeltas", flag: "attachment-deltas", env: "KDB_ATTACHMENT_DELTAS",
 			scope: ScopeProcess, mutability: MutabilityRestart,
 			help:   "re-store a replaced attachment version as a delta against its successor when that saves space. Off, every version is kept as the original file, whole, and maintenance turns deltas already stored back into whole files. Applies to namespaces opened after it is set",

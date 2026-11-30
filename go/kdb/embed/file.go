@@ -227,6 +227,27 @@ func (h *Host) openNamespace(
 		}
 	}
 	meta, _ := readNamespaceMeta(dataRoot, namespaceID)
+	if err := checkNamespaceFeatures(namespaceID, meta); err != nil {
+		return nil, nil, err
+	}
+	if opts.DocumentValueMaxBytes < 0 || opts.DocumentValueMaxBytes > MaxDocumentValueBytes {
+		return nil, nil, fmt.Errorf("kdb: document value cap %d bytes is outside 0..%d", opts.DocumentValueMaxBytes, MaxDocumentValueBytes)
+	}
+	if opts.DocumentValueMaxBytes > 0 && !meta.hasFeature(featureDocumentValues) && !opts.ReadOnly {
+		// Turned on: recorded before any write can carry a value, so a build that knows the
+		// marker never opens these documents without understanding them.
+		if meta.NamespaceID == "" {
+			meta.NamespaceID = namespaceID
+		}
+		meta.Features = append(meta.Features, featureDocumentValues)
+		if err := writeNamespaceMeta(dataRoot, namespaceID, meta); err != nil {
+			return nil, nil, err
+		}
+	}
+	if vt, ok := store.(storage.ValueTracker); ok && meta.hasFeature(featureDocumentValues) {
+		// Before replay: a replace staged from here on reads the value it keeps.
+		vt.MarkValuesInUse(namespaceID)
+	}
 	if (len(meta.ShallowRoots) > 0 || meta.BodiesExternal) && eng != nil {
 		// Some bodies exist only in the blob store; cold reads must look there.
 		eng.SetBodiesExternal(true)
@@ -317,6 +338,10 @@ func (h *Host) openNamespace(
 		shim:             io,
 		txn:              h.txn,
 		recovery:         recovery,
+	}
+	rt.documentValueMaxBytes = opts.DocumentValueMaxBytes
+	if meta.hasFeature(featureDocumentValues) {
+		rt.documentValuesOn = true
 	}
 	rt.attach.config.UploadGrace = opts.Storage.AttachmentUploadGrace
 	rt.attach.config.DeltaStepBytes = opts.Storage.AttachmentDeltaStepBytes

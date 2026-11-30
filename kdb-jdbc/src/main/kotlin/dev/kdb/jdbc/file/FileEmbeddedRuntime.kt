@@ -206,6 +206,7 @@ private suspend fun restoreNamespace(
     storage: StorageAdapter,
     reader: DeltaSegmentReader,
 ): Restored {
+    NamespaceMarker.checkFeatures(dataRoot, namespaceId)
     val marker = NamespaceMarker.roots(dataRoot, namespaceId)
     fun hashes(hexes: List<String>): Set<KdbHash> = hexes.mapNotNull { runCatching { KdbHash.fromHex(it) }.getOrNull() }.toSet()
     val graft = hashes(marker.graftRoots)

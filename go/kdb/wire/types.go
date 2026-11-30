@@ -136,6 +136,10 @@ const (
 	MsgRefsWatch   MessageType = 0x50
 	MsgRefsChanged MessageType = 0x51
 
+	// Batch point reads (document_batch_ops.go), the first ids past the replica's reserved range.
+	MsgDocumentGetBatch       MessageType = 0x58
+	MsgDocumentGetBatchResult MessageType = 0x59
+
 	// Aliases for callers using SQL-prefixed names.
 	MsgSQLExec   = MsgSqlExec
 	MsgSQLResult = MsgSqlResult
@@ -293,6 +297,10 @@ func (t MessageType) String() string {
 		return "REFS_WATCH"
 	case MsgRefsChanged:
 		return "REFS_CHANGED"
+	case MsgDocumentGetBatch:
+		return "DOCUMENT_GET_BATCH"
+	case MsgDocumentGetBatchResult:
+		return "DOCUMENT_GET_BATCH_RESULT"
 	default:
 		return "UNKNOWN"
 	}
@@ -450,6 +458,10 @@ func MessageTypeFromCode(code uint16) (MessageType, bool) {
 		return MsgRefsWatch, true
 	case 0x51:
 		return MsgRefsChanged, true
+	case 0x58:
+		return MsgDocumentGetBatch, true
+	case 0x59:
+		return MsgDocumentGetBatchResult, true
 	default:
 		return 0, false
 	}
@@ -852,6 +864,17 @@ type TxCommitMessage struct {
 	Namespace        string
 	SessionID        string
 	TransactionBytes []byte
+	// OpValues carries the document values of the transaction's writes as raw bytes beside the
+	// transaction JSON, which would otherwise hold them as base64 (WireFeatureDocValues, binary
+	// bodies only). Each names a write in TransactionBytes whose valueMode is "set" and whose
+	// value is empty there; the server puts the bytes into it before anything else reads it.
+	OpValues []TxOpValue
+}
+
+// TxOpValue is one write's document value carried beside its transaction (TxCommitMessage.OpValues).
+type TxOpValue struct {
+	OpIndex int
+	Value   []byte
 }
 
 func (m TxCommitMessage) Header() Header { return m.H }

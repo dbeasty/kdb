@@ -220,7 +220,8 @@ func findBody(env IngestEnv, it wire.ObjectRef, head codec.Hash) (string, bool) 
 		if err != nil || doc == nil {
 			continue
 		}
-		if h, err := doc.ContentHash(); err == nil && h == want {
+		if h, err := doc.ContentHash(); err == nil && h == want && len(doc.Value) == 0 {
+			// A version with a value cannot be handed over as JSON (storage.ErrDocumentValueNotSyncable).
 			return doc.JSON, true
 		}
 	}

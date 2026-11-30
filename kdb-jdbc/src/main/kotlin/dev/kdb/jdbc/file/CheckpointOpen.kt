@@ -8,6 +8,7 @@ import dev.kdb.dag.inMemoryCommitDag
 import dev.kdb.document.DocumentTree
 import dev.kdb.document.KdbCommit
 import dev.kdb.document.KdbDocument
+import dev.kdb.document.KdbDocumentBody
 import dev.kdb.document.KdbOp
 import dev.kdb.storage.PlatformIoShim
 import dev.kdb.storage.delta.DeltaSegmentScanner
@@ -391,8 +392,9 @@ internal class CheckpointOpen(
                 locations[h] = b.getLong(1) to b.getLong(9)
                 return emptyList()
             }
-            val text = value.decodeToString()
-            return ids.mapNotNull { id -> verified(id, text, h) }
+            // A body: the JSON alone, or framed with the document's value (KdbDocumentBody).
+            val (text, docValue) = KdbDocumentBody.split(value) ?: return emptyList()
+            return ids.mapNotNull { id -> verified(id, text, h, docValue) }
         }
 
         /** The versions [commit] writes that [wanted] (doc to content hash) names. */
@@ -403,7 +405,7 @@ internal class CheckpointOpen(
             commit.operations.mapNotNull { op ->
                 if (op !is KdbOp.Write) return@mapNotNull null
                 val h = wanted[op.docId] ?: return@mapNotNull null
-                verified(op.docId, op.patch, h)
+                verified(op.docId, op.patch, h, op.value)
             }
 
         private suspend fun install(
@@ -432,10 +434,11 @@ internal class CheckpointOpen(
             id: KdbUuid,
             text: String,
             want: KdbHash,
+            value: ByteArray? = null,
         ): KdbDocument? {
-            val raw = KdbDocument(id, text)
+            val raw = KdbDocument(id, text, value)
             if (raw.contentHash == want) return raw
-            val parsed = runCatching { KdbDocument.fromJson(id, text) }.getOrNull() ?: return null
+            val parsed = runCatching { KdbDocument.fromJson(id, text).copy(value = value) }.getOrNull() ?: return null
             return parsed.takeIf { it.contentHash == want }
         }
     }

@@ -8,6 +8,7 @@ import (
 	"github.com/limidus/kdb/go/kdb/auth"
 	"github.com/limidus/kdb/go/kdb/codec"
 	"github.com/limidus/kdb/go/kdb/document"
+	"github.com/limidus/kdb/go/kdb/storage"
 	"github.com/limidus/kdb/go/kdb/stream"
 	"github.com/limidus/kdb/go/kdb/wire"
 )
@@ -74,6 +75,9 @@ func (h *V2Host) docFetch(m wire.DocFetchMessage) (wire.Message, error) {
 			}
 			if doc == nil {
 				return nil, fmt.Errorf("peer sync: document %s of %s is in the tree but unreadable here", s, at.Hex())
+			}
+			if len(doc.Value) > 0 {
+				return nil, fmt.Errorf("peer sync: document %s: %w", s, storage.ErrDocumentValueNotSyncable)
 			}
 			fd.Body, fd.Present = doc.JSON, true
 		}

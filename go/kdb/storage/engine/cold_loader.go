@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"sync"
 
 	"github.com/limidus/kdb/go/kdb/codec"
@@ -45,13 +46,13 @@ func newDeltaColdLoader(reader storage.DeltaSegmentReader) *deltaColdLoader {
 
 // versionKeys reports the content hash of every version a commit wrote. documentFromPatch keeps
 // the patch text verbatim whether or not it parses, so the version's content hash is the hash of
-// (DocID, Patch) - no need to build the document, or to validate its JSON, just to hash it.
+// (DocID, Patch, Value) - no need to build the document, or to validate its JSON, just to hash it.
 func versionKeys(c document.Commit, emit func(codec.Hash)) {
 	hasher := contentHashers.Get().(*document.ContentHasher)
 	defer contentHashers.Put(hasher)
 	for _, op := range c.Operations {
 		if w, isWrite := op.(document.WriteOp); isWrite {
-			emit(hasher.Hash(w.DocID, w.Patch))
+			emit(hasher.HashBytes(w.DocID, []byte(w.Patch), w.Value))
 		}
 	}
 }
@@ -82,14 +83,14 @@ func (l *deltaColdLoader) load(docID codec.UUID, contentHash codec.Hash) (docume
 		if !isWrite || w.DocID != docID {
 			continue
 		}
-		if hasher.Hash(w.DocID, w.Patch) != contentHash {
+		if hasher.HashBytes(w.DocID, []byte(w.Patch), w.Value) != contentHash {
 			// A commit can write the same document more than once, and
 			// several documents in one frame hash differently; only the
 			// operation whose content actually matches is the one asked
 			// for.
 			continue
 		}
-		return documentFromPatch(w.DocID, w.Patch), true, nil
+		return documentFromPatch(w.DocID, w.Patch, w.Value), true, nil
 	}
 	return document.Document{}, false, nil
 }
@@ -106,11 +107,12 @@ func readVersionFromFrame(dr storage.DeltaDocumentReader, segment storage.DeltaS
 	defer contentHashers.Put(hasher)
 	var doc document.Document
 	found := false
-	err := dr.ReadDocumentAt(segment, frameOffset, docID, func(patch []byte) bool {
-		if hasher.HashBytes(docID, patch) != contentHash {
+	err := dr.ReadDocumentAt(segment, frameOffset, docID, func(patch, value []byte) bool {
+		if hasher.HashBytes(docID, patch, value) != contentHash {
 			return true
 		}
-		doc, found = documentFromPatch(docID, string(patch)), true
+		// value aliases the frame: copy it out with the patch.
+		doc, found = documentFromPatch(docID, string(patch), bytes.Clone(value)), true
 		return false
 	})
 	if err != nil {
@@ -128,6 +130,8 @@ func readVersionFromFrame(dr storage.DeltaDocumentReader, segment storage.DeltaS
 // verbatim - so the patch is not parsed at all. It used to be validated
 // first (document.FromJSONWithID unmarshals the whole body into a map),
 // only for the result to be thrown away either way.
-func documentFromPatch(docID codec.UUID, patch string) document.Document {
-	return document.Document{ID: docID, JSON: patch}
+//
+// value is the write's stored value (WriteOp.Value), nil for none.
+func documentFromPatch(docID codec.UUID, patch string, value []byte) document.Document {
+	return document.Document{ID: docID, JSON: patch, Value: value}
 }

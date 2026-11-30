@@ -166,7 +166,7 @@ public class FileReplicaNamespace private constructor(
             val entries = HashMap(base.entries)
             for (op in effect.values) {
                 when (op) {
-                    is KdbOp.Write -> entries[op.docId] = KdbDocument(op.docId, op.patch).contentHash
+                    is KdbOp.Write -> entries[op.docId] = KdbDocument(op.docId, op.patch, op.value).contentHash
                     is KdbOp.Delete -> entries.remove(op.docId)
                     else -> {}
                 }
@@ -186,7 +186,7 @@ public class FileReplicaNamespace private constructor(
             for (c in ordered) rt.dag.putCommit(c.commit, requireParents = true)
             for ((docId, op) in effect) {
                 when (op) {
-                    is KdbOp.Write -> rt.storage.putDocument(id, KdbDocument(op.docId, op.patch))
+                    is KdbOp.Write -> rt.storage.putDocument(id, KdbDocument(op.docId, op.patch, op.value))
                     is KdbOp.Delete -> rt.storage.deleteDocument(id, op.docId)
                     else -> {}
                 }
@@ -209,7 +209,7 @@ public class FileReplicaNamespace private constructor(
             val entries = HashMap(base.entries)
             for (op in ops) {
                 when (op) {
-                    is KdbOp.Write -> entries[op.docId] = KdbDocument(op.docId, op.patch).contentHash
+                    is KdbOp.Write -> entries[op.docId] = KdbDocument(op.docId, op.patch, op.value).contentHash
                     is KdbOp.Delete -> entries.remove(op.docId)
                     else -> {}
                 }
@@ -232,7 +232,7 @@ public class FileReplicaNamespace private constructor(
             writeMeta(meta.copy(pending = meta.pending + c.hash, lastMicros = ts))
             for (op in ops) {
                 when (op) {
-                    is KdbOp.Write -> rt.storage.putDocument(id, KdbDocument(op.docId, op.patch))
+                    is KdbOp.Write -> rt.storage.putDocument(id, KdbDocument(op.docId, op.patch, op.value))
                     is KdbOp.Delete -> rt.storage.deleteDocument(id, op.docId)
                     else -> {}
                 }

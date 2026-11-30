@@ -34,6 +34,7 @@ var fieldToKey = map[string]string{
 	"MaintenanceSweep":       "governance.maintenanceSweep",
 	"AttachmentUploadGrace":  "governance.attachmentUploadGrace",
 	"AttachmentDeltaStepMB":  "governance.attachmentDeltaStepMB",
+	"DocumentValueMaxKB":     "storage.documentValueMaxKB",
 	"AttachmentDeltas":       "governance.attachmentDeltas",
 	"DocumentCopies":         "storage.documentCopies",
 	"MaintenanceMaxDefer":    "governance.maintenanceMaxDefer",
@@ -118,7 +119,7 @@ func envProbeValue(key string) string {
 		return "false"
 	case "memory.budgetMB", "memory.limitMB", "memory.reserveMB", "memory.cacheMB",
 		"governance.maxConnections", "governance.scanRowBudget", "governance.maxResultRows", "storage.asyncSyncIntervalMS",
-		"governance.maintenanceMaxDefer", "governance.attachmentDeltaStepMB":
+		"governance.maintenanceMaxDefer", "governance.attachmentDeltaStepMB", "storage.documentValueMaxKB":
 		return "4242"
 	case "governance.abortAfter", "governance.drainTimeout", "governance.maintenanceInterval",
 		"governance.maintenanceSweep", "governance.attachmentUploadGrace":

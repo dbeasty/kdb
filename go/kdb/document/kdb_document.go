@@ -1,23 +1,44 @@
 package document
 
 import (
+	"bytes"
 	"encoding/json"
 
 	"github.com/limidus/kdb/go/kdb/codec"
 	kdbjson "github.com/limidus/kdb/go/kdb/json"
 )
 
-// Document is a KDB document: stable identity + canonical JSON object text.
+// Document is a KDB document: stable identity + canonical JSON object text, plus an optional
+// bounded opaque Value (docs/kdb-document-value-and-batch-get-design.md).
+//
+// Value is part of the document: it is in the content hash (so a precondition covers it), it is
+// written and read with the JSON in one operation, it is stored with the body rather than
+// content-addressed on its own, and it goes when the version goes. It is never merged - a write
+// that names a value replaces it whole - and SQL and indexes never see it. Nil and empty are the
+// same: no value (see NormalizeValue).
 type Document struct {
-	ID   codec.UUID
-	JSON string
+	ID    codec.UUID
+	JSON  string
+	Value []byte
+}
+
+// NormalizeValue maps a zero-length value to nil, so "absent" and "empty" never hash apart.
+func NormalizeValue(v []byte) []byte {
+	if len(v) == 0 {
+		return nil
+	}
+	return v
 }
 
 func (d Document) ToDocumentBodyValue() codec.Value {
-	return codec.RecordValue{Fields: map[int]codec.Value{
+	fields := map[int]codec.Value{
 		1: uuidVal(d.ID),
 		2: codec.StringValue{V: d.JSON},
-	}}
+	}
+	if len(d.Value) > 0 {
+		fields[3] = codec.BytesValue{V: d.Value}
+	}
+	return codec.RecordValue{Fields: fields}
 }
 
 // ContentHash is SHA-256 of canonical DocumentBody bytes.
@@ -41,7 +62,8 @@ func (d Document) Merge(patchJSON string) (Document, error) {
 	if err != nil {
 		return Document{}, NewDecodeError("merge failed", &d.ID, err)
 	}
-	return Document{ID: d.ID, JSON: out}, nil
+	// A merge patch is JSON only: the value is carried over untouched.
+	return Document{ID: d.ID, JSON: out, Value: d.Value}, nil
 }
 
 // RebasedOnto carries the root-level change from before to d over onto onto: keys d added or
@@ -53,6 +75,9 @@ func (d Document) Merge(patchJSON string) (Document, error) {
 //
 // A logged write is the whole stored document, so this is how a merge re-applies one branch's
 // write without overwriting the other branch's concurrent changes to other fields.
+//
+// The value is one more root-level field: d's value wins if d changed it from before, and
+// otherwise onto keeps its own.
 func (d Document) RebasedOnto(before, onto *Document) (Document, error) {
 	after, err := rootObject(d.JSON, &d.ID)
 	if err != nil {
@@ -101,7 +126,17 @@ func (d Document) RebasedOnto(before, onto *Document) (Document, error) {
 			put(k, after.Fields[k])
 		}
 	}
-	return Document{ID: d.ID, JSON: kdbjson.ToJSONString(out)}, nil
+	var beforeValue, value []byte
+	if before != nil {
+		beforeValue = before.Value
+	}
+	if onto != nil {
+		value = onto.Value
+	}
+	if !bytes.Equal(d.Value, beforeValue) {
+		value = d.Value
+	}
+	return Document{ID: d.ID, JSON: kdbjson.ToJSONString(out), Value: value}, nil
 }
 
 func rootObject(jsonText string, id *codec.UUID) (kdbjson.ObjectValue, error) {
@@ -121,7 +156,7 @@ func (d Document) WithJSON(newJSON string) (Document, error) {
 	if err := validateObjectJSON(newJSON); err != nil {
 		return Document{}, err
 	}
-	return Document{ID: d.ID, JSON: newJSON}, nil
+	return Document{ID: d.ID, JSON: newJSON, Value: d.Value}, nil
 }
 
 // FromJSON creates a document with a random id.
@@ -165,7 +200,15 @@ func FromDocumentBodyValue(value codec.Value) (Document, error) {
 		}
 		return Document{}, NewDecodeError(err.Error(), &id, err)
 	}
-	return Document{ID: id, JSON: js.V}, nil
+	doc := Document{ID: id, JSON: js.V}
+	switch v := rec.Fields[3].(type) {
+	case nil, codec.NullValue:
+	case codec.BytesValue:
+		doc.Value = NormalizeValue(v.V)
+	default:
+		return Document{}, NewDecodeError("DocumentBody value must be bytes", &id, nil)
+	}
+	return doc, nil
 }
 
 func validateObjectJSON(jsonText string) error {

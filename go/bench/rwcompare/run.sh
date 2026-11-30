@@ -69,7 +69,7 @@ case $target in
       -v $server-data:/data -v "$(dirname "$KDB_BIN")":/opt/kdb:ro \
       --platform linux/amd64 gcr.io/distroless/static-debian12:latest \
       /opt/kdb/"$(basename "$KDB_BIN")" --data-dir /data --admin-addr 0.0.0.0:9093 \
-      --sql-addr 'tcp://0.0.0.0:9090?bind=true' --peer-addr 'tcp://0.0.0.0:9091?bind=true' \
+      --sql-addr 'tcp://0.0.0.0:9090?bind=true' --peer-addr 'tcp://127.0.0.1:9091?bind=true' \
       --stream-addr 'tcp://0.0.0.0:9092?bind=true' "${dur_flags[@]}" ${KDB_FLAGS:-} >/dev/null
     addr=$server:9090
     ;;

@@ -44,6 +44,49 @@ type namespaceMeta struct {
 	// threshold re-files in the background (startVersionRefile) and records the new one when
 	// done; until then the records are a correct mix of both.
 	FilingThresholdBytes int64 `json:"filingThresholdBytes,omitempty"`
+	// Features are the on-disk capabilities this namespace's data uses that a build must
+	// understand to open it at all. A build refuses a namespace naming a feature it does not know
+	// (checkNamespaceFeatures) rather than open it and misread it. Builds before this field ignore
+	// it, which is why each feature's release notes say what downgrading past it does.
+	Features []string `json:"features,omitempty"`
+}
+
+// featureDocumentValues: documents of this namespace may carry a value (document.Document.Value).
+// A build that does not know values would read those documents without them and, on its next
+// write of one, drop the value for good. Recorded when values are turned on, before any write;
+// never removed.
+const featureDocumentValues = "document-values"
+
+// knownNamespaceFeatures is every feature this build reads.
+var knownNamespaceFeatures = map[string]bool{featureDocumentValues: true}
+
+// UnknownNamespaceFeatureError refuses a namespace whose marker names a feature this build does
+// not implement: it was written by a newer build, and opening it here could lose data.
+type UnknownNamespaceFeatureError struct {
+	NamespaceID string
+	Feature     string
+}
+
+func (e *UnknownNamespaceFeatureError) Error() string {
+	return fmt.Sprintf("kdb: namespace %s uses %q, which this build of KDB does not support; open it with the build that wrote it or a newer one", e.NamespaceID, e.Feature)
+}
+
+func checkNamespaceFeatures(namespaceID string, m namespaceMeta) error {
+	for _, f := range m.Features {
+		if !knownNamespaceFeatures[f] {
+			return &UnknownNamespaceFeatureError{NamespaceID: namespaceID, Feature: f}
+		}
+	}
+	return nil
+}
+
+func (m namespaceMeta) hasFeature(f string) bool {
+	for _, have := range m.Features {
+		if have == f {
+			return true
+		}
+	}
+	return false
 }
 
 func namespaceMetaPath(dataRoot, namespaceID string) string {

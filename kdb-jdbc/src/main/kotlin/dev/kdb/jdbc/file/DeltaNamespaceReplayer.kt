@@ -220,9 +220,9 @@ public object DeltaNamespaceReplayer {
                 is KdbOp.Write -> {
                     val doc =
                         runCatching {
-                            KdbDocument.fromJson(op.docId, op.patch)
+                            KdbDocument.fromJson(op.docId, op.patch).copy(value = op.value)
                         }.getOrElse {
-                            KdbDocument(op.docId, op.patch)
+                            KdbDocument(op.docId, op.patch, op.value)
                         }
                     storage.putDocument(namespaceId, doc)
                 }

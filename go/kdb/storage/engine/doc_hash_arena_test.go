@@ -162,7 +162,7 @@ func TestDocArenaModel(t *testing.T) {
 					}
 				case op < 7:
 					if d, ok := s.Get(h); ok {
-						if want := bodyFor(k, size); d != want {
+						if want := bodyFor(k, size); !sameDoc(d, want) {
 							t.Fatalf("step %d: Get(%d) = %d bytes, not the stored body", step, k, len(d.JSON))
 						}
 					} else if mustHave[k] {
@@ -191,7 +191,7 @@ func TestDocArenaModel(t *testing.T) {
 				t.Fatal("the model never compacted: it is not exercising relocation")
 			}
 			for k := range mustHave {
-				if d, ok := s.Get(shardHash(k)); !ok || d != bodyFor(k, size) {
+				if d, ok := s.Get(shardHash(k)); !ok || !sameDoc(d, bodyFor(k, size)) {
 					t.Fatalf("pinned version %d lost or corrupted", k)
 				}
 			}
@@ -272,7 +272,7 @@ func TestDocArenaReaderHoldsBodyAcrossCompaction(t *testing.T) {
 		}
 	}
 	for i := 0; i < 50; i += 5 {
-		if d, ok := s.Get(shardHash(i)); !ok || d != bodyFor(i, size) {
+		if d, ok := s.Get(shardHash(i)); !ok || !sameDoc(d, bodyFor(i, size)) {
 			t.Fatalf("pinned version %d lost or corrupted by compaction", i)
 		}
 	}
@@ -305,7 +305,7 @@ func TestDocArenaConcurrentReadersAndWriters(t *testing.T) {
 				default:
 					if d, ok := s.Get(h); ok {
 						// Read every byte, after the lock is released, as a caller would.
-						if d != bodyFor(k, 50+k%300) {
+						if !sameDoc(d, bodyFor(k, 50+k%300)) {
 							select {
 							case errs <- fmt.Sprintf("Get(%d) returned the wrong body", k):
 							default:
@@ -377,3 +377,7 @@ func TestDocArenaAccountingMatchesHeap(t *testing.T) {
 }
 
 func ptrHash(h codec.Hash) *codec.Hash { return &h }
+
+func sameDoc(a, b document.Document) bool {
+	return a.ID == b.ID && a.JSON == b.JSON && string(a.Value) == string(b.Value)
+}

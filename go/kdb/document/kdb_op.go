@@ -10,9 +10,29 @@ type Op interface {
 	toValue() codec.Value
 }
 
+// ValueMode says what a write does to its document's value. A request-side property like Replace:
+// staging resolves it, and the stored op carries the resulting value itself.
+type ValueMode uint8
+
+const (
+	// ValueKeep leaves the stored value as it is - what every write that predates values asks.
+	ValueKeep ValueMode = iota
+	// ValueSet makes Value the document's value, replacing any other whole.
+	ValueSet
+	// ValueClear removes the document's value.
+	ValueClear
+)
+
 type WriteOp struct {
 	DocID codec.UUID
 	Patch string
+	// Value is the document's opaque value (Document.Value). On a stored op - every op in a
+	// commit - it is the value the written document has, nil for none. On a request it means what
+	// ValueMode says.
+	Value []byte
+	// ValueMode is request-only, like Replace: staging resolves keep/set/clear into the stored
+	// op's Value, so it is never part of the stored KdbOp. A decoded op is always ValueKeep.
+	ValueMode ValueMode
 	// Replace makes Patch the whole document instead of a merge patch over what is stored, so a
 	// key the patch does not name is removed. It is a property of the *request* only: staging
 	// resolves either kind to the full document, and a commit records that document
@@ -29,13 +49,14 @@ type WriteOp struct {
 func (WriteOp) isOp() {}
 
 func (o WriteOp) toValue() codec.Value {
-	return codec.UnionValue{
-		Branch: 0,
-		Inner: codec.RecordValue{Fields: map[int]codec.Value{
-			1: uuidVal(o.DocID),
-			2: codec.StringValue{V: o.Patch},
-		}},
+	fields := map[int]codec.Value{
+		1: uuidVal(o.DocID),
+		2: codec.StringValue{V: o.Patch},
 	}
+	if len(o.Value) > 0 {
+		fields[3] = codec.BytesValue{V: o.Value}
+	}
+	return codec.UnionValue{Branch: 0, Inner: codec.RecordValue{Fields: fields}}
 }
 
 type DeleteOp struct {
@@ -175,7 +196,15 @@ func OpFromValue(value codec.Value) (Op, error) {
 		if !ok {
 			return nil, NewCommitDecodeError("OpWrite patch", nil)
 		}
-		return WriteOp{DocID: id, Patch: patch.V}, nil
+		w := WriteOp{DocID: id, Patch: patch.V}
+		switch v := rec.Fields[3].(type) {
+		case nil, codec.NullValue:
+		case codec.BytesValue:
+			w.Value = NormalizeValue(v.V)
+		default:
+			return nil, NewCommitDecodeError("OpWrite value", nil)
+		}
+		return w, nil
 	case 1:
 		id, err := uuidFromVal(rec.Fields[1])
 		if err != nil {
@@ -246,4 +275,11 @@ func OpFromValue(value codec.Value) (Op, error) {
 	default:
 		return nil, NewCommitDecodeError("unknown KdbOp branch", nil)
 	}
+}
+
+// StoredDocument is the document a stored WriteOp - any op in a commit - wrote: its patch text
+// verbatim as the JSON, and its value. Replay, rebuild and cold reads all turn an op back into a
+// version this way, so they agree on its content hash.
+func StoredDocument(w WriteOp) Document {
+	return Document{ID: w.DocID, JSON: w.Patch, Value: w.Value}
 }

@@ -21,7 +21,16 @@ public sealed class KdbOp {
          * operationsAsStored for why), and a replayed write is always read as a whole document.
          */
         val replace: Boolean = false,
-    ) : KdbOp()
+        /** The written document's value as stored (Go: WriteOp.Value, OpWrite field 3); null for none. */
+        val value: ByteArray? = null,
+    ) : KdbOp() {
+        override fun equals(other: Any?): Boolean =
+            other is Write && docId == other.docId && patch == other.patch && replace == other.replace && sameValue(value, other.value)
+
+        override fun hashCode(): Int = 31 * (31 * docId.hashCode() + patch.hashCode()) + replace.hashCode()
+
+        override fun toString(): String = "Write(docId=$docId, patch=$patch, replace=$replace, value=${value?.let { "${it.size} bytes" } ?: "none"})"
+    }
 
     public data class Delete(
         val docId: KdbUuid,
@@ -58,16 +67,12 @@ public sealed class KdbOp {
 
     public fun toKdbValue(): KdbValue =
         when (this) {
-            is Write ->
-                KdbValue.UnionVal(
-                    0,
-                    KdbValue.RecordVal(
-                        mapOf(
-                            1 to docId.toUuidVal(),
-                            2 to KdbValue.StringVal(patch),
-                        ),
-                    ),
-                )
+            is Write -> {
+                val fields = mutableMapOf<Int, KdbValue>(1 to docId.toUuidVal(), 2 to KdbValue.StringVal(patch))
+                val v = value
+                fields[3] = if (v != null && v.isNotEmpty()) KdbValue.BytesVal(v) else KdbValue.Null
+                KdbValue.UnionVal(0, KdbValue.RecordVal(fields))
+            }
             is Delete ->
                 KdbValue.UnionVal(
                     1,
@@ -129,7 +134,13 @@ public sealed class KdbOp {
                     val patch =
                         (r.fields[2] as? KdbValue.StringVal)?.v
                             ?: throw CommitDecodeException("OpWrite patch")
-                    Write(id, patch)
+                    val v =
+                        when (val f = r.fields[3]) {
+                            null, KdbValue.Null -> null
+                            is KdbValue.BytesVal -> normalizeValue(f.v)
+                            else -> throw CommitDecodeException("OpWrite value")
+                        }
+                    Write(id, patch, value = v)
                 }
                 1 -> {
                     val r = uv.value as? KdbValue.RecordVal ?: throw CommitDecodeException("OpDelete record")

@@ -58,7 +58,7 @@ func PutJSONDocument(rt *EmbeddedKdbRuntime, namespaceID, jsonText string) (PutR
 	tx := document.Transaction{
 		ID:           txID,
 		BaseVersion:  head,
-		Operations:   []document.Op{document.WriteOp{DocID: doc.ID, Patch: doc.JSON}},
+		Operations:   []document.Op{document.WriteOp{DocID: doc.ID, Patch: doc.JSON, Value: doc.Value}},
 		Timestamp:    codec.TimestampNow(),
 		AuthorNodeID: author,
 	}

@@ -47,6 +47,8 @@ private fun buildRegistry(): KdbTypeRegistry {
                 listOf(
                     FieldSchema(1, "docId", uuidTy),
                     FieldSchema(2, "patch", KdbType.Primitive(PhysicalKind.STRING)),
+                    // The written document's value; omitted when it has none (Go: OpWrite field 3).
+                    FieldSchema(3, "value", KdbType.Nullable(KdbType.Primitive(PhysicalKind.BYTES)), default = dev.kdb.codec.KdbValue.Null),
                 ),
         )
     val opDelete =
@@ -124,6 +126,9 @@ private fun buildRegistry(): KdbTypeRegistry {
                 listOf(
                     FieldSchema(1, "id", uuidTy),
                     FieldSchema(2, "json", KdbType.Primitive(PhysicalKind.STRING)),
+                    // The document's bounded opaque value; omitted when it has none, so a document
+                    // without one hashes exactly as before (Go: DocumentBody field 3).
+                    FieldSchema(3, "value", KdbType.Nullable(KdbType.Primitive(PhysicalKind.BYTES)), default = dev.kdb.codec.KdbValue.Null),
                 ),
         )
     reg.registerRecord(documentBody)

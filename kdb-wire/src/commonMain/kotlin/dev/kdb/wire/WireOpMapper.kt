@@ -3,11 +3,15 @@ package dev.kdb.wire
 import dev.kdb.codec.KdbHash
 import dev.kdb.codec.KdbUuid
 import dev.kdb.document.KdbOp
+import dev.kdb.document.normalizeValue
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 import dev.kdb.index.IndexHint
 import dev.kdb.index.IndexHintAction
 import dev.kdb.index.IndexKey
 import dev.kdb.index.IndexType
 
+@OptIn(ExperimentalEncodingApi::class)
 internal fun KdbOp.toOpDto(): OpDto =
     when (this) {
         is KdbOp.Write ->
@@ -16,6 +20,7 @@ internal fun KdbOp.toOpDto(): OpDto =
                 docId = docId.toString(),
                 patch = patch,
                 replace = replace,
+                value = normalizeValue(value)?.let { Base64.encode(it) },
             )
         is KdbOp.Delete ->
             OpDto(
@@ -49,6 +54,7 @@ internal fun KdbOp.toOpDto(): OpDto =
             OpDto(kind = "attachmentDelete", docId = docId.toString(), attachmentId = attachmentId.toString())
     }
 
+@OptIn(ExperimentalEncodingApi::class)
 internal fun OpDto.toKdbOp(): KdbOp =
     when (kind) {
         "write" ->
@@ -56,6 +62,13 @@ internal fun OpDto.toKdbOp(): KdbOp =
                 docId = KdbUuid.fromString(docId ?: error("write missing docId")),
                 patch = patch ?: error("write missing patch"),
                 replace = replace,
+                value =
+                    when (valueMode) {
+                        // A stored op carries its value; "set" on a request means the same thing here.
+                        null, "set" -> value?.let { normalizeValue(Base64.decode(it)) }
+                        // Never silently a keep: a dropped clear would leave the old secret in place.
+                        else -> error("write value mode \"$valueMode\" is not supported by the Kotlin engine")
+                    },
             )
         "delete" ->
             KdbOp.Delete(

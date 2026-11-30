@@ -329,6 +329,7 @@ internal fun WireMessage.toEnvelope(): WirePayloadEnvelope =
         is WireMessage.AttachmentUpload, is WireMessage.AttachmentUploadResult, is WireMessage.AttachmentGet,
         is WireMessage.AttachmentData, is WireMessage.AttachmentList, is WireMessage.AttachmentListResult,
         is WireMessage.BlobFetch, is WireMessage.BlobFetchResult,
+        is WireMessage.DocumentGetBatch, is WireMessage.DocumentGetBatchResult,
         -> throw IllegalArgumentException("${header.messageType} has no JSON form: it is always a binary body")
     }
 

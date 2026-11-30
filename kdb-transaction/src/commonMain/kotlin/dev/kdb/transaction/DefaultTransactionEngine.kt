@@ -398,7 +398,7 @@ internal class DefaultTransactionEngine(
                     is KdbOp.Write -> {
                         val before = if (op.docId in branch) branch[op.docId] else storage.getDocument(namespaceId, op.docId, ancestorTree)
                         val onto = if (op.docId in primary) primary[op.docId] else storage.getDocument(namespaceId, op.docId, primaryTree)
-                        val after = KdbDocument(op.docId, op.patch)
+                        val after = KdbDocument(op.docId, op.patch, op.value)
                         // Not a JSON object: leave it for staging to reject as it always has.
                         val rebased =
                             try {
@@ -408,7 +408,7 @@ internal class DefaultTransactionEngine(
                             }
                         branch[op.docId] = after
                         primary[op.docId] = rebased
-                        KdbOp.Write(op.docId, rebased.json, replace = true)
+                        KdbOp.Write(op.docId, rebased.json, replace = true, value = rebased.value)
                     }
                     is KdbOp.Delete -> {
                         branch[op.docId] = null
@@ -433,7 +433,7 @@ internal class DefaultTransactionEngine(
         if (writes.isEmpty()) return ops
         return ops.mapIndexed { index, op ->
             val doc = writes[index]
-            if (op is KdbOp.Write && doc != null) KdbOp.Write(op.docId, doc.json) else op
+            if (op is KdbOp.Write && doc != null) KdbOp.Write(op.docId, doc.json, value = doc.value) else op
         }
     }
 
@@ -553,10 +553,14 @@ internal class DefaultTransactionEngine(
                     val baseDoc = storage.getDocument(namespaceId, op.docId, baselineTreeHash)
                     val candidate =
                         try {
+                            // A merge keeps the stored value unless the write names one; a replace
+                            // is the whole document, value included (Go spells keep/set/clear out
+                            // with WriteOp.ValueMode; the Kotlin server takes no value requests).
                             if (baseDoc != null && !op.replace) {
-                                baseDoc.merge(op.patch)
+                                val merged = baseDoc.merge(op.patch)
+                                if (op.value != null) merged.copy(value = normalizeValue(op.value)) else merged
                             } else {
-                                KdbDocument.fromJson(op.docId, op.patch)
+                                KdbDocument.fromJson(op.docId, op.patch).copy(value = normalizeValue(op.value))
                             }
                         } catch (_: Throwable) {
                             violations +=

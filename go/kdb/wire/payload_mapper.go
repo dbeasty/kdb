@@ -280,6 +280,10 @@ func messageToEnvelope(msg Message) (PayloadEnvelope, error) {
 			},
 		}, nil
 	case TxCommitMessage:
+		if len(m.OpValues) > 0 {
+			// Binary bodies only: in JSON a write's value travels inside the transaction.
+			return payloadEnvelope{}, newDecodeError("TX_COMMIT op values have no JSON form; put the values in the transaction")
+		}
 		return payloadEnvelope{
 			Kind: "txCommit",
 			TxCommit: &txCommitDto{

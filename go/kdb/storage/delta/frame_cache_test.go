@@ -359,7 +359,7 @@ func TestFrameCacheNoStaleFrameAfterSegmentDeleted(t *testing.T) {
 			if _, err := r.ReadCommitAt(ref, offs[0]); err == nil {
 				t.Fatal("deleted segment's frame served from the cache")
 			}
-			if err := r.ReadDocumentAt(ref, offs[0], codec.UUID{}, func([]byte) bool { return true }); err == nil {
+			if err := r.ReadDocumentAt(ref, offs[0], codec.UUID{}, func(_, _ []byte) bool { return true }); err == nil {
 				t.Fatal("deleted segment's frame served to ReadDocumentAt")
 			}
 			// Same name, new frames of the same sizes at the same offsets.
@@ -429,7 +429,7 @@ func TestFrameCacheDamagedFrameDetected(t *testing.T) {
 		if !errors.As(err, &corrupt) || corrupt.Offset != int(offs[1]) {
 			t.Fatalf("pass %d: ReadCommitAt of a damaged frame: %v", pass, err)
 		}
-		err = r.ReadDocumentAt(ref, offs[1], codec.UUID{}, func([]byte) bool { return true })
+		err = r.ReadDocumentAt(ref, offs[1], codec.UUID{}, func(_, _ []byte) bool { return true })
 		if !errors.As(err, &corrupt) {
 			t.Fatalf("pass %d: ReadDocumentAt of a damaged frame: %v", pass, err)
 		}
@@ -503,7 +503,7 @@ func TestReadDocumentAtMatchesReadCommitAt(t *testing.T) {
 								want = append(want, wop.Patch)
 							}
 						}
-						if err := r.ReadDocumentAt(ref, off, id, func(p []byte) bool {
+						if err := r.ReadDocumentAt(ref, off, id, func(p, _ []byte) bool {
 							got = append(got, string(p))
 							return true
 						}); err != nil {

@@ -110,6 +110,8 @@ func classifiedError(errMsg string, code *wire.ErrorCode, retryAfterMs *int) err
 		return &BusyError{Message: errMsg, RetryAfterMs: ms}
 	case wire.ErrorCodeResourceExhausted:
 		return &ResourceExhaustedError{Message: errMsg}
+	case wire.ErrorCodeValueTooLarge:
+		return &ValueTooLargeError{Message: errMsg}
 	case wire.ErrorCodeUnavailable:
 		return &UnavailableError{Message: errMsg}
 	case wire.ErrorCodeDeadlineExceeded:
@@ -198,6 +200,25 @@ type DocWrite struct {
 	// Replace makes JSON the whole document: a key it does not name is removed. The default is a
 	// merge patch over the stored document, which can add and overwrite keys but never drop one.
 	Replace bool
+	// Value, when non-empty, becomes the document's value whole (see GetDocument); ClearValue
+	// removes it. With neither, the write keeps the stored value - through a replace too. Values
+	// need a server that agreed wire.WireFeatureDocValues and a namespace that has them on.
+	Value      []byte
+	ClearValue bool
+}
+
+// valueOp is w's value request as a write operation's Value and ValueMode.
+func (w DocWrite) valueOp() ([]byte, document.ValueMode, error) {
+	switch {
+	case len(w.Value) > 0 && w.ClearValue:
+		return nil, 0, fmt.Errorf("kdb: write of %s both sets and clears its value", w.DocID)
+	case len(w.Value) > 0:
+		return w.Value, document.ValueSet, nil
+	case w.ClearValue:
+		return nil, document.ValueClear, nil
+	default:
+		return nil, document.ValueKeep, nil
+	}
 }
 
 // Transaction mirrors the wire Transaction object - the operation Commit needs: "write iff
@@ -222,7 +243,11 @@ func (tx Transaction) operations() ([]document.Op, error) {
 		if err != nil {
 			return nil, fmt.Errorf("kdb: invalid docID %q: %w", w.DocID, err)
 		}
-		ops = append(ops, document.WriteOp{DocID: id, Patch: string(w.JSON), Replace: w.Replace})
+		value, mode, err := w.valueOp()
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, document.WriteOp{DocID: id, Patch: string(w.JSON), Replace: w.Replace, Value: value, ValueMode: mode})
 	}
 	for _, d := range tx.Deletes {
 		id, err := codec.UUIDFromString(d)
@@ -731,6 +756,10 @@ func (c *Client) Commit(ctx context.Context, tx Transaction) (string, error) {
 func (c *Client) commitTransaction(ctx context.Context, ns string, st *namespaceState, tx document.Transaction) (string, error) {
 	st.dml.RLock()
 	defer st.dml.RUnlock()
+	tx, opValues, err := c.splitOpValues(tx)
+	if err != nil {
+		return "", err
+	}
 	encoded, err := wire.EncodeTransaction(tx)
 	if err != nil {
 		return "", err
@@ -740,6 +769,7 @@ func (c *Client) commitTransaction(ctx context.Context, ns string, st *namespace
 		Namespace:        ns,
 		SessionID:        st.sessionID,
 		TransactionBytes: encoded,
+		OpValues:         opValues,
 	}
 	reply, err := c.request(ctx, msg)
 	if err != nil {

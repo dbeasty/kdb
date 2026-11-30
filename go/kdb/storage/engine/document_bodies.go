@@ -69,7 +69,10 @@ func (e *ServerEngine) loadDocumentBody(docID codec.UUID, contentHash codec.Hash
 	if raw == nil {
 		return document.Document{}, false, nil
 	}
-	doc := document.Document{ID: docID, JSON: string(raw)}
+	doc, err := document.DecodeBody(docID, raw)
+	if err != nil {
+		return document.Document{}, false, nil
+	}
 	got, err := doc.ContentHash()
 	if err != nil || got != contentHash {
 		return document.Document{}, false, nil
@@ -162,7 +165,7 @@ func (e *ServerEngine) MaterializeLiveBodies() error {
 			}
 			doc = loaded
 		}
-		e.memTable.Put(m.contentHash, []byte(doc.JSON))
+		e.memTable.Put(m.contentHash, document.EncodeBody(doc))
 	}
 	return e.flushBodies()
 }

@@ -98,6 +98,10 @@ func classifyError(err error) (wire.ErrorCode, *int) {
 		}
 		return wire.ErrorCodeConflict, nil
 	}
+	var tooLargeValue *ValueTooLargeError
+	if errors.As(err, &tooLargeValue) {
+		return wire.ErrorCodeValueTooLarge, nil
+	}
 	var auth *AuthorizationError
 	if errors.As(err, &auth) {
 		return wire.ErrorCodeUnauthorized, nil

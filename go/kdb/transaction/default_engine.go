@@ -375,14 +375,20 @@ func runSchemaPhase(
 	// kind - which matters because Op is a cross-language union with golden fixtures behind it,
 	// so a new branch is a format change and this is not.
 	pending := make(map[codec.UUID]*document.Document)
+	valuesInUse := true
+	if vt, ok := store.(storage.ValueTracker); ok {
+		valuesInUse = vt.ValuesInUse(namespaceID)
+	}
 
 	for index, op := range tx.Operations {
 		switch o := op.(type) {
 		case document.WriteOp:
 			// A replace does not read what it replaces: under bounded live bodies that read can be
-			// a cold load, and this runs at the front of the write gate.
+			// a cold load, and this runs at the front of the write gate. The exception is a
+			// replace that keeps the document's value, in a namespace that may hold values: the
+			// value it keeps is the stored one.
 			var baseDoc *document.Document
-			if !o.Replace {
+			if !o.Replace || (o.ValueMode == document.ValueKeep && valuesInUse) {
 				var touched bool
 				if baseDoc, touched = pending[o.DocID]; !touched {
 					var readErr error
@@ -395,12 +401,24 @@ func runSchemaPhase(
 			var candidate document.Document
 			var err error
 			switch {
-			case baseDoc != nil:
+			case baseDoc != nil && !o.Replace:
 				candidate, err = baseDoc.Merge(o.Patch)
 			case o.Replace && o.Prevalidated:
 				candidate = document.Document{ID: o.DocID, JSON: o.Patch}
 			default:
 				candidate, err = document.FromJSONWithID(o.DocID, o.Patch)
+			}
+			// The value is never merged: keep carries the stored one over (Merge already has, for
+			// a merge), set replaces it whole, clear drops it.
+			switch o.ValueMode {
+			case document.ValueSet:
+				candidate.Value = document.NormalizeValue(o.Value)
+			case document.ValueClear:
+				candidate.Value = nil
+			default:
+				if baseDoc != nil {
+					candidate.Value = baseDoc.Value
+				}
 			}
 			if err != nil {
 				violations = append(violations, OperationViolation{
@@ -654,14 +672,20 @@ func (b *branchDocuments) rebase(ops []document.Op, primaryTree codec.Hash) ([]d
 			if err != nil {
 				return nil, err
 			}
-			after := document.Document{ID: o.DocID, JSON: o.Patch}
+			after := document.StoredDocument(o)
 			rebased, err := after.RebasedOnto(before, onto)
 			if err != nil {
 				continue // not a JSON object: leave it for staging to reject as it always has
 			}
 			b.docs[o.DocID] = &after
 			primary[o.DocID] = &rebased
-			out[i] = document.WriteOp{DocID: o.DocID, Patch: rebased.JSON, Replace: true}
+			// A whole document, value spelled out: set it, or clear it - never keep, which would
+			// take the primary's value back over whatever the rebase decided.
+			mode := document.ValueClear
+			if len(rebased.Value) > 0 {
+				mode = document.ValueSet
+			}
+			out[i] = document.WriteOp{DocID: o.DocID, Patch: rebased.JSON, Replace: true, Value: rebased.Value, ValueMode: mode}
 		case document.DeleteOp:
 			b.docs[o.DocID] = nil
 			primary[o.DocID] = nil
@@ -689,7 +713,7 @@ func operationsAsStored(ops []document.Op, writes map[int]document.Document) []d
 		if !ok {
 			continue
 		}
-		out[index] = document.WriteOp{DocID: w.DocID, Patch: doc.JSON}
+		out[index] = document.WriteOp{DocID: w.DocID, Patch: doc.JSON, Value: doc.Value}
 	}
 	return out
 }

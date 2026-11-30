@@ -4,6 +4,7 @@ import dev.kdb.dag.CheckpointCommit
 import dev.kdb.document.KdbBranch
 import dev.kdb.document.KdbCommit
 import dev.kdb.document.KdbDocument
+import dev.kdb.document.KdbDocumentBody
 import dev.kdb.embed.SnapshotPersistence
 import dev.kdb.embed.SnapshotState
 import dev.kdb.storage.PlatformIoShim
@@ -78,7 +79,7 @@ internal suspend fun writeBodies(
     val sequence = SsTableSequence(io, namespaceId)
     for (d in documents) {
         val w = writer ?: DefaultSsTableWriter(io, namespaceId, 0, sequence = sequence).also { writer = it }
-        val body = d.json.encodeToByteArray()
+        val body = KdbDocumentBody.encode(d)
         w.put(d.contentHash, body)
         bytes += body.size + 32
         if (bytes >= BODY_TABLE_BYTES) {

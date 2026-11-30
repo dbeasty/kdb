@@ -135,6 +135,9 @@ func snapshotPageSeek(env IngestEnv, state snapshotState, tree document.Document
 			if d == nil {
 				return wire.SnapshotPageMessage{}, fmt.Errorf("peer sync: document %s of tree %s is not readable", ids[i], commit.DocumentTreeHash.Hex())
 			}
+			if len(d.Value) > 0 {
+				return wire.SnapshotPageMessage{}, fmt.Errorf("peer sync: document %s: %w", d.ID, storage.ErrDocumentValueNotSyncable)
+			}
 			if len(page.Docs) > 0 && size+len(d.JSON) > maxBytes {
 				page.Done = false
 				page.Next = page.Docs[len(page.Docs)-1].DocID
@@ -176,6 +179,9 @@ func snapshotPageScan(env IngestEnv, state snapshotState, commit document.Commit
 		for i, d := range docs {
 			if d == nil {
 				return wire.SnapshotPageMessage{}, fmt.Errorf("peer sync: document %s of tree %s is not readable", ids[start+i], commit.DocumentTreeHash.Hex())
+			}
+			if len(d.Value) > 0 {
+				return wire.SnapshotPageMessage{}, fmt.Errorf("peer sync: document %s: %w", d.ID, storage.ErrDocumentValueNotSyncable)
 			}
 			if len(page.Docs) > 0 && size+len(d.JSON) > maxBytes {
 				page.Done = false
