@@ -2,7 +2,7 @@
 
 Date: 2026-11-29. Status: **draft, waiting on review** (no code written yet).
 
-Source: passwordjar's request list (`passwordjar/docs/kdb-requests.md`, items 1 to 8). passwordjar
+Source: passwordjar's request list ([passwordjar-requests.md](passwordjar-requests.md), items 1 to 8). passwordjar
 stores, per record, client-encrypted JSON metadata plus one small encrypted secret, under a 128-bit
 HMAC-derived id, in a namespace with `history = none`. This note answers the open question in item 1
 and sets the order of work. Line references are to `d1767a52`.
