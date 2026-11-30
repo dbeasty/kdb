@@ -156,3 +156,13 @@ framing and every reader, (c) wire messages and the server, (d) the size cap pol
 3. Batch truncation at 12 MiB, continued with `MinCommit` (section 5). Acceptable, or should an
    oversized batch be refused outright?
 4. Cert mode names and the `require-match` second-factor rule (section 7).
+
+## Decisions (user, 2026-11-29)
+
+1. **A document field.** Agreed.
+2. **No downgrade once values are on.** When a namespace enables values, it writes the marker,
+   and a binary older than the marker's version refuses to open it.
+3. **Make the limits smaller so a batch fits.** The batch cap is set so that a full response
+   (ids × (max value + max JSON)) fits in one frame. If a response still won't fit, the request is
+   refused with `RESOURCE_EXHAUSTED`. There is no truncation and no continuation.
+4. **Cert principals: still open.** Explained to the user; waiting on their reply.
