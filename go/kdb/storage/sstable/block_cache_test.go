@@ -312,7 +312,7 @@ func TestBlockCacheConcurrentLookupsAndCompaction(t *testing.T) {
 	go func() {
 		defer writers.Done()
 		for i := 0; i < 20; i++ {
-			keys, h := writeSizedTable(t, io, ns, 40, 64, int64(i+600))
+			keys, h := writeStoreTable(t, store, 40, 64, int64(i+600))
 			store.AddTable(h)
 			record(keys)
 			mu.Lock()

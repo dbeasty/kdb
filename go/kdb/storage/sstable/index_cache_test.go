@@ -33,8 +33,22 @@ func (c *countingIO) ReadFromSegment(name string, offset int64, length int) ([]b
 // the segment on disk is about n*valueBytes plus the footer index.
 func writeSizedTable(tb testing.TB, shim storage.PlatformIOShim, ns string, n, valueBytes int, seed int64) ([]codec.Hash, Handle) {
 	tb.Helper()
+	return writeSizedTableWith(tb, NewDefaultWriter(shim, ns, 0), n, valueBytes, seed)
+}
+
+// writeStoreTable is writeSizedTable through store's own writer, which is how production
+// flushes: its partial table is registered with store (startWriting), so a concurrent Compact's
+// removePartialTables leaves it alone. A test that writes tables while the store compacts must
+// use this - a bare NewDefaultWriter's partial table looks like a dead merge's leftover and is
+// deleted from under it.
+func writeStoreTable(tb testing.TB, store *LsmBlobStore, n, valueBytes int, seed int64) ([]codec.Hash, Handle) {
+	tb.Helper()
+	return writeSizedTableWith(tb, store.NewWriter(0), n, valueBytes, seed)
+}
+
+func writeSizedTableWith(tb testing.TB, w *DefaultWriter, n, valueBytes int, seed int64) ([]codec.Hash, Handle) {
+	tb.Helper()
 	rng := rand.New(rand.NewSource(seed))
-	w := NewDefaultWriter(shim, ns, 0)
 	keys := make([]codec.Hash, n)
 	for i := 0; i < n; i++ {
 		v := make([]byte, valueBytes)
@@ -257,7 +271,9 @@ func TestIndexCacheConcurrentLookupAndCompaction(t *testing.T) {
 	go func() {
 		defer writers.Done()
 		for i := 0; i < 20; i++ {
-			keys, h := writeSizedTable(t, io, ns, 40, 32, int64(i+300))
+			// The store's writer, as a flush uses: a bare writer's partial table is fair game
+			// for the concurrent Compact's removePartialTables.
+			keys, h := writeStoreTable(t, store, 40, 32, int64(i+300))
 			store.AddTable(h)
 			mu.Lock()
 			all = append(all, keys...)

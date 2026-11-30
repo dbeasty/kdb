@@ -560,10 +560,23 @@ func (b *tableBuilder) finish() (int64, codec.Hash, error) {
 	if err != nil {
 		return 0, codec.Hash{}, err
 	}
-	var tableSize int64
+	// Every footer append is checked as flush checks the blocks': a segment deleted after the
+	// last block went down is otherwise re-created by the next append holding only the footer,
+	// and renamed into place as a table whose index points into its own footer text - every
+	// block read fails ("unsupported sstable block version 58", an ASCII digit) and the keys
+	// are lost. An unregistered writer's partial table being removed by a merge did exactly
+	// that (see TestFinishFailsWhenThePartialTableIsDeletedUnderIt).
+	tableSize := b.offset
 	err = encodeFooter(b.index, fileHash, b.buf, func(p []byte) error {
-		tableSize, err = appendAll(b.shim, b.segmentName, p)
-		return err
+		size, err := appendAll(b.shim, b.segmentName, p)
+		if err != nil {
+			return err
+		}
+		if want := tableSize + int64(len(p)); size != want {
+			return fmt.Errorf("sstable: %s is %d bytes after a footer append, expected %d", b.segmentName, size, want)
+		}
+		tableSize = size
+		return nil
 	})
 	if err != nil {
 		return 0, codec.Hash{}, err

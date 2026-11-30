@@ -189,7 +189,7 @@ func TestLookupNeverMissesUnderConcurrentCompaction(t *testing.T) {
 	go func() {
 		defer writers.Done()
 		for i := 0; i < 40; i++ {
-			keys, h := writeSizedTable(t, io, ns, 30, 32, int64(i+900))
+			keys, h := writeStoreTable(t, store, 30, 32, int64(i+900))
 			store.AddTable(h)
 			mu.Lock()
 			present = append(present, keys...)
