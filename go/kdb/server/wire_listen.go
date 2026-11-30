@@ -480,6 +480,9 @@ func internalErrorReply(message wire.Message) wire.Message {
 		// an unexpected reply type instead of as the error it is.
 		return multiCommitError(m, "", errors.New(msg))
 	}
+	if m, ok := message.(wire.DocumentGetBatchMessage); ok {
+		return documentGetBatchError(m, errors.New(msg))
+	}
 	namespace, sessionID := "", ""
 	switch m := message.(type) {
 	case wire.SqlExecMessage:
@@ -517,6 +520,8 @@ func (h *sqlWireConnHandler) dispatch(message wire.Message) wire.Message {
 		return h.handleTxRollback(msg)
 	case wire.DocumentGetMessage:
 		return h.handleDocumentGet(msg)
+	case wire.DocumentGetBatchMessage:
+		return h.handleDocumentGetBatch(msg)
 	case wire.UpsertMessage:
 		return h.handleUpsert(msg)
 	case wire.TransactionReplayMessage:

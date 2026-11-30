@@ -96,6 +96,9 @@ func appendBinaryBody(b []byte, message Message) ([]byte, bool) {
 		if out, ok := appendMoreBinaryBody(b, message); ok {
 			return out, true
 		}
+		if out, ok := appendDocumentBatchBody(b, message); ok {
+			return out, true
+		}
 		return appendAttachmentBody(b, message)
 	}
 	return b, true
@@ -385,6 +388,9 @@ func decodeBinaryBody(header Header, body []byte) (Message, error) {
 		msg = m
 	default:
 		m, ok := decodeMoreBinaryBody(header, r)
+		if !ok {
+			m, ok = decodeDocumentBatchBody(header, r)
+		}
 		if !ok {
 			m, ok = decodeAttachmentBody(header, r)
 		}

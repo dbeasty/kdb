@@ -95,25 +95,40 @@ from this release onward, because the current binaries don't check such a marker
 before it would still need a release note saying "do not downgrade past vX". The alternative is to
 accept the hazard and document it, as attachments did.
 
-## 5. Batch get (items 2 and 3)
+## 5. Batch get (items 2 and 3): built
 
-- New `DocumentGetBatch{Namespace, IDs []string, MinCommit, HashesOnly bool}`, which returns
-  `DocumentGetBatchResult{Namespace, CommitHex, Entries []{DocID, Present, ContentHash, JSON?,
-  Value?}, Error, ErrorCode, RetryAfterMs}`. This is a new message type pair (the next free type
-  ids), in both the JSON and the binary body.
-- **One snapshot.** All ids are read against one resolved main commit, after `MinCommit` is
-  satisfied, exactly like the single get. Entries come back in request order.
-- **Bounds.** At most 256 ids, and more is a typed error (`RESOURCE_EXHAUSTED`). The frame cap is
-  16 MiB, and 256 × 256 KiB values won't fit in one frame. So the response stops at a 12 MiB body
-  budget and sets `Truncated: true`. The served entries are a prefix of the request, and the client
-  asks for the rest with `MinCommit = CommitHex`. That is monotonic but not one snapshot. At
-  passwordjar's sizes (4 KiB records) truncation never happens.
-- **`HashesOnly`** returns `Present` and `ContentHash` without bodies, for repair scans.
-- **Auth.** Same read action as `DocumentGet`, checked once per batch.
-- The entry carries `Value` from the start, empty until item 1 lands, so the message changes only
-  once.
-- Kotlin: the wire DTOs and binary body only, to keep codec parity. `DocumentGet` itself is Go-only
-  on the server (`wire/types.go:53`), and the batch stays Go-only on the server too.
+Code: `go/kdb/wire/document_batch_ops.go`, `go/kdb/server/document_batch.go`,
+`go/kdb/client/batch_get.go`, Kotlin `kdb-wire/.../DocumentBatchWireBody.kt`.
+
+- **Messages.**
+  - `DOCUMENT_GET_BATCH` 0x58 has four fields: `namespace`, `ids`, `minCommit` and `hashesOnly`.
+    Each id is one repeated field of 16 raw bytes. The all-zero id is always written, because
+    it's a list element and not an unset value.
+  - `DOCUMENT_GET_BATCH_RESULT` 0x59 has `namespace`, `commitHex`, the entries, and
+    `error`/`errorCode`/`retryAfterMs`. Entries are a repeated nested field
+    `{1 id, 2 present, 3 contentHash, 4 json}`. Entry field 5 is reserved for the document value
+    (item 1).
+- **Binary only.** Both messages are always binary bodies (tag 2), like the attachment messages,
+  and there is no JSON form. A client sends them only after the handshake agrees feature
+  `doc-get-batch`, which the Go server acks and the Kotlin server doesn't.
+- **One snapshot.** The whole batch reads from one `HeadCommit`, with that tree pinned, after
+  `MinCommit` is satisfied. Entries come back in request order, and repeated ids are allowed.
+- **Bounds, refused rather than truncated.** A batch is refused whole with `RESOURCE_EXHAUSTED`
+  if it has more than 256 ids, or if its bodies come to more than 12 MiB. The client then asks
+  again with fewer ids.
+- **`hashesOnly`.** It reads the tree's hashes without loading bodies (`storage.DocumentHasher`),
+  except under an expiry policy, where it has to read bodies so that expired documents come back
+  absent, as they do in a full read.
+- **Auth.** Every id gets the same `DocumentReadAction` check before anything is read. The first
+  denial refuses the whole batch with `UNAUTHORIZED`, so the answer never reveals which of the
+  other ids exist. The batch takes one admission grant.
+- **Read-through projections.** Ids the projection doesn't hold are answered from the source,
+  as `ReadDocument` does.
+- **Go client.** `Client.GetBatch(ctx, ns, ids, BatchOptions{MinCommit, HashesOnly})`. The
+  returned `ContentHash` hex is the `ReplaceIf` token.
+- **Parity.** Go and Kotlin decode and re-encode the same seven golden frames
+  (`document_batch_ops_test.go`, `DocumentBatchWireTest.kt`). TypeScript isn't done; the Rust
+  client (item 8) is the consumer.
 
 ## 6. Loopback guard (item 5)
 

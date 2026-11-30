@@ -16,7 +16,7 @@ import (
 // in precisely the same zones - and the alternative, decoding first, would defeat the point.
 func opClassForMessage(t wire.MessageType) (OpClass, bool) {
 	switch t {
-	case wire.MsgDocumentGet:
+	case wire.MsgDocumentGet, wire.MsgDocumentGetBatch:
 		return ClassPointRead, true
 	case wire.MsgSqlExec, wire.MsgSearch:
 		return ClassScan, true

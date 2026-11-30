@@ -44,7 +44,7 @@ public const val WIRE_FEATURE_ATTACHMENT_PROOFS: String = "attachment-proofs"
 public val SUPPORTED_WIRE_FEATURES: List<String> =
     listOf(
         WIRE_FEATURE_BINARY, WIRE_FEATURE_BINARY_2, WIRE_FEATURE_ZSTD, WIRE_FEATURE_ATTACHMENTS,
-        WIRE_FEATURE_ATTACHMENT_PROOFS,
+        WIRE_FEATURE_ATTACHMENT_PROOFS, WIRE_FEATURE_DOC_GET_BATCH,
     )
 
 /** The features in [offered] this build supports; what a server acks. The others extend or
@@ -399,7 +399,7 @@ internal fun encodeBinaryBody(message: WireMessage): ByteArray? {
             w.optString(4, message.errorCode)
             w.optInt(5, message.retryAfterMs)
         }
-        else -> if (!encodeAttachmentBody(w, message)) return null
+        else -> if (!encodeDocumentBatchBody(w, message) && !encodeAttachmentBody(w, message)) return null
     }
     return w.finish()
 }
@@ -674,7 +674,8 @@ internal fun decodeBinaryBody(
             WireMessage.UpsertResult(header, namespace, commitHex, error, errorCode, retryAfterMs)
         }
         else ->
-            decodeAttachmentBody(header, r)
+            decodeDocumentBatchBody(header, r)
+                ?: decodeAttachmentBody(header, r)
                 ?: throw WireDecodeException("message type ${header.messageType} has no binary form")
     }
 }

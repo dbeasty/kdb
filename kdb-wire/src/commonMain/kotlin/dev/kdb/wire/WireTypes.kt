@@ -63,6 +63,11 @@ public enum class WireMessageType(public val code: Short) {
     ATTACHMENT_DATA(0x47),
     ATTACHMENT_LIST(0x48),
     ATTACHMENT_LIST_RESULT(0x49),
+
+    // Batch point reads (go/kdb/wire/document_batch_ops.go). Always binary bodies; sent only once
+    // WIRE_FEATURE_DOC_GET_BATCH is agreed. The Kotlin server does not serve them.
+    DOCUMENT_GET_BATCH(0x58),
+    DOCUMENT_GET_BATCH_RESULT(0x59),
     ;
 
     public companion object {
@@ -587,6 +592,28 @@ public sealed class WireMessage {
         val items: List<WireAttachmentInfo> = emptyList(),
         val error: String? = null,
         val errorCode: String? = null,
+    ) : WireMessage()
+
+    /** Up to [MAX_DOCUMENT_GET_BATCH_IDS] documents by id, read at one commit (DOCUMENT_GET_BATCH
+     * 0x58). [minCommit] is the single get's session token; [hashesOnly] leaves the bodies out. */
+    public data class DocumentGetBatch(
+        override val header: WireHeader,
+        val namespace: String,
+        val ids: List<KdbUuid> = emptyList(),
+        val minCommit: String = "",
+        val hashesOnly: Boolean = false,
+    ) : WireMessage()
+
+    /** One entry per requested id, in request order, all read at [commitHex]; or an error instead
+     * (DOCUMENT_GET_BATCH_RESULT 0x59). */
+    public data class DocumentGetBatchResult(
+        override val header: WireHeader,
+        val namespace: String,
+        val commitHex: String = "",
+        val entries: List<WireDocumentGetBatchEntry> = emptyList(),
+        val error: String? = null,
+        val errorCode: String? = null,
+        val retryAfterMs: Int = 0,
     ) : WireMessage()
 
     /** A batch of blob reads (peer sync, BLOB_FETCH 0x42). [maxBytes] bounds the result page. */

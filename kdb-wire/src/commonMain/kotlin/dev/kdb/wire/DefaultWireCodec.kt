@@ -18,7 +18,7 @@ internal class DefaultWireCodec(
         val type = message.header.messageType
         // Attachment messages are binary whatever was agreed: they have no JSON form, and are only
         // ever sent to a peer that negotiated them.
-        if (binaryFrames && coreBinaryForm(type) || binaryFrames2 && moreBinaryForm(type) || attachmentBinaryForm(type)) {
+        if (binaryFrames && coreBinaryForm(type) || binaryFrames2 && moreBinaryForm(type) || attachmentBinaryForm(type) || documentBatchBinaryForm(type)) {
             val body = encodeBinaryBody(message)
             if (body != null) {
                 var tag = TAG_BINARY
