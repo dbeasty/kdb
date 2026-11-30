@@ -92,7 +92,7 @@ func (e *ServerEngine) prefetchWindow(window []scanEntry) map[codec.Hash]documen
 				if _, done := out[h]; done {
 					continue
 				}
-				if doc, ok := verifiedDocument(wr.DocID, wr.Patch, h); ok {
+				if doc, ok := verifiedDocument(wr.DocID, wr.Patch, wr.Value, h); ok {
 					out[h] = doc
 				}
 			}

@@ -222,7 +222,7 @@ func filedByValueCount(t *testing.T, eng *engine.ServerEngine, bodies map[codec.
 	var hasher document.ContentHasher
 	n := 0
 	for id, body := range bodies {
-		byValue, found := eng.VersionFiledByValue(hasher.HashBytes(id, []byte(body)))
+		byValue, found := eng.VersionFiledByValue(hasher.HashBytes(id, []byte(body), nil))
 		if !found {
 			t.Fatalf("document %s has no record", id)
 		}

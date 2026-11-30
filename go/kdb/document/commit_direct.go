@@ -43,7 +43,11 @@ func lebLenOf(v int) int { return lebLen(uint32(v)) }
 func opBodyLen(op Op) int {
 	switch o := op.(type) {
 	case WriteOp:
-		return 2 + 16 + 2 + lebLenOf(len(o.Patch)) + len(o.Patch)
+		n := 2 + 16 + 2 + lebLenOf(len(o.Patch)) + len(o.Patch)
+		if len(o.Value) > 0 {
+			n += 3 + lebLenOf(len(o.Value)) + len(o.Value)
+		}
+		return n
 	case DeleteOp:
 		return 2 + 16
 	case FileWriteOp:
@@ -125,6 +129,11 @@ func appendCommitPayload(dst []byte, c *Commit, body int) []byte {
 			dst = appendUUID(dst, o.DocID)
 			dst = append(dst, 2, tagString)
 			dst = appendStr(dst, o.Patch)
+			if len(o.Value) > 0 {
+				dst = append(dst, 3, tagUnion, 1)
+				dst = appendLeb(dst, len(o.Value))
+				dst = append(dst, o.Value...)
+			}
 		case DeleteOp:
 			dst = append(dst, 1)
 			dst = appendLeb(dst, b)
@@ -322,7 +331,22 @@ func decodeOpDirect(branch byte, body []byte) (Op, bool) {
 		if !ok {
 			return nil, false
 		}
-		op = WriteOp{DocID: id, Patch: patch}
+		w := WriteOp{DocID: id, Patch: patch}
+		if r.pos < len(r.raw) {
+			if !field(3, tagUnion) {
+				return nil, false
+			}
+			marker, err := r.byte("")
+			if err != nil || marker != 1 {
+				return nil, false // a null value is written by omission, never as 0
+			}
+			v, err := r.lenPrefixed("")
+			if err != nil || len(v) == 0 {
+				return nil, false
+			}
+			w.Value = append([]byte(nil), v...)
+		}
+		op = w
 	case 1:
 		id, ok := uuid(1)
 		if !ok {

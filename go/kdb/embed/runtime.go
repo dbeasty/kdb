@@ -19,6 +19,11 @@ type EmbeddedKdbRuntime struct {
 	// attach is this runtime's attachment stores and settings (attachments.go).
 	attach attachmentState
 
+	// documentValueMaxBytes caps a write's document value (FileRuntimeOptions.DocumentValueMaxBytes);
+	// documentValuesOn is whether the namespace has the document-values feature.
+	documentValueMaxBytes int
+	documentValuesOn      bool
+
 	Catalog          string
 	DAG              dag.CommitDAG
 	Storage          storage.Adapter
@@ -303,3 +308,18 @@ func (r *EmbeddedKdbRuntime) withPeerFloor(window storage.RetentionWindow, now t
 	}
 	return w
 }
+
+// MaxDocumentValueBytes is the largest document value any namespace may allow: values are for
+// small secrets and keys, carried inline with their document, never for files (use attachments).
+const MaxDocumentValueBytes = 256 << 10
+
+// DefaultDocumentValueMaxBytes is the cap a deployment that turns values on without naming one
+// gets.
+const DefaultDocumentValueMaxBytes = 64 << 10
+
+// DocumentValueMaxBytes is the cap on a write's document value, 0 when this runtime takes none.
+func (rt *EmbeddedKdbRuntime) DocumentValueMaxBytes() int { return rt.documentValueMaxBytes }
+
+// DocumentValuesOn reports whether the namespace's documents may carry values: its marker records
+// the feature.
+func (rt *EmbeddedKdbRuntime) DocumentValuesOn() bool { return rt.documentValuesOn }

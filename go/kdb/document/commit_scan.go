@@ -33,20 +33,23 @@ import (
 //	field 6 = leb128(id) tag(Array) leb128(n) op*
 //	op      = branch(u8) leb128(len) fields...   union of OpWrite (0), OpDelete, OpFileWrite, OpSchemaMigration
 //	OpWrite = leb128(1) tag(Fixed) uuid(16)  leb128(2) tag(String) leb128(len) patch
-func ScanCommitWrites(payload []byte, docID codec.UUID, fn func(patch []byte) bool) error {
-	return scanWrites(payload, func(id codec.UUID, patch []byte) bool {
-		return id != docID || fn(patch)
+//	          [leb128(3) tag(Union) 0x01 leb128(len) value]   the document's value, when it has one
+//
+// value is nil for a write without one, and aliases payload like patch.
+func ScanCommitWrites(payload []byte, docID codec.UUID, fn func(patch, value []byte) bool) error {
+	return scanWrites(payload, func(id codec.UUID, patch, value []byte) bool {
+		return id != docID || fn(patch, value)
 	})
 }
 
 // ScanAllCommitWrites is ScanCommitWrites for every document: fn sees each OpWrite's document and
 // patch, in operation order, until it returns false. patch aliases payload, valid only during the
 // call. For reading a log front to back without building a commit per frame.
-func ScanAllCommitWrites(payload []byte, fn func(docID codec.UUID, patch []byte) bool) error {
+func ScanAllCommitWrites(payload []byte, fn func(docID codec.UUID, patch, value []byte) bool) error {
 	return scanWrites(payload, fn)
 }
 
-func scanWrites(payload []byte, fn func(docID codec.UUID, patch []byte) bool) error {
+func scanWrites(payload []byte, fn func(docID codec.UUID, patch, value []byte) bool) error {
 	var s commitScanner
 	s.raw = payload
 	slab, err := s.lenPrefixed("commit payload")
@@ -171,7 +174,7 @@ func scanWrites(payload []byte, fn func(docID codec.UUID, patch []byte) bool) er
 // scanOperations walks the operations array, calling fn for each write until it returns false
 // (recorded in *stopped). The walk itself always finishes, so a payload is held to the same
 // layout however early fn stops.
-func (s *commitScanner) scanOperations(fn func(codec.UUID, []byte) bool, stopped *bool) error {
+func (s *commitScanner) scanOperations(fn func(codec.UUID, []byte, []byte) bool, stopped *bool) error {
 	n, err := s.uvarint("operation count")
 	if err != nil {
 		return err
@@ -194,60 +197,80 @@ func (s *commitScanner) scanOperations(fn func(codec.UUID, []byte) bool, stopped
 		if branch != 0 || *stopped {
 			continue
 		}
-		id, patch, err := scanOpWrite(body)
+		id, patch, value, err := scanOpWrite(body)
 		if err != nil {
 			return err
 		}
-		if !fn(id, patch) {
+		if !fn(id, patch, value) {
 			*stopped = true
 		}
 	}
 	return nil
 }
 
-// scanOpWrite reads an OpWrite record's docId and patch, skipping unknown primitive fields as the
-// codec would. Both fields are required, as OpFromValue requires them.
-func scanOpWrite(body []byte) (id codec.UUID, patch []byte, err error) {
+// scanOpWrite reads an OpWrite record's docId, patch and value, skipping unknown primitive fields
+// as the codec would. docId and patch are required, as OpFromValue requires them; value is nil
+// when absent (or null).
+func scanOpWrite(body []byte) (id codec.UUID, patch, value []byte, err error) {
 	r := commitScanner{raw: body}
 	var hasID, hasPatch bool
 	for r.pos < len(r.raw) {
 		fid, err := r.uvarint("OpWrite field id")
 		if err != nil {
-			return id, nil, err
+			return id, nil, nil, err
 		}
 		tag, err := r.byte("OpWrite field tag")
 		if err != nil {
-			return id, nil, err
+			return id, nil, nil, err
 		}
 		switch fid {
 		case 1:
 			if err := r.expectTag(tag, schema.PhysicalFixed); err != nil {
-				return id, nil, err
+				return id, nil, nil, err
 			}
 			if err := r.skip(16, "OpWrite docId"); err != nil {
-				return id, nil, err
+				return id, nil, nil, err
 			}
 			b := r.raw[r.pos-16 : r.pos]
 			id = codec.UUID{MSB: int64(binary.BigEndian.Uint64(b)), LSB: int64(binary.BigEndian.Uint64(b[8:]))}
 			hasID = true
 		case 2:
 			if err := r.expectTag(tag, schema.PhysicalString); err != nil {
-				return id, nil, err
+				return id, nil, nil, err
 			}
 			if patch, err = r.lenPrefixed("OpWrite patch"); err != nil {
-				return id, nil, err
+				return id, nil, nil, err
 			}
 			hasPatch = true
+		case 3:
+			if err := r.expectTag(tag, schema.PhysicalUnion); err != nil {
+				return id, nil, nil, err
+			}
+			marker, err := r.byte("OpWrite value marker")
+			if err != nil {
+				return id, nil, nil, err
+			}
+			switch marker {
+			case 0:
+				value = nil
+			case 1:
+				if value, err = r.lenPrefixed("OpWrite value"); err != nil {
+					return id, nil, nil, err
+				}
+				value = NormalizeValue(value)
+			default:
+				return id, nil, nil, NewCommitDecodeError("OpWrite value: bad nullable marker", nil)
+			}
 		default:
 			if err := r.skipPrimitive(tag); err != nil {
-				return id, nil, err
+				return id, nil, nil, err
 			}
 		}
 	}
 	if !hasID || !hasPatch {
-		return id, nil, NewCommitDecodeError("OpWrite: missing field", nil)
+		return id, nil, nil, NewCommitDecodeError("OpWrite: missing field", nil)
 	}
-	return id, patch, nil
+	return id, patch, value, nil
 }
 
 // commitScanner is a bounds-checked cursor over encoded bytes that never copies them.

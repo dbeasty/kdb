@@ -15,6 +15,7 @@ import (
 
 	"github.com/limidus/kdb/go/kdb/codec"
 	"github.com/limidus/kdb/go/kdb/document"
+	"github.com/limidus/kdb/go/kdb/storage"
 	"github.com/limidus/kdb/go/kdb/storage/attachstore"
 	"github.com/limidus/kdb/go/kdb/wire"
 )
@@ -832,6 +833,9 @@ func withAttachmentOnlyChanges(env IngestEnv, page *wire.ProjectPageMessage, fil
 		}
 		if doc == nil || !sql.EvalPredicate(filter, *doc, schema.None(), nil) || (canRead != nil && !canRead(id)) {
 			continue
+		}
+		if len(doc.Value) > 0 {
+			return fmt.Errorf("peer sync: document %s: %w", id, storage.ErrDocumentValueNotSyncable)
 		}
 		page.Writes = append(page.Writes, wire.SnapshotDoc{DocID: id.String(), Body: doc.JSON})
 	}

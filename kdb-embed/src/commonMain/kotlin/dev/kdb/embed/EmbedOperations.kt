@@ -111,7 +111,7 @@ private suspend fun materializeSingleCommit(
     for (op in commit.operations) {
         when (op) {
             is KdbOp.Write ->
-                runtime.storage.putDocument(namespaceId, KdbDocument(op.docId, op.patch))
+                runtime.storage.putDocument(namespaceId, KdbDocument(op.docId, op.patch, op.value))
             is KdbOp.Delete -> runtime.storage.deleteDocument(namespaceId, op.docId)
             // Attachments are not in the document tree: the DAG derives their table (below).
             is KdbOp.FileWrite, is KdbOp.SchemaMigration, is KdbOp.AttachmentPut, is KdbOp.AttachmentDelete -> {}

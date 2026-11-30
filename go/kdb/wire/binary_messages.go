@@ -134,7 +134,7 @@ func binarySizeHint(message Message) int {
 		for _, op := range m.Payload.Operations {
 			n += 64
 			if w, ok := op.(document.WriteOp); ok {
-				n += len(w.Patch)
+				n += len(w.Patch) + len(w.Value)
 			}
 		}
 		return n

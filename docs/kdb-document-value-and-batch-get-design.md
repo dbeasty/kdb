@@ -202,3 +202,49 @@ To start with, kdb-service runs on the same host as Vaultwarden:
 
 Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust client, then item 4
 (reduced).
+
+## Item 1 as built (part 1: model, storage, marker)
+
+- **Model.** `document.Document` gets `Value []byte`, and `DocumentBody` and `OpWrite` get field
+  3 (`Nullable<bytes>`, omitted when empty), so existing hashes and commits are unchanged. The
+  goldens are pinned in `go/kdb/document/document_value_test.go`, and Kotlin reproduces them in
+  `DocumentValueGoldenTest.kt`. That covers the body, the content hash, a commit and its hash, and
+  the stored-body framing.
+- **Requests.** `WriteOp.ValueMode` (keep, set or clear) is request-only, like `Replace`. Staging
+  resolves it, and the stored op carries the resulting `Value`.
+  - A merge keeps the value.
+  - A replace keeps it too, so a replace reads the stored document when the namespace may hold
+    values. `storage.ValueTracker` says whether it may.
+  - A merge rebase spells the value out as set or clear.
+  - Kotlin has no clear: it refuses one rather than dropping it.
+- **Stored bodies.** A body is `0x00 || uvarint(len json) || json || value`, and a body without a
+  value is unchanged (`document.EncodeBody`/`DecodeBody`, Kotlin `KdbDocumentBody`). Every place
+  that stores a body uses it:
+  - the resident body arena,
+  - the `history = none` blob copies,
+  - large-frame filing and re-filing,
+  - snapshot install,
+  - Kotlin's checkpoint open and snapshot tables.
+- **Commit encodings carry the value.**
+  - The direct commit codec and `ScanCommitWrites` hand over the value alongside the patch.
+  - The JSON `opDto` carries `value` (base64) and `valueMode`.
+  - The binary `DeltaCommit` op carries fields 14 and 15.
+- **Turning values on.** Values are turned on per namespace with
+  `FileRuntimeOptions.DocumentValueMaxBytes`, capped at 256 KiB (default 64 KiB when on).
+  Turning them on records `features: ["document-values"]` in the namespace marker (`meta.json`)
+  before any write.
+  - Go and Kotlin builds from this one on refuse to open a namespace whose marker names a
+    feature they don't know.
+  - Builds from before this one can't check the marker: **don't downgrade a namespace that has
+    values below this release.** The release notes must say so.
+- **Peer sync doesn't carry values yet.** Commits do carry them, through the stored op. But every
+  path that would hand a document over as JSON alone refuses with
+  `storage.ErrDocumentValueNotSyncable`, never dropping the value:
+  - snapshot pages,
+  - streaming the tree's bodies,
+  - document fetch,
+  - repair,
+  - projection pages.
+
+  passwordjar runs a single node, so that's enough for now. Carrying values through snapshot and
+  fetch is a later item.

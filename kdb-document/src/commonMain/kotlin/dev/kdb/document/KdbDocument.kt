@@ -15,12 +15,23 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlin.LazyThreadSafetyMode
 
 /**
- * A KDB document: stable identity + canonical JSON object text.
+ * A KDB document: stable identity + canonical JSON object text, plus an optional bounded opaque
+ * [value] (Go: Document.Value; docs/kdb-document-value-and-batch-get-design.md). The value is in the
+ * content hash, written and read with the JSON, never merged, and invisible to SQL. Null and empty
+ * are the same: no value. It is never printed: [toString] shows only its length.
  */
 public data class KdbDocument(
     public val id: KdbUuid,
     public val json: String,
+    public val value: ByteArray? = null,
 ) {
+    override fun equals(other: Any?): Boolean =
+        other is KdbDocument && id == other.id && json == other.json && sameValue(value, other.value)
+
+    override fun hashCode(): Int = 31 * (31 * id.hashCode() + json.hashCode()) + (value?.takeIf { it.isNotEmpty() }?.contentHashCode() ?: 0)
+
+    override fun toString(): String = "KdbDocument(id=$id, json=$json, value=${value?.let { "${it.size} bytes" } ?: "none"})"
+
     private val contentHashLazy =
         lazy(LazyThreadSafetyMode.PUBLICATION) {
             computeContentHash(this)
@@ -29,13 +40,12 @@ public data class KdbDocument(
     public val contentHash: KdbHash
         get() = contentHashLazy.value
 
-    public fun toDocumentBodyValue(): KdbValue =
-        KdbValue.RecordVal(
-            mapOf(
-                1 to id.toUuidVal(),
-                2 to KdbValue.StringVal(json),
-            ),
-        )
+    public fun toDocumentBodyValue(): KdbValue {
+        val fields = mutableMapOf<Int, KdbValue>(1 to id.toUuidVal(), 2 to KdbValue.StringVal(json))
+        val v = value
+        fields[3] = if (v != null && v.isNotEmpty()) KdbValue.BytesVal(v) else KdbValue.Null
+        return KdbValue.RecordVal(fields)
+    }
 
     public fun merge(patchJson: String): KdbDocument {
         val baseEl =
@@ -65,7 +75,8 @@ public data class KdbDocument(
                     put(k, v)
                 }
             }
-        return KdbDocument(id, jsonParser.encodeToString(JsonObject.serializer(), merged))
+        // A merge patch is JSON only: the value is carried over untouched.
+        return KdbDocument(id, jsonParser.encodeToString(JsonObject.serializer(), merged), value)
     }
 
     /**
@@ -99,7 +110,9 @@ public data class KdbDocument(
                     if (k !in target && changed(v, prev[k])) put(k, v)
                 }
             }
-        return KdbDocument(id, jsonParser.encodeToString(JsonObject.serializer(), rebased))
+        // The value is one more root-level field: ours if we changed it, otherwise onto's.
+        val rebasedValue = if (!sameValue(value, before?.value)) value else onto?.value
+        return KdbDocument(id, jsonParser.encodeToString(JsonObject.serializer(), rebased), normalizeValue(rebasedValue))
     }
 
     /** An absent value differs from every present one, JSON null included. */
@@ -123,7 +136,7 @@ public data class KdbDocument(
 
     public fun withJson(newJson: String): KdbDocument {
         validateObjectJson(newJson)
-        return KdbDocument(id, newJson)
+        return KdbDocument(id, newJson, value)
     }
 
     public companion object {
@@ -158,7 +171,13 @@ public data class KdbDocument(
             } catch (e: DocumentDecodeException) {
                 throw DocumentDecodeException(e.message ?: "bad json", docId = idVal.toKdbUuid(), cause = e)
             }
-            return KdbDocument(idVal.toKdbUuid(), js)
+            val v =
+                when (val f = rec.fields[3]) {
+                    null, KdbValue.Null -> null
+                    is KdbValue.BytesVal -> normalizeValue(f.v)
+                    else -> throw DocumentDecodeException("DocumentBody value must be bytes", docId = idVal.toKdbUuid())
+                }
+            return KdbDocument(idVal.toKdbUuid(), js, v)
         }
 
         private fun validateObjectJson(json: String) {
@@ -181,3 +200,14 @@ public fun computeContentHash(doc: KdbDocument): KdbHash {
     val bytes = doc.toDocumentBodyValue().encodeToBytes(DocumentBodyType, reg)
     return KdbHash.fromBytes(sha256Digest(bytes))
 }
+
+/** A zero-length value is no value (Go: NormalizeValue). */
+public fun normalizeValue(v: ByteArray?): ByteArray? = if (v == null || v.isEmpty()) null else v
+
+/** Whether two values are the same, null and empty being the same. */
+internal fun sameValue(
+    a: ByteArray?,
+    b: ByteArray?,
+): Boolean = (normalizeValue(a) ?: EMPTY_VALUE).contentEquals(normalizeValue(b) ?: EMPTY_VALUE)
+
+private val EMPTY_VALUE = ByteArray(0)

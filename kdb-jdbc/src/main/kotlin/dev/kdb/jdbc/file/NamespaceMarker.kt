@@ -81,4 +81,36 @@ internal object NamespaceMarker {
         dataRoot: String,
         namespaceId: String,
     ): List<String> = roots(dataRoot, namespaceId).shallowRoots
+
+    /** Every on-disk feature this build reads (Go: knownNamespaceFeatures). */
+    private val KNOWN_FEATURES = setOf("document-values")
+
+    /**
+     * Refuses a namespace whose marker names a feature this build does not read (Go:
+     * checkNamespaceFeatures): a newer build wrote it, and opening it here could lose data.
+     */
+    fun checkFeatures(
+        dataRoot: String,
+        namespaceId: String,
+    ) {
+        val path = NamespacePaths.metaFile(dataRoot, namespaceId)
+        if (!Files.isRegularFile(path)) return
+        val marker = runCatching { Json.parseToJsonElement(Files.readString(path)) }.getOrNull() as? JsonObject ?: return
+        val features = (marker["features"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content } ?: return
+        for (f in features) {
+            if (f !in KNOWN_FEATURES) {
+                throw UnknownNamespaceFeatureException(namespaceId, f)
+            }
+        }
+    }
 }
+
+/** A namespace whose marker names an on-disk feature this build does not implement (Go:
+ * UnknownNamespaceFeatureError). */
+public class UnknownNamespaceFeatureException(
+    public val namespaceId: String,
+    public val feature: String,
+) : IllegalStateException(
+        "kdb: namespace $namespaceId uses \"$feature\", which this build of KDB does not support; open it with the " +
+            "build that wrote it or a newer one",
+    )

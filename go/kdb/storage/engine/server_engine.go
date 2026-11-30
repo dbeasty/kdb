@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"errors"
 	"github.com/limidus/kdb/go/kdb/storage/deltaindex"
 	"sync"
@@ -26,6 +27,8 @@ type ServerEngine struct {
 	// bodiesExternal is set once some document bodies exist only in the blob store - see
 	// MaterializeLiveBodies - so cold reads consult it in every history mode.
 	bodiesExternal atomic.Bool
+	// valuesInUse: some document of this namespace has carried a value (storage.ValueTracker).
+	valuesInUse atomic.Bool
 	// largeCommitBodies and largeFrameRefiled count versions filed by value (large_frame_bodies.go).
 	largeCommitBodies, largeFrameRefiled atomic.Int64
 	// retainLive overrides config.Retain once something has set the
@@ -528,9 +531,19 @@ func (e *ServerEngine) RecoverBlobsFromWal() error {
 // PutDocument stages doc; it is not visible via GetDocument until
 // CommitTree flushes staged writes.
 func (e *ServerEngine) PutDocument(namespaceID string, doc document.Document) error {
+	if len(doc.Value) > 0 && !e.valuesInUse.Load() {
+		e.valuesInUse.Store(true)
+	}
 	e.pending.Put(doc)
 	return nil
 }
+
+// ValuesInUse is storage.ValueTracker: whether a document of this namespace has carried a value
+// since it was opened, or its marker says one has.
+func (e *ServerEngine) ValuesInUse(string) bool { return e.valuesInUse.Load() }
+
+// MarkValuesInUse is storage.ValueTracker.
+func (e *ServerEngine) MarkValuesInUse(string) { e.valuesInUse.Store(true) }
 
 func (e *ServerEngine) GetDocument(namespaceID string, docID codec.UUID, atCommit codec.Hash) (*document.Document, error) {
 	tree, ok, err := e.treeAt(atCommit)
@@ -567,6 +580,7 @@ func (e *ServerEngine) GetDocument(namespaceID string, docID codec.UUID, atCommi
 // preparedVersion is a version's content hash and leaf spine, worked out ahead of CommitTree.
 type preparedVersion struct {
 	json  string
+	value []byte
 	hash  codec.Hash
 	spine *document.LeafSpine
 }
@@ -589,7 +603,7 @@ func (e *ServerEngine) PrepareVersion(namespaceID string, doc document.Document)
 	if err != nil {
 		return
 	}
-	pv := preparedVersion{json: doc.JSON, hash: h, spine: document.NewLeafSpine(doc.ID, h)}
+	pv := preparedVersion{json: doc.JSON, value: doc.Value, hash: h, spine: document.NewLeafSpine(doc.ID, h)}
 	e.preparedMu.Lock()
 	if e.prepared == nil || len(e.prepared) >= maxPreparedVersions {
 		e.prepared = make(map[codec.UUID][]preparedVersion)
@@ -609,7 +623,8 @@ func (e *ServerEngine) versionHashes(doc document.Document) (codec.Hash, *docume
 	e.preparedMu.Lock()
 	pvs := e.prepared[doc.ID]
 	for i := range pvs {
-		if pvs[i].json != doc.JSON {
+		// The value is part of the version: the same JSON with another value is another hash.
+		if pvs[i].json != doc.JSON || !bytes.Equal(pvs[i].value, doc.Value) {
 			continue
 		}
 		pv := pvs[i]

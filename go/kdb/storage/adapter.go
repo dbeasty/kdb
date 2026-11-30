@@ -175,8 +175,25 @@ type SnapshotApplier interface {
 	ApplySnapshotBatch(namespaceID string, docs []document.Document) (document.DocumentTree, error)
 }
 
+// ValueTracker is implemented by adapters that know whether any document of a namespace has ever
+// carried a value (document.Document.Value). A write that keeps its document's value but does not
+// otherwise read the stored document (a replace) has to read it when one might exist; one that
+// knows none does skips the read. An adapter that does not implement it is assumed to hold values.
+type ValueTracker interface {
+	ValuesInUse(namespaceID string) bool
+	// MarkValuesInUse records that the namespace holds values: at open, from the namespace's
+	// marker, before any write is staged. Never cleared.
+	MarkValuesInUse(namespaceID string)
+}
+
 // ErrTreeBodiesUnsupported: see TreeBodyStreamer.
 var ErrTreeBodiesUnsupported = errors.New("storage: this adapter cannot stream a tree's bodies")
+
+// ErrDocumentValueNotSyncable is returned where a document carrying a value (document.Document.Value)
+// would leave this node as JSON alone - a snapshot, a document fetch, a repair - because peer sync
+// does not carry values yet. Refusing is the point: a peer that took the JSON would hold the
+// document without its value, and its next write of it would drop the value for everyone.
+var ErrDocumentValueNotSyncable = errors.New("storage: this document has a value, which peer sync does not carry yet")
 
 // TreeBodyStreamer is implemented by adapters that can hand over the bodies a tree names in
 // whatever order is cheapest for them to read - for the engine, the order of its log - rather

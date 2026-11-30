@@ -195,7 +195,10 @@ func appendOp(b []byte, op document.Op) []byte {
 		b = appendInt(b, 1, binOpWrite)
 		b = appendUUID(b, 2, o.DocID)
 		b = appendRawString(b, 3, o.Patch)
-		return appendBool(b, 4, o.Replace)
+		b = appendBool(b, 4, o.Replace)
+		// 14, 15: the document's value and, on a request, what to do with it (op_mapper.go).
+		b = appendBytes(b, 14, o.Value)
+		return appendInt(b, 15, int64(o.ValueMode))
 	case document.DeleteOp:
 		b = appendInt(b, 1, binOpDelete)
 		return appendUUID(b, 2, o.DocID)
@@ -641,6 +644,10 @@ func decodeOp(r *binReader) document.Op {
 			attach.Name = r.str(wt)
 		case 13:
 			attach.Scheme = byte(r.int(wt))
+		case 14:
+			write.Value = document.NormalizeValue(cloneBytes(r.bytes(wt)))
+		case 15:
+			write.ValueMode = document.ValueMode(r.int(wt))
 		default:
 			r.skip(wt)
 		}
@@ -655,6 +662,10 @@ func decodeOp(r *binReader) document.Op {
 	case binOpWrite:
 		if !hasPatch {
 			r.fail("binary write operation has no patch")
+			return nil
+		}
+		if write.ValueMode > document.ValueClear {
+			r.fail("binary write operation has an unknown value mode")
 			return nil
 		}
 		return write

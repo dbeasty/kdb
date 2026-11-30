@@ -52,18 +52,18 @@ func (e *ServerEngine) RefileVersions(ctx context.Context) (RefileStats, error) 
 			}
 			st.Frames++
 			total := frameBodyBytes(payload)
-			_ = document.ScanAllCommitWrites(payload, func(id codec.UUID, patch []byte) bool {
-				h := hasher.HashBytes(id, patch)
+			_ = document.ScanAllCommitWrites(payload, func(id codec.UUID, patch, value []byte) bool {
+				h := hasher.HashBytes(id, patch, value)
 				raw := e.memTable.Get(h)
 				if raw == nil {
 					return true
 				}
 				_, _, isLocation := decodeDocumentLocation(raw)
-				byValue := threshold > 0 && filedByValue(total-int64(len(patch)), threshold)
+				byValue := threshold > 0 && filedByValue(total-int64(document.BodyLen(len(patch), len(value))), threshold)
 				switch {
 				case byValue && isLocation:
 					// Copied: patch aliases the payload, which the stream reuses.
-					e.memTable.Put(h, []byte(string(patch)))
+					e.memTable.Put(h, document.AppendBody(nil, patch, value))
 					st.ToValue++
 				case !byValue && !isLocation:
 					// The body may have been filed from another frame holding the same bytes;

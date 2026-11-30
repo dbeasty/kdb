@@ -118,10 +118,14 @@ func (e *ServerEngine) applySnapshotBatchLocked(docs []document.Document) (docum
 		entries = make([]document.TreeEntry, 0, len(docs))
 	}
 	for _, doc := range docs {
-		h := hasher.Hash(doc.ID, doc.JSON)
+		h := hasher.HashDocument(doc)
 		changed = append(changed, TreeChange{DocID: doc.ID, ContentHash: h})
 		// Put copies the value into the memtable's arena, so the body's own bytes can be lent.
-		e.memTable.Put(h, unsafe.Slice(unsafe.StringData(doc.JSON), len(doc.JSON)))
+		if len(doc.Value) > 0 {
+			e.memTable.Put(h, document.EncodeBody(doc))
+		} else {
+			e.memTable.Put(h, unsafe.Slice(unsafe.StringData(doc.JSON), len(doc.JSON)))
+		}
 		if !bounded {
 			// CommitTree's pin discipline, unbounded: the live tree's versions stay pinned.
 			// Distinct ids read the same previous version from the batch's base as from the
@@ -209,10 +213,14 @@ func (e *ServerEngine) StreamTreeBodies(namespaceID string, tree document.Docume
 				var fnErr error
 				// A payload the scanner will not walk is skipped like a damaged frame: its
 				// documents are read the ordinary way.
-				_ = document.ScanAllCommitWrites(payload, func(id codec.UUID, patch []byte) bool {
+				_ = document.ScanAllCommitWrites(payload, func(id codec.UUID, patch, value []byte) bool {
 					want, ok := tree.HashFor(id)
-					if !ok || hasher.HashBytes(id, patch) != want {
+					if !ok || hasher.HashBytes(id, patch, value) != want {
 						return true
+					}
+					if len(value) > 0 {
+						fnErr = storage.ErrDocumentValueNotSyncable
+						return false
 					}
 					fnErr = fn(id, string(patch))
 					return fnErr == nil
@@ -237,8 +245,11 @@ func (e *ServerEngine) StreamTreeBodies(namespaceID string, tree document.Docume
 					continue
 				}
 				want, ok := tree.HashFor(w.DocID)
-				if !ok || hasher.Hash(w.DocID, w.Patch) != want {
+				if !ok || hasher.HashBytes(w.DocID, []byte(w.Patch), w.Value) != want {
 					continue
+				}
+				if len(w.Value) > 0 {
+					return storage.ErrDocumentValueNotSyncable
 				}
 				if err := fn(w.DocID, w.Patch); err != nil {
 					return err

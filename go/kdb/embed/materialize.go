@@ -46,7 +46,7 @@ func MaterializeCommit(store storage.Adapter, d *dag.InMemoryCommitDag, namespac
 	for _, op := range commit.Operations {
 		switch o := op.(type) {
 		case document.WriteOp:
-			if err := store.PutDocument(namespaceID, document.Document{ID: o.DocID, JSON: o.Patch}); err != nil {
+			if err := store.PutDocument(namespaceID, document.StoredDocument(o)); err != nil {
 				return err
 			}
 		case document.DeleteOp:

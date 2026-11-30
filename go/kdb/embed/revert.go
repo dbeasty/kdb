@@ -138,7 +138,7 @@ func RevertTo(rt *EmbeddedKdbRuntime, namespaceID, spec string) (res RevertResul
 		if err := rt.Storage.PutDocument(namespaceID, *doc); err != nil {
 			return RevertResult{}, err
 		}
-		ops = append(ops, document.WriteOp{DocID: docID, Patch: doc.JSON})
+		ops = append(ops, document.WriteOp{DocID: docID, Patch: doc.JSON, Value: doc.Value})
 		restored++
 	}
 	removed := 0

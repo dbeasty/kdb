@@ -209,7 +209,7 @@ func (s *shardedDocByHashStore) shardFor(h codec.Hash) *docHashShard {
 // of the record and index entry that locate it. Tiny documents therefore still count for
 // something, so a store of many of them is bounded too.
 func entrySizeBytes(doc document.Document) int64 {
-	return int64(len(doc.JSON)) + docHashEntryOverhead
+	return int64(document.BodyLen(len(doc.JSON), len(doc.Value))) + docHashEntryOverhead
 }
 
 // Put stores doc under h, copying its body into the shard's arena. A version already resident
@@ -224,10 +224,16 @@ func (s *shardedDocByHashStore) Put(h codec.Hash, doc document.Document) {
 		}
 		return
 	}
-	chunk, off := sh.appendBody(doc.JSON)
+	// The arena holds the stored body (document.AppendBody): the JSON alone, or framed with the
+	// document's value.
+	body := doc.JSON
+	if len(doc.Value) > 0 {
+		body = string(document.EncodeBody(doc))
+	}
+	chunk, off := sh.appendBody(body)
 	i := sh.allocSlot()
 	r := &sh.slots[i]
-	*r = bodyRec{hash: h, id: doc.ID, chunk: chunk, off: off, n: uint32(len(doc.JSON)), prev: noSlot, next: noSlot}
+	*r = bodyRec{hash: h, id: doc.ID, chunk: chunk, off: off, n: uint32(len(body)), prev: noSlot, next: noSlot}
 	// Pinned before it was stored (the engine pins a version before its commit is written)
 	// carries its count across; otherwise this is a new, evictable entry.
 	if n, ok := sh.pinned[h]; ok {
@@ -303,7 +309,8 @@ func (s *shardedDocByHashStore) Get(h codec.Hash) (document.Document, bool) {
 		// cache line between cores, which is most of what the ring update cost.
 		r.off |= slotReferenced
 	}
-	doc := document.Document{ID: r.id, JSON: sh.bodyString(r.chunk, r.off&^slotReferenced, r.n)}
+	json, value := document.SplitBodyString(sh.bodyString(r.chunk, r.off&^slotReferenced, r.n))
+	doc := document.Document{ID: r.id, JSON: json, Value: value}
 	sh.mu.Unlock()
 	return doc, true
 }

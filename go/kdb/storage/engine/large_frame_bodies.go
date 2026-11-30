@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"github.com/limidus/kdb/go/kdb/codec"
 	"github.com/limidus/kdb/go/kdb/document"
 	"github.com/limidus/kdb/go/kdb/storage"
@@ -62,7 +63,7 @@ func (e *ServerEngine) fileBodiesOfLargeCommit(changed []TreeChange, segmentSeq,
 			return false
 		}
 		docs[i] = d
-		total += int64(len(d.JSON))
+		total += int64(document.BodyLen(len(d.JSON), len(d.Value)))
 	}
 	if total < threshold {
 		return false
@@ -72,12 +73,12 @@ func (e *ServerEngine) fileBodiesOfLargeCommit(changed []TreeChange, segmentSeq,
 		// What a read of this version through the frame would decompress besides the version
 		// itself. A commit of one large document costs its reader nothing extra: it keeps its
 		// location, and the log stays its only copy.
-		own := int64(len(docs[i].JSON))
+		own := int64(document.BodyLen(len(docs[i].JSON), len(docs[i].Value)))
 		if !filedByValue(total-own, threshold) {
 			e.putDocumentLocation(c.ContentHash, segmentSeq, frameOffset)
 			continue
 		}
-		e.memTable.Put(c.ContentHash, []byte(docs[i].JSON))
+		e.memTable.Put(c.ContentHash, document.EncodeBody(docs[i]))
 		filed++
 	}
 	e.largeCommitBodies.Add(int64(filed))
@@ -105,13 +106,14 @@ func (e *ServerEngine) documentFromLargeFrame(docID codec.UUID, contentHash code
 	err := pr.ReadPayloadAt(storage.DeltaSegmentRef{NamespaceID: dr.namespaceID, SequenceNumber: segmentSeq}, frameOffset, func(payload []byte) error {
 		total := frameBodyBytes(payload)
 		large := total >= threshold
-		return document.ScanAllCommitWrites(payload, func(id codec.UUID, patch []byte) bool {
-			if large && !filedByValue(total-int64(len(patch)), threshold) {
+		return document.ScanAllCommitWrites(payload, func(id codec.UUID, patch, value []byte) bool {
+			own := int64(document.BodyLen(len(patch), len(value)))
+			if large && !filedByValue(total-own, threshold) {
 				// The frame is not much more than this version: reading it through the frame
 				// costs about what it costs by value, so it keeps its location (and its single
 				// copy).
-				if id == docID && !found && hasher.HashBytes(id, patch) == contentHash {
-					doc, found = documentFromPatch(docID, string(patch)), true
+				if id == docID && !found && hasher.HashBytes(id, patch, value) == contentHash {
+					doc, found = documentFromPatch(docID, string(patch), bytes.Clone(value)), true
 				}
 				return true
 			}
@@ -119,13 +121,13 @@ func (e *ServerEngine) documentFromLargeFrame(docID codec.UUID, contentHash code
 				// A small frame is read as before: only the version asked for is hashed.
 				return !found
 			}
-			h := hasher.HashBytes(id, patch)
+			h := hasher.HashBytes(id, patch, value)
 			if !found && id == docID && h == contentHash {
-				doc, found = documentFromPatch(docID, string(patch)), true
+				doc, found = documentFromPatch(docID, string(patch), bytes.Clone(value)), true
 			}
 			if large {
-				// Copied: patch aliases the payload, which the frame cache recycles.
-				e.memTable.Put(h, []byte(string(patch)))
+				// Copied: patch and value alias the payload, which the frame cache recycles.
+				e.memTable.Put(h, document.AppendBody(nil, patch, value))
 				e.largeFrameRefiled.Add(1)
 			}
 			return true
@@ -151,8 +153,8 @@ func (e *ServerEngine) FilingThresholdBytes() int64 { return e.config.ResolvedLa
 // fileBodiesOfLargeCommit takes for the commit, measured from its frame.
 func frameBodyBytes(payload []byte) int64 {
 	var total int64
-	_ = document.ScanAllCommitWrites(payload, func(_ codec.UUID, patch []byte) bool {
-		total += int64(len(patch))
+	_ = document.ScanAllCommitWrites(payload, func(_ codec.UUID, patch, value []byte) bool {
+		total += int64(document.BodyLen(len(patch), len(value)))
 		return true
 	})
 	return total

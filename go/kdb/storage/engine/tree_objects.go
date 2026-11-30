@@ -516,7 +516,12 @@ func (e *ServerEngine) documentFromObject(docID codec.UUID, contentHash codec.Ha
 		}
 		return e.documentFromLog(docID, contentHash, seq, offset)
 	}
-	return verifiedDocument(docID, string(raw), contentHash)
+	// A body record: the stored body (document.AppendBody), the JSON alone or framed with a value.
+	body, err := document.DecodeBody(docID, raw)
+	if err != nil {
+		return document.Document{}, false
+	}
+	return verifiedDocument(docID, body.JSON, body.Value, contentHash)
 }
 
 // documentFromLog reads the frame a location record points at and picks
@@ -544,15 +549,15 @@ func (e *ServerEngine) documentFromLog(docID codec.UUID, contentHash codec.Hash,
 		// A frame holds a whole commit, which can write the same document
 		// more than once and several documents besides; only the operation
 		// whose content actually matches is the version being asked for.
-		if doc, ok := verifiedDocument(docID, w.Patch, contentHash); ok {
+		if doc, ok := verifiedDocument(docID, w.Patch, w.Value, contentHash); ok {
 			return doc, true
 		}
 	}
 	return document.Document{}, false
 }
 
-func verifiedDocument(docID codec.UUID, text string, want codec.Hash) (document.Document, bool) {
-	doc := documentFromPatch(docID, text)
+func verifiedDocument(docID codec.UUID, text string, value []byte, want codec.Hash) (document.Document, bool) {
+	doc := documentFromPatch(docID, text, value)
 	h, err := doc.ContentHash()
 	if err != nil || h != want {
 		return document.Document{}, false

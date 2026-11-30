@@ -151,7 +151,7 @@ func (rt *EmbeddedKdbRuntime) commitOps(namespaceID string, head codec.Hash, ops
 	}
 	for _, op := range ops {
 		if w, ok := op.(document.WriteOp); ok {
-			if err := rt.Storage.PutDocument(namespaceID, document.Document{ID: w.DocID, JSON: w.Patch}); err != nil {
+			if err := rt.Storage.PutDocument(namespaceID, document.StoredDocument(w)); err != nil {
 				return codec.Hash{}, err
 			}
 		}

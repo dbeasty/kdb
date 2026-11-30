@@ -486,6 +486,7 @@ func applyReplayedCommit(d *dag.InMemoryCommitDag, store storage.Adapter, c docu
 			if err != nil {
 				doc = document.Document{ID: o.DocID, JSON: o.Patch}
 			}
+			doc.Value = o.Value
 			if err := store.PutDocument(d.NamespaceID, doc); err != nil {
 				return err
 			}
