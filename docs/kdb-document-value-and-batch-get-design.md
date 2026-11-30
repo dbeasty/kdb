@@ -165,4 +165,25 @@ framing and every reader, (c) wire messages and the server, (d) the size cap pol
 3. **Make the limits smaller so a batch fits.** The batch cap is set so that a full response
    (ids × (max value + max JSON)) fits in one frame. If a response still won't fit, the request is
    refused with `RESOURCE_EXHAUSTED`. There is no truncation and no continuation.
-4. **Cert principals: still open.** Explained to the user; waiting on their reply.
+4. **Cert principals: reduced.** passwordjar reuses a patched Vaultwarden (Rust) as the only
+   KDB client. Bitwarden clients never talk to KDB. Per-device certificates, the device deny-list
+   and DPoP stay in Vaultwarden. KDB's item 4 covers one caller, the Vaultwarden service:
+   - its client certificate (fingerprint or SAN) maps to an RBAC principal,
+   - the `off`, `principal` and `require-match` modes from section 7,
+   - a small deny-list for revoking that service's certificate.
+
+## Deployment (user, 2026-11-29)
+
+To start with, kdb-service runs on the same host as Vaultwarden:
+
+- **Listener and auth.** kdb-service listens on loopback only. The item 5 guard enforces that,
+  and `--rbac` is on with a token for the `vaultwarden` principal.
+- **Cert auth isn't needed yet.** A same-host setup is fully protected without it, so item 4 moves
+  after the Rust client and matters once KDB moves to its own server.
+- **Rust client transport.** Start with raw `tcp://` on loopback. Add `tcps://` or gRPC with
+  mTLS for the split-host step.
+- **No Unix sockets.** KDB has no Unix-socket listener today. That would be a possible later
+  hardening step (file permissions instead of a port), but it isn't planned.
+
+Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust client, then item 4
+(reduced).
