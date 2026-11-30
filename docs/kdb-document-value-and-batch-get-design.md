@@ -1,0 +1,158 @@
+# Document values, batch get, cert principals: design note
+
+Date: 2026-11-29. Status: **draft, waiting on review** (no code written yet).
+
+Source: passwordjar's request list (`passwordjar/docs/kdb-requests.md`, items 1 to 8). passwordjar
+stores, per record, client-encrypted JSON metadata plus one small encrypted secret, under a 128-bit
+HMAC-derived id, in a namespace with `history = none`. This note answers the open question in item 1
+and sets the order of work. Line references are to `d1767a52`.
+
+## 1. The open question: a document field, not an inline attachment
+
+**Decision: add an optional `value` field to the document itself.** Do not build an "inline"
+attachment kind.
+
+The deciding facts are in the code:
+
+| Requirement (item 1)              | Document field                                                                                                                                  | Inline attachment kind                                                                                                                                                       |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Covered by content hash / CAS     | Yes. The content hash is SHA-256 of `DocumentBody` (`document/content_hasher.go`). A new field 3 is in it.                                      | No. `AttachmentPutOp` says the document's "content hash stays as it was" (`document/kdb_op.go`). Making CAS cover it means changing what every precondition compares.        |
+| Not content-addressed / deduped   | Yes. Bodies are keyed by content hash, and that hash includes the doc id, so two records with equal bytes never share storage or a key.         | No. Attachments are addressed by a Merkle root over the bytes alone, so equal secrets in two records would share one key. That is the leak item 1 asks us to avoid.          |
+| No reference index or GC          | Yes. The value lives inside the body, so it has the same lifetime.                                                                              | Needs its own skip path past the pointer index, the set pool and GC holds.                                                                                                   |
+| Follows `history = none`          | For free. Old bodies go when the delta log is truncated (`storage/engine/document_bodies.go`).                                                  | Needs the attachment GC to agree with truncation.                                                                                                                            |
+| Atomic with the JSON, one read    | Yes. It is one body, one op, one get.                                                                                                           | Two ops in one commit, and two lookups on read.                                                                                                                              |
+| Old hashes unchanged              | Yes. The field is `Nullable` with default null, which the codec omits (`codec/wirecodec.go:154`), as `attachmentTreeHash` already does.         | Yes.                                                                                                                                                                         |
+
+The cost of the field is that every path that carries a document body as a bare JSON string has to
+carry the value too. Section 3 lists those paths.
+
+## 2. Semantics
+
+- **Shape.** `Document{ID, JSON, Value []byte}`. A nil `Value` means no value. **A zero-length value
+  is stored as no value**, so "absent" and "empty" never hash differently.
+- **Content hash.** `DocumentBody` gets field `3 value: Nullable<bytes>`, default null. A document
+  without a value hashes byte-for-byte as it does today. `ContentHasher` writes the field by hand,
+  as it already does for fields 1 and 2.
+- **Write.** A write says one of three things about the value: **keep** (the default, which is what
+  every existing client sends), **set** (replace it whole), or **clear**. An Upsert's JSON merge is
+  unchanged. The value never merges.
+- **Stored op.** A logged write is already the whole resolved document (`operationsAsStored`, #281),
+  so `OpWrite` gets field `3 value: Nullable<bytes>` holding the resolved value. Replay, history and
+  peer sync carry it without a new op kind.
+- **Merge rebase.** `RebasedOnto` treats the value as one more root-level key: the branch that
+  changed it wins, and if neither changed it, `onto` keeps its own.
+- **Size cap.** Namespace policy `document.valueMaxBytes`: default 64 KiB, and config validation
+  refuses anything above 256 KiB. A write over the cap fails before the write gate with a new
+  `ErrorCode` `VALUE_TOO_LARGE` (with `RetryAfterMs` unset). It is never truncated. Setting the cap
+  to 0 turns values off for the namespace.
+- **Invisible to SQL and indexes.** `SELECT` sees the JSON only. Indexes, full text and vectors
+  never see the value. That keeps the change out of the query layer, and it's what a ciphertext
+  wants anyway.
+
+## 3. Where bytes go
+
+**On the wire (tag-2 binary body):**
+
+- `UpsertMessage` gets `Value []byte` and `ValueMode` (keep, set or clear). The binary body carries
+  the value as a raw bytes field, and the JSON envelope carries it as base64.
+- `DocumentGetResultMessage` gets `Value []byte`.
+- **Transactions.** `TxCommitMessage.TransactionBytes` is JSON today (`wire/transaction_codec.go`),
+  and that's the path passwordjar's CAS and `ReplaceIf` writes take. To keep the value raw, values
+  ride **beside** the transaction JSON. `TxCommitMessage` gets `OpValues []OpValue{OpIndex, Bytes}`
+  (binary: a repeated bytes field), and the op's DTO gets `"value": "set" | "clear"`. This avoids a
+  second, binary transaction codec. `TxCommitMultiPart` gets the same field.
+- A message with a value goes out on the JSON envelope only if the binary feature wasn't
+  negotiated, so old clients see nothing new.
+
+**On disk:**
+
+- **Body bytes.** These are raw JSON today: in the blob store under `history = none`, in packed
+  checkpoints, in snapshot pages and in `doc_fetch`. A body with a value is written as
+  `0x00 || uvarint(len(json)) || json || value`. A JSON object can never start with `0x00`, so the
+  readers tell the two forms apart without a version field, and every existing body stays
+  byte-identical. Readers decode body bytes through one helper, `document.DecodeBody`, in Go and
+  Kotlin alike. Today they do `JSON: string(raw)`.
+- **Delta frames.** The new `OpWrite` field 3 is covered by the existing commit codec.
+  `ScanCommitWrites` and `commit_direct.go` need the field so that cold reads hash with the value.
+
+**Paths that need a change** (from the content-hash call sites): engine bodies, cold loader,
+large-frame bodies, refile, snapshot bulk, foreign tree, tree rebuild, peersync doc fetch, graft,
+repair and snapshot state, scrub, writeback, the in-memory store, the transaction engine and its
+preconditions, `put_json`, and the Kotlin counterparts in `kdb-document` and the checkpoint and
+snapshot readers. Go/Kotlin golden fixtures cover `DocumentBody`, `OpWrite`, the body framing and
+the new wire fields.
+
+## 4. Downgrade hazard (needs a decision)
+
+The codec skips unknown fields (`codec/wirecodec.go:440`). So a pre-value binary that opens a
+namespace holding values reads those documents **without them**, and its next write of such a
+document logs the whole body without the value. **That destroys the secret, and nothing reports
+it.** Attachments had the same gap (v0.6.2 silently drops commits after an attachment).
+
+Proposal: on the first commit that carries a value, the namespace writes a marker into its manifest,
+and that marker raises the namespace's minimum reader version. That only protects against binaries
+from this release onward, because the current binaries don't check such a marker. Releases from
+before it would still need a release note saying "do not downgrade past vX". The alternative is to
+accept the hazard and document it, as attachments did.
+
+## 5. Batch get (items 2 and 3)
+
+- New `DocumentGetBatch{Namespace, IDs []string, MinCommit, HashesOnly bool}`, which returns
+  `DocumentGetBatchResult{Namespace, CommitHex, Entries []{DocID, Present, ContentHash, JSON?,
+  Value?}, Error, ErrorCode, RetryAfterMs}`. This is a new message type pair (the next free type
+  ids), in both the JSON and the binary body.
+- **One snapshot.** All ids are read against one resolved main commit, after `MinCommit` is
+  satisfied, exactly like the single get. Entries come back in request order.
+- **Bounds.** At most 256 ids, and more is a typed error (`RESOURCE_EXHAUSTED`). The frame cap is
+  16 MiB, and 256 × 256 KiB values won't fit in one frame. So the response stops at a 12 MiB body
+  budget and sets `Truncated: true`. The served entries are a prefix of the request, and the client
+  asks for the rest with `MinCommit = CommitHex`. That is monotonic but not one snapshot. At
+  passwordjar's sizes (4 KiB records) truncation never happens.
+- **`HashesOnly`** returns `Present` and `ContentHash` without bodies, for repair scans.
+- **Auth.** Same read action as `DocumentGet`, checked once per batch.
+- The entry carries `Value` from the start, empty until item 1 lands, so the message changes only
+  once.
+- Kotlin: the wire DTOs and binary body only, to keep codec parity. `DocumentGet` itself is Go-only
+  on the server (`wire/types.go:53`), and the batch stays Go-only on the server too.
+
+## 6. Loopback guard (item 5)
+
+`--peer-addr` and `--peer-http` refuse a non-loopback host when `--rbac` is off, unless
+`--peer-open` is set. The same check, message and flag shape as `--control-addr` and
+`--control-open` (`service/service.go:667`).
+
+## 7. Client certificate to principal (item 4)
+
+- `auth.ConnectionContext` gets `PeerCert *CertIdentity{SHA256 [32]byte, SANs []string}`. It is
+  filled in from `tls.ConnectionState.VerifiedChains[0][0]` (verified, never from the presented
+  list) by the `tcps://` listener and by the gRPC listener (`grpc/listen.go`, through
+  `credentials.TLSInfo` in the peer of the stream context).
+- RBAC store config: `certs: [{sha256 | san, principal}]` and `certDeny: [sha256...]`. Lookup runs
+  in the handshake before token auth. A denied fingerprint is refused even when a valid token comes
+  with it.
+- Mode, set per listener: `--cert-auth=off|principal|require-match`. With `principal`, the cert
+  alone names the principal. With `require-match`, both are required: the token must name the same
+  principal the cert maps to. That is the "token as a second factor" option.
+- Without `--rbac` the cert mapping is refused at startup, because `AllowAll` would ignore it.
+
+## 8. Order of work
+
+| # | Item                              | Wire change                                           | Depends on                | Size   |
+| - | --------------------------------- | ----------------------------------------------------- | ------------------------- | ------ |
+| 1 | 5: peer loopback guard            | none                                                  | nothing                   | small  |
+| 2 | 2+3: `DocumentGetBatch`           | new message pair (Go + Kotlin DTO, golden)            | nothing                   | medium |
+| 3 | 1: document value                 | `DocumentBody`/`OpWrite` field 3, body framing, Upsert/Get/TxCommit fields | §4 decision | large  |
+| 4 | 4: cert to principal + deny-list  | none on frames; RBAC config                           | nothing                   | medium |
+| 5 | 7: measurement spike              | none (doc only)                                       | item 1 for the value runs | small  |
+| 6 | 8: Rust `kdb-client`              | consumes all of the above                             | items 1–3 landed          | large  |
+
+Item 1 is split into commits: (a) the document model, hash and Go/Kotlin goldens, (b) storage body
+framing and every reader, (c) wire messages and the server, (d) the size cap policy and error code.
+
+## Questions for review
+
+1. A document field, not an inline attachment (section 1). Agreed?
+2. Downgrade: a manifest marker plus a release note, or document it only (section 4)?
+3. Batch truncation at 12 MiB, continued with `MinCommit` (section 5). Acceptable, or should an
+   oversized batch be refused outright?
+4. Cert mode names and the `require-match` second-factor rule (section 7).
