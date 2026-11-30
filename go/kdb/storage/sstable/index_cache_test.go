@@ -37,10 +37,10 @@ func writeSizedTable(tb testing.TB, shim storage.PlatformIOShim, ns string, n, v
 }
 
 // writeStoreTable is writeSizedTable through store's own writer, which is how production
-// flushes: its partial table is registered with store (startWriting), so a concurrent Compact's
-// removePartialTables leaves it alone. A test that writes tables while the store compacts must
-// use this - a bare NewDefaultWriter's partial table looks like a dead merge's leftover and is
-// deleted from under it.
+// flushes, so the tests that write while the store compacts exercise the production path. A bare
+// NewDefaultWriter's partial table is safe beside a merge too since liveFlushes made the
+// registration process-wide (TestMergeLeavesAStorelessWritersPartialAlone); before that, a merge
+// took it for a dead merge's leftover and deleted it from under the writer.
 func writeStoreTable(tb testing.TB, store *LsmBlobStore, n, valueBytes int, seed int64) ([]codec.Hash, Handle) {
 	tb.Helper()
 	return writeSizedTableWith(tb, store.NewWriter(0), n, valueBytes, seed)

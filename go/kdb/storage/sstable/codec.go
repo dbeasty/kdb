@@ -277,10 +277,6 @@ type DefaultWriter struct {
 	// seq names the table (see tiering.go): its store's (LsmBlobStore.NewWriter), or, for a
 	// writer made without one, a sequence of its own that lists the namespace at Finish.
 	seq *Sequence
-	// store is the store that made this writer, if one did: Finish tells it which partial name
-	// it is writing, so that store's merge does not delete it as a dead merge's (see
-	// LsmBlobStore.removePartialTables).
-	store *LsmBlobStore
 }
 
 type kv struct {
@@ -404,10 +400,10 @@ func (w *DefaultWriter) Finish() (Handle, error) {
 	renamer, _ := w.io.(storage.SegmentRenamer)
 	if renamer != nil {
 		writing = io.SegmentNameBuilder.SSTablePartial(w.namespaceID, fileID)
-		if w.store != nil {
-			w.store.startWriting(writing)
-			defer w.store.doneWriting(writing)
-		}
+		// Registered before the first byte, so no merge's cleanup can delete it mid-write
+		// (LsmBlobStore.removePartialTables).
+		startWriting(writing)
+		defer doneWriting(writing)
 	}
 	b := newTableBuilder(w.io, writing, len(w.entries))
 	tableSize, fileHash, err := w.build(b)
@@ -564,8 +560,8 @@ func (b *tableBuilder) finish() (int64, codec.Hash, error) {
 	// last block went down is otherwise re-created by the next append holding only the footer,
 	// and renamed into place as a table whose index points into its own footer text - every
 	// block read fails ("unsupported sstable block version 58", an ASCII digit) and the keys
-	// are lost. An unregistered writer's partial table being removed by a merge did exactly
-	// that (see TestFinishFailsWhenThePartialTableIsDeletedUnderIt).
+	// are lost. A merge removing a partial table its store had not registered did exactly that
+	// before liveFlushes (see TestFinishFailsWhenThePartialTableIsDeletedUnderIt).
 	tableSize := b.offset
 	err = encodeFooter(b.index, fileHash, b.buf, func(p []byte) error {
 		size, err := appendAll(b.shim, b.segmentName, p)

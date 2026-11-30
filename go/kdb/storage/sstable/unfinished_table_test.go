@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/limidus/kdb/go/kdb/codec"
 	"github.com/limidus/kdb/go/kdb/storage"
 	storio "github.com/limidus/kdb/go/kdb/storage/io"
 )
@@ -242,7 +244,7 @@ func TestMergeLeavesALiveFlushPartialAlone(t *testing.T) {
 	dead := storio.SegmentNameBuilder.SSTablePartial(ns, "dead.0000")
 	putSegment(t, shim, live, []byte("blocks so far"))
 	putSegment(t, shim, dead, []byte("blocks so far"))
-	store.startWriting(live)
+	startWriting(live)
 	store.removePartialTables()
 	names, _ := shim.ListSegments(ns)
 	var haveLive, haveDead bool
@@ -253,5 +255,86 @@ func TestMergeLeavesALiveFlushPartialAlone(t *testing.T) {
 	if !haveLive || haveDead {
 		t.Fatalf("live kept %v (want true), dead kept %v (want false)", haveLive, haveDead)
 	}
-	store.doneWriting(live)
+	doneWriting(live)
+}
+
+// pausingIO stops the first append to a partial table, once it has landed, until release is
+// closed: the moment between a flush's blocks and its footer.
+type pausingIO struct {
+	*storio.InMemoryPlatformIO
+	armed   atomic.Bool
+	paused  chan string
+	release chan struct{}
+}
+
+func newPausingIO() *pausingIO {
+	p := &pausingIO{
+		InMemoryPlatformIO: storio.NewInMemoryPlatformIO(),
+		paused:             make(chan string, 1),
+		release:            make(chan struct{}),
+	}
+	p.armed.Store(true)
+	return p
+}
+
+func (p *pausingIO) AppendToSegment(name string, b []byte) (int64, error) {
+	size, err := p.InMemoryPlatformIO.AppendToSegment(name, b)
+	if strings.Contains(name, "/sstable-partial/") && p.armed.CompareAndSwap(true, false) {
+		p.paused <- name
+		<-p.release
+	}
+	return size, err
+}
+
+// A merge must not delete the partial table of a writer its store did not make. It did: the
+// store knew only its own writers' partials, so TestIndexCacheConcurrentLookupAndCompaction's
+// NewDefaultWriter tables were deleted between their blocks and their footer. The footer then
+// landed in a fresh segment of its own, the rename published a table whose index pointed past its
+// end, and its keys were lost ("unsupported sstable block version", "key N is gone").
+func TestMergeLeavesAStorelessWritersPartialAlone(t *testing.T) {
+	const ns = "app/docs"
+	shim := newPausingIO()
+	shim.armed.Store(false)
+	store := NewLsmBlobStore(shim, ns, nil)
+	for i := 0; i < 2; i++ {
+		_, h := writeSizedTable(t, shim, ns, 10, 32, int64(i+1))
+		store.AddTable(h)
+	}
+
+	shim.armed.Store(true)
+	type result struct {
+		keys []codec.Hash
+		h    Handle
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		w := NewDefaultWriter(shim, ns, 0) // not store.NewWriter: the store does not know it
+		keys := make([]codec.Hash, 20)
+		for i := range keys {
+			v := []byte(fmt.Sprintf("storeless value %d", i))
+			keys[i] = keyFor(v)
+			w.Put(keys[i], v)
+		}
+		h, err := w.Finish()
+		done <- result{keys, h, err}
+	}()
+	partial := <-shim.paused
+	if _, err := store.Compact(2, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shim.InMemoryPlatformIO.ReadFromSegment(partial, 0, 1); err != nil {
+		t.Fatalf("the merge deleted %s while its writer was writing it: %v", partial, err)
+	}
+	close(shim.release)
+	r := <-done
+	if r.err != nil {
+		t.Fatalf("finishing after a merge: %v", r.err)
+	}
+	store.AddTable(r.h)
+	for i, k := range r.keys {
+		if store.Get(k) == nil {
+			t.Fatalf("key %d of the storeless writer's table is gone", i)
+		}
+	}
 }

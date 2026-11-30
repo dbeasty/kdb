@@ -91,10 +91,6 @@ type LsmBlobStore struct {
 	// seq names the tables this store's writers finish (NewWriter).
 	seq *Sequence
 
-	// writing names the partial tables this store's flushes are writing right now, which a merge
-	// must not take for a dead merge's leftovers (removePartialTables). Guarded by mu.
-	writing map[string]struct{}
-
 	// afterSearchOrder, when set, runs between a lookup taking its table list and reading any
 	// table - the window a concurrent compaction used to delete an input in. Tests only.
 	afterSearchOrder func()
@@ -105,7 +101,6 @@ type LsmBlobStore struct {
 func (s *LsmBlobStore) NewWriter(level int) *DefaultWriter {
 	w := NewDefaultWriter(s.io, s.namespaceID, level)
 	w.seq = s.seq
-	w.store = s
 	return w
 }
 
@@ -113,7 +108,6 @@ func (s *LsmBlobStore) NewWriter(level int) *DefaultWriter {
 func (s *LsmBlobStore) NewWriterUnique(level, n int) *DefaultWriter {
 	w := NewDefaultWriterUnique(s.io, s.namespaceID, level, n)
 	w.seq = s.seq
-	w.store = s
 	return w
 }
 
@@ -679,32 +673,49 @@ func (s *LsmBlobStore) removePartialTables() {
 			continue
 		}
 		// A flush's partial table is live while the flush runs, and a flush does not take
-		// compactMu. Checked per name, under mu, so a flush that starts after the listing
-		// (writing a name the listing does not hold) and one that started before it are both
-		// left alone.
-		s.mu.Lock()
-		_, live := s.writing[name]
-		s.mu.Unlock()
-		if !live {
+		// compactMu. Checked per name, so a flush that starts after the listing (writing a name
+		// the listing does not hold) and one that started before it are both left alone -
+		// whichever store, if any, made the writer (liveFlushes).
+		if !isWriting(name) {
 			_ = s.io.DeleteSegment(name)
 		}
 	}
 }
 
-// startWriting and doneWriting bracket a flush's partial table (DefaultWriter.Finish).
-func (s *LsmBlobStore) startWriting(name string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.writing == nil {
-		s.writing = make(map[string]struct{})
-	}
-	s.writing[name] = struct{}{}
+// liveFlushes names the partial tables every DefaultWriter in this process is writing right
+// now, which a merge must not take for a dead merge's leftovers (removePartialTables).
+//
+// Process-wide, not per store: a flush does not take compactMu, and the writer need not be the
+// merging store's. It was per store, so a table written by a writer that store did not make
+// (NewDefaultWriter, or a second store over the same namespace) was deleted under the writer by
+// that store's merge. The writer's later appends recreated the segment holding only what came
+// after, the rename then published a table whose index pointed past its blocks ("unsupported
+// sstable block version"), and the keys in the lost blocks were gone; or the rename itself
+// failed ("unknown segment ...sstable-partial/...").
+var liveFlushes = struct {
+	sync.Mutex
+	names map[string]struct{}
+}{names: make(map[string]struct{})}
+
+// startWriting and doneWriting bracket a flush's partial table (DefaultWriter.Finish). Partial
+// names carry a random UUID, so names from different namespaces or shims never collide.
+func startWriting(name string) {
+	liveFlushes.Lock()
+	defer liveFlushes.Unlock()
+	liveFlushes.names[name] = struct{}{}
 }
 
-func (s *LsmBlobStore) doneWriting(name string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.writing, name)
+func doneWriting(name string) {
+	liveFlushes.Lock()
+	defer liveFlushes.Unlock()
+	delete(liveFlushes.names, name)
+}
+
+func isWriting(name string) bool {
+	liveFlushes.Lock()
+	defer liveFlushes.Unlock()
+	_, live := liveFlushes.names[name]
+	return live
 }
 
 // TableBytes reports how many bytes the registered tables occupy on disk, and false when the
