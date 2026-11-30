@@ -1,0 +1,21 @@
+[package]
+name = "kdb-client"
+description = "Async Rust client for KDB"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kdb-wire = { path = "../kdb-wire" }
+tokio = { version = "1", features = ["net", "io-util", "rt", "sync", "time", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pemfile = "2"
+zeroize.workspace = true
+thiserror.workspace = true
+serde_json.workspace = true
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process"] }

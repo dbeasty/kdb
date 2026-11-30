@@ -16,7 +16,8 @@
 //
 //	cd go && go run ./cmd/kdb-tsfixtures
 //
-// which rewrites ../packages/kdb-client/test/golden/*.json and ../packages/kdb-replica/test/golden/*.json.
+// which rewrites ../packages/kdb-client/test/golden/*.json, ../packages/kdb-replica/test/golden/*.json
+// and ../rust/kdb-wire/tests/golden/values.json.
 // Pass -out and -replica-out to write elsewhere.
 package main
 
@@ -68,6 +69,11 @@ func main() {
 		filepath.Join("..", "packages", "kdb-replica", "test", "golden"),
 		"directory to write @limidus/kdb-replica's fixture files into",
 	)
+	rustDir := flag.String(
+		"rust-out",
+		filepath.Join("..", "rust", "kdb-wire", "tests", "golden"),
+		"directory to write the Rust kdb-wire crate's fixture files into",
+	)
 	flag.Parse()
 	if err := os.MkdirAll(*outDir, 0o755); err != nil {
 		fail(err)
@@ -83,7 +89,8 @@ func main() {
 	writeJSON(filepath.Join(dir, "hashes.json"), buildHashes())
 	writeJSON(filepath.Join(dir, "transactions.json"), buildTransactions())
 	writeReplicaFixtures(*replicaDir)
-	fmt.Println("wrote fixtures to", dir, "and", *replicaDir)
+	writeRustFixtures(*rustDir)
+	fmt.Println("wrote fixtures to", dir, ",", *replicaDir, "and", *rustDir)
 }
 
 func buildFrames() []frameFixture {
