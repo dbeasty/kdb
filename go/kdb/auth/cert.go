@@ -15,9 +15,9 @@ import (
 // docs/kdb-document-value-and-batch-get-design.md, "Decisions"). On a TLS listener with client
 // authentication (--tls-client-auth: tcps:// and grpcs://), the certificate the TLS handshake
 // verified against --tls-ca can name the connection's RBAC user, and a deny-list refuses a
-// certificate whatever else the connection presents. Per-device certificates and their
-// revocation stay with the one client KDB serves (Vaultwarden); this maps that client's own
-// certificate, so a stolen token is useless from a machine without its key.
+// certificate whatever else the connection presents. Each passwordjar device has its own
+// certificate (from passwordjar's CA, --tls-ca) mapped to its own user; revoking a device is
+// denying its certificate. A stolen token is useless from a machine without the device's key.
 
 // CertAuthMode says what a verified client certificate means to the handshake.
 type CertAuthMode int
@@ -108,7 +108,7 @@ type CertPolicy struct {
 
 // certMapFile is --cert-map's JSON:
 //
-//	{"principals": [{"sha256": "ab12…", "user": "vaultwarden"}, {"san": "vw.internal", "user": "vaultwarden"}],
+//	{"principals": [{"sha256": "ab12…", "user": "laptop"}, {"san": "phone.devices.example", "user": "phone"}],
 //	 "deny": ["cd34…"]}
 type certMapFile struct {
 	Principals []struct {

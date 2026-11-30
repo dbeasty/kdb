@@ -3,9 +3,9 @@
 Date: 2026-11-29. Requests: [passwordjar-requests.md](passwordjar-requests.md) item 8. Wire
 additions it uses: [kdb-document-value-and-batch-get-design.md](kdb-document-value-and-batch-get-design.md).
 
-**First consumer.** A patched Vaultwarden (Rust), which reaches `kdb-service` on the same host
-over loopback with `--rbac` and a token. TLS and mTLS come later, when KDB moves to its own
-server.
+**First consumer.** passwordjar's `KdbBackend`: each passwordjar device talks to `kdb-service`
+directly with `--rbac`, a token, and its own client certificate over `tcps://` or `grpcs://`
+(updated 2026-11-30; an earlier plan had a patched Vaultwarden as the only client, on loopback).
 
 **Reference implementations.**
 - The TypeScript client, `packages/kdb-client` (about 5.3k lines), for the client shape.
