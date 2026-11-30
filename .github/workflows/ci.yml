@@ -307,6 +307,59 @@ jobs:
           path: ${{ steps.go.outputs.paths }}
           key: ${{ steps.go.outputs.key }}
 
+  # The Rust client (rust/, docs/kdb-rust-client-plan.md): kdb-wire against the Go encoder's golden
+  # fixtures, and kdb-client against a real kdb-service with --rbac and document values on - the
+  # setup passwordjar's KdbBackend runs against. Go builds the server and regenerates the fixtures.
+  rust-client:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - id: go
+        uses: ./.github/actions/setup-go-cached
+        with:
+          cache-key: rust-client
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: rust-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-
+      - name: Check golden fixtures are current
+        run: |
+          cd ../go && go run ./cmd/kdb-tsfixtures
+          cd ../rust
+          if ! git diff --quiet -- kdb-wire/tests/golden ../packages/kdb-client/test/golden; then
+            echo "Golden fixtures are out of date - the Go wire format changed."
+            echo "Run: cd go && go run ./cmd/kdb-tsfixtures"
+            git diff -- kdb-wire/tests/golden
+            exit 1
+          fi
+      - name: Build kdb-service
+        run: cd ../go && go build -o bin/kdb-service ./cmd/kdb-service
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test (codec goldens, client, interop against kdb-service)
+        run: cargo test --workspace --locked
+      - name: kdb-wire builds for WebAssembly
+        run: cargo build -p kdb-wire --target wasm32-unknown-unknown --locked
+      - if: env.SAVE_GO_CACHE == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.go.outputs.paths }}
+          key: ${{ steps.go.outputs.key }}
+
   # @limidus/kdb-codegen (Component 63 phase 2). Needs the built @limidus/kdb-client (a file: dependency) and Go for
   # the end-to-end suite, which runs the generated typed layer against a real Go server. It builds
   # the client itself, so it does not wait for ts-client.
