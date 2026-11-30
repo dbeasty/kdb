@@ -18,6 +18,11 @@ use rcgen::{
 const NS: &str = "vault/items";
 
 struct Pki {
+    /// Lower-case hex SHA-256 of the client certificate's DER, and of a second one that is denied.
+    client_fp: String,
+    denied_cert: String,
+    denied_key: String,
+    denied_fp: String,
     ca_pem: String,
     server_cert: String,
     server_key: String,
@@ -47,7 +52,19 @@ fn pki() -> Pki {
     cp.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
     let client = cp.signed_by(&client_key, &issuer).unwrap();
 
+    let denied_key = KeyPair::generate().unwrap();
+    let mut dp = CertificateParams::new(Vec::<String>::new()).unwrap();
+    dp.distinguished_name
+        .push(DnType::CommonName, "lost-laptop");
+    dp.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let denied = dp.signed_by(&denied_key, &issuer).unwrap();
+    let fp = |der: &[u8]| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(der));
+
     Pki {
+        client_fp: fp(client.der()),
+        denied_fp: fp(denied.der()),
+        denied_cert: denied.pem(),
+        denied_key: denied_key.serialize_pem(),
         ca_pem: ca_cert.pem(),
         server_cert: server.pem(),
         server_key: server_key.serialize_pem(),
@@ -107,6 +124,15 @@ async fn start(pki: &Pki) -> Server {
         file("ca.pem", &pki.ca_pem),
         file("server.pem", &pki.server_cert),
         file("server.key", &pki.server_key),
+    );
+    // The client certificate names RBAC user vw, and the token must name vw too (require-match);
+    // the lost laptop's certificate is denied even though the CA signed it and it is mapped.
+    let cert_map = file(
+        "cert-map.json",
+        &format!(
+            r#"{{"principals":[{{"sha256":"{}","user":"vw"}},{{"sha256":"{}","user":"vw"}}],"deny":["{}"]}}"#,
+            pki.client_fp, pki.denied_fp, pki.denied_fp
+        ),
     );
     let data = dir.join("data");
     let d = data.to_str().unwrap();
@@ -170,6 +196,10 @@ async fn start(pki: &Pki) -> Server {
             "--tls-client-auth",
             "--document-value-max-kb",
             "64",
+            "--cert-auth",
+            "require-match",
+            "--cert-map",
+            &cert_map,
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -200,6 +230,15 @@ fn tls(pki: &Pki, with_client_cert: bool) -> GrpcTls {
         ca_pem: pki.ca_pem.clone().into_bytes(),
         client_cert_pem: with_client_cert.then(|| pki.client_cert.clone().into_bytes()),
         client_key_pem: with_client_cert.then(|| pki.client_key.clone().into_bytes()),
+        domain: Some("localhost".into()),
+    }
+}
+
+fn denied_tls(pki: &Pki) -> GrpcTls {
+    GrpcTls {
+        ca_pem: pki.ca_pem.clone().into_bytes(),
+        client_cert_pem: Some(pki.denied_cert.clone().into_bytes()),
+        client_key_pem: Some(pki.denied_key.clone().into_bytes()),
         domain: Some("localhost".into()),
     }
 }
@@ -277,6 +316,23 @@ async fn grpc_over_mutual_tls() {
     }
     for t in tasks {
         t.await.unwrap();
+    }
+
+    // require-match: the certificate alone is not enough, and a denied certificate is refused
+    // even with the right token.
+    assert!(matches!(
+        Client::connect_grpc(&addr, Some(tls(&pki, true)), ConnectOptions::default()).await,
+        Err(Error::Rejected(_))
+    ));
+    match Client::connect_grpc(
+        &addr,
+        Some(denied_tls(&pki)),
+        ConnectOptions::with_token(&s.token),
+    )
+    .await
+    {
+        Err(Error::Rejected(_)) => {}
+        r => panic!("denied certificate: {r:?}"),
     }
 
     // No client certificate: the TLS handshake fails, nothing reaches KDB.

@@ -285,3 +285,34 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
   - Raw op values inside `TxCommitMulti`. Cross-namespace commits carry values as base64 in the
     transaction JSON.
   - The TS client.
+
+## Item 4 as built: client certificate to principal (reduced scope)
+
+- **Where it applies.** On `tcps://` and `grpcs://` with `--tls-client-auth`, the handshake looks
+  at the client certificate the TLS handshake verified against `--tls-ca`. That's the leaf of the
+  first verified chain, never just the one the client presented
+  (`auth.PeerCertificateSource`).
+  - The TCP side reads it from `tls.Conn`.
+  - The gRPC side reads it from the stream's peer.
+- **Configuration.** `--cert-map FILE` holds
+  `{"principals":[{"sha256":"<hex>","user":"u"} | {"san":"<name>","user":"u"}],"deny":["<hex>"]}`.
+  The file is read at start, so a change needs a restart. Fingerprints are the SHA-256 of the
+  certificate's DER, with or without colons.
+- **Modes** (`--cert-auth`):
+  - `off` (the default): credentials decide, as before. The deny-list still applies.
+  - `principal`: the certificate names the user, and no token is needed. A token that's also sent
+    must name the same user.
+  - `require-match`: a mapped certificate *and* credentials naming the same user. The token is a
+    second factor.
+- **The deny-list** is checked first. A denied certificate is refused even with a valid token, and
+  even when it's mapped.
+- **Startup checks.** A mapping mode without `--rbac` is refused at startup, and so is any
+  certificate setting without `--tls-client-auth`.
+- **Tests.**
+  - `go/kdb/auth/cert_test.go` covers every mode.
+  - `go/kdb/client/cert_auth_test.go` runs over a real `tcps://` listener.
+  - `rust/kdb-client/tests/grpc.rs` runs `require-match` and a denied certificate over `grpcs://`.
+- **Dropped from passwordjar's request,** left to Vaultwarden, the only client:
+  - per-device certificates, and KDB as their registry;
+  - device-bound tokens (DPoP);
+  - checking revocation lists or OCSP. The deny-list covers revoking the one service certificate.

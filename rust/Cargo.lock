@@ -477,10 +477,12 @@ dependencies = [
 name = "kdb-client"
 version = "0.9.7"
 dependencies = [
+ "hex",
  "kdb-wire",
  "prost",
  "rcgen",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tokio-rustls",

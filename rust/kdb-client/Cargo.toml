@@ -28,5 +28,7 @@ grpc = ["dep:tonic", "dep:tonic-prost", "dep:prost", "dep:tokio-stream"]
 
 [dev-dependencies]
 rcgen = "0.14"
+sha2 = "0.10"
+hex = "0.4"
 kdb-wire = { path = "../kdb-wire" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process"] }

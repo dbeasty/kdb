@@ -75,6 +75,9 @@ func Main() {
 	fs.StringVar(&expireField, "expire-field", "", "document expiry (kdb-spec-layer16 §9.5): the top-level field (or dotted path) holding each document's expiry timestamp as an RFC 3339 string or epoch milliseconds. Documents whose timestamp has passed are hidden from reads at head and deleted by a periodic sweep; empty (default) disables expiry")
 	var controlOpen bool
 	var peerOpen bool
+	var certAuth, certMap string
+	fs.StringVar(&certAuth, "cert-auth", "off", "what a verified client certificate means at the handshake (needs --rbac and --tls-client-auth): off (credentials decide), principal (the certificate names the user; a token, if sent, must name the same one), require-match (a mapped certificate and credentials naming the same user)")
+	fs.StringVar(&certMap, "cert-map", "", "JSON file mapping client certificates to RBAC users and denying others: {\"principals\":[{\"sha256\":\"<hex>\",\"user\":\"u\"},{\"san\":\"name\",\"user\":\"u\"}],\"deny\":[\"<hex>\"]}. A denied certificate is refused whatever else is presented. Read at start")
 	fs.BoolVar(&peerOpen, "peer-open", false, "serve --peer-addr/--peer-http on a non-loopback address without --rbac. Without --rbac any caller can pull and push every commit, so by default peer sync refuses to start anywhere but loopback")
 	fs.BoolVar(&controlOpen, "control-open", false, "serve --control-addr on a non-loopback address without --rbac. Without --rbac the control plane cannot tell one caller from another, so by default it refuses to start anywhere but loopback")
 	var expireNamespaces string
@@ -208,6 +211,11 @@ func Main() {
 		os.Exit(2)
 	}
 	if err := checkPeerListeners(peerAddr, peerHTTPAddr, rbac, peerOpen); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(2)
+	}
+	certPolicy, err := certPolicyFromFlags(certAuth, certMap, rbac, cfg.TLSClientAuth)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(2)
 	}
@@ -406,6 +414,7 @@ func Main() {
 		os.Exit(1)
 	}
 
+	srv.CertPolicy = certPolicy
 	rbacStatus := "disabled"
 	if rbac {
 		if dataDir != "" {
@@ -508,6 +517,7 @@ func Main() {
 			}
 			sec := server.NewKdbServerRuntime(nsRT)
 			sec.AuthEngine = srv.AuthEngine
+			sec.CertPolicy = srv.CertPolicy
 			sec.WriteTimeout = srv.WriteTimeout
 			sec.CoalesceWrites = srv.CoalesceWrites
 			// Commit notification, retention floor, projection configuration and the stored
