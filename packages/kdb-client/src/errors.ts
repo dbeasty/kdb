@@ -167,6 +167,16 @@ export class KdbAttachmentCorruptError extends KdbError {
 }
 
 /** A transport-level failure: the socket or WebSocket, not the protocol. */
+/**
+ * The server refused a write's document value: longer than its namespace allows, or the namespace
+ * takes none (wire code VALUE_TOO_LARGE). Never truncated; the same write fails again.
+ */
+export class KdbValueTooLargeError extends KdbError {
+  constructor(message: string, options: KdbErrorOptions = {}) {
+    super(message, { code: "VALUE_TOO_LARGE", ...options });
+  }
+}
+
 export class KdbTransportError extends KdbError {}
 
 /** A frame that could not be decoded, or a reply of an unexpected kind. */
@@ -235,6 +245,8 @@ export function classifiedError(
       // The server's stored attachment bytes no longer match their content hash - the only data
       // a client-facing reply refuses as INTEGRITY.
       return new KdbAttachmentCorruptError(`kdb: attachment corrupt: ${message}`, options);
+    case "VALUE_TOO_LARGE":
+      return new KdbValueTooLargeError(`kdb: ${message}`, options);
     default:
       return new KdbError(`kdb: ${message}`, options);
   }

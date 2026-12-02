@@ -8,7 +8,23 @@
 
 export { connect, Client, backoffDelay, decodeConflictError, DEFAULT_REQUEST_TIMEOUT_MS } from "./client.ts";
 export { CLIENT_VERSION, checkServerCompatible } from "./version.ts";
-export type { ConnectOptions, JsonValue, Lease, SqlValue, TlsOptions } from "./client.ts";
+export type {
+  BatchDocument,
+  ConnectOptions,
+  GetBatchOptions,
+  JsonValue,
+  KdbDocument,
+  Lease,
+  SqlValue,
+  TlsOptions,
+} from "./client.ts";
+export {
+  decodeDocumentBatchBody,
+  encodeDocumentBatchBody,
+  MAX_DOCUMENT_GET_BATCH_IDS,
+  WIRE_FEATURE_DOC_GET_BATCH,
+  WIRE_FEATURE_DOC_VALUES,
+} from "./wire/document-batch.ts";
 
 export {
   KdbAttachmentNotFoundError,
@@ -78,6 +94,7 @@ export {
   KdbUnauthenticatedError,
   KdbUnavailableError,
   KdbUnsupportedError,
+  KdbValueTooLargeError,
 } from "./errors.ts";
 export type { ConflictDetail, ErrorCode } from "./errors.ts";
 
@@ -101,7 +118,7 @@ export {
 } from "./wire/binary.ts";
 export { decodeMessage, encodeMessage } from "./wire/envelope.ts";
 export { MSG } from "./wire/messages.ts";
-export type { MessageKind, TransactionDto } from "./wire/messages.ts";
+export type { MessageKind, TransactionDto, ValueMode } from "./wire/messages.ts";
 export { isUuid, randomUuid } from "./wire/uuid.ts";
 export type { Transport, TransportConnectOptions } from "./transport/types.ts";
 export { connectWebSocket } from "./transport/websocket.ts";

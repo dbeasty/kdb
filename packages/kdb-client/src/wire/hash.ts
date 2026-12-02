@@ -10,7 +10,11 @@
  *
  * The definition, from go/kdb/document/kdb_document.go:107-114:
  *
- *     ContentHash = SHA-256( EncodeBytes( DocumentBody{1: uuid(id), 2: string(json)} ) )
+ *     ContentHash = SHA-256( EncodeBytes( DocumentBody{1: uuid(id), 2: string(json), 3: value} ) )
+ *
+ * Field 3, the document's value (go/kdb/document/content_hasher.go), is a Nullable<bytes> written
+ * only when the value is non-empty - so a document without one hashes exactly as it always did,
+ * and an empty value is the same as none.
  *
  * where DocumentBody is the record registered in go/kdb/document/wire.go and EncodeBytes is
  * Layer 0's canonical codec (go/kdb/codec/wirecodec.go).
@@ -38,10 +42,14 @@ import { uuidToBytes } from "./uuid.ts";
 /** Physical kind tags (go/kdb/codec/schema/physical.go). */
 const PHYSICAL_STRING = 0x09;
 const PHYSICAL_FIXED = 0x0f;
+const PHYSICAL_UNION = 0x0e;
 
 /** DocumentBody field ids (go/kdb/document/wire.go's RecordSchema). */
 const FIELD_ID = 1;
 const FIELD_JSON = 2;
+const FIELD_VALUE = 3;
+/** The Nullable union's arm for a present value (arm 0 is null). */
+const UNION_ARM_PRESENT = 1;
 
 /**
  * The canonical DocumentBody encoding whose SHA-256 is the content hash.
@@ -50,7 +58,7 @@ const FIELD_JSON = 2;
  * a hash mismatches, knowing whether the bytes or the digest diverged is the whole debugging
  * story.
  */
-export function encodeDocumentBody(docId: string, json: string): Uint8Array {
+export function encodeDocumentBody(docId: string, json: string, value?: Uint8Array | null): Uint8Array {
   const body: number[] = [];
 
   // Field 1: id, a FIXED(16) carrying the UUID's raw big-endian bytes.
@@ -67,9 +75,21 @@ export function encodeDocumentBody(docId: string, json: string): Uint8Array {
   writeLeb128U32(body, jsonBytes.length);
   for (const b of jsonBytes) body.push(b);
 
-  const out: number[] = [];
-  writeLeb128U32(out, body.length);
-  return Uint8Array.from(out.concat(body));
+  const head: number[] = [];
+  if (value && value.length > 0) {
+    // Field 3: value, a UNION (Nullable) - the present arm, then leb128 length and the bytes.
+    writeLeb128U32(body, FIELD_VALUE);
+    body.push(PHYSICAL_UNION, UNION_ARM_PRESENT);
+    writeLeb128U32(body, value.length);
+    writeLeb128U32(head, body.length + value.length);
+    const out = new Uint8Array(head.length + body.length + value.length);
+    out.set(head, 0);
+    out.set(body, head.length);
+    out.set(value, head.length + body.length);
+    return out;
+  }
+  writeLeb128U32(head, body.length);
+  return Uint8Array.from(head.concat(body));
 }
 
 /**
@@ -80,8 +100,8 @@ export function encodeDocumentBody(docId: string, json: string): Uint8Array {
  * compareAndSwap are async for a reason that has nothing to do with the network, and stay
  * async in an embedded runtime where there is no round trip at all.
  */
-export async function contentHash(docId: string, json: string): Promise<string> {
-  const encoded = encodeDocumentBody(docId, json);
+export async function contentHash(docId: string, json: string, value?: Uint8Array | null): Promise<string> {
+  const encoded = encodeDocumentBody(docId, json, value);
   const digest = await sha256(encoded);
   return toHex(digest);
 }

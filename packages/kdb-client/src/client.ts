@@ -17,6 +17,7 @@ import {
   KdbNotFoundError,
   KdbPreconditionError,
   KdbProtocolError,
+  KdbResourceExhaustedError,
   KdbTransportError,
   KdbUnauthenticatedError,
   KdbUnsupportedError,
@@ -50,17 +51,25 @@ import type {
   CallOptions,
   CommitHash,
   CompareAndSwapOptions,
+  DocWrite,
   KdbOperations,
   Row,
   Transaction,
 } from "./operations.ts";
 import { connectWebSocket } from "./transport/websocket.ts";
 import { schemeOf, type Transport } from "./transport/types.ts";
-import { bytesFromWire, bytesToWire, fromHex, toHex, utf8Decode, utf8Encode } from "./wire/bytes.ts";
+import { bytesFromWire, bytesToBase64, bytesToWire, fromHex, toHex, utf8Decode, utf8Encode } from "./wire/bytes.ts";
+import {
+  MAX_DOCUMENT_GET_BATCH_IDS,
+  WIRE_FEATURE_DOC_GET_BATCH,
+  WIRE_FEATURE_DOC_VALUES,
+  type DocumentGetBatchResultDto,
+} from "./wire/document-batch.ts";
 import {
   WIRE_FEATURE_BINARY,
   WIRE_FEATURE_BINARY_2,
   WIRE_FEATURE_ZSTD,
+  valueBytes,
   zstdDecompress,
 } from "./wire/binary.ts";
 import { decodeMessage, encodeMessage, isClientKind, type WireMessage } from "./wire/envelope.ts";
@@ -98,7 +107,9 @@ import {
   type SessionBeginAckDto,
   type SqlResultDto,
   type TransactionDto,
+  type TxOpValueDto,
   type UpsertResultDto,
+  type ValueMode,
 } from "./wire/messages.ts";
 import { assertUuid, randomUuid } from "./wire/uuid.ts";
 
@@ -117,16 +128,71 @@ export interface TlsOptions {
 }
 
 /** What the handshake offers: binary frames, and zstd frames where this runtime can read them. */
-const OFFERED_WIRE_FEATURES: string[] =
-  zstdDecompress === null
-    ? [WIRE_FEATURE_BINARY, WIRE_FEATURE_BINARY_2, WIRE_FEATURE_ATTACHMENTS, WIRE_FEATURE_ATTACHMENT_PROOFS]
-    : [
-        WIRE_FEATURE_BINARY,
-        WIRE_FEATURE_BINARY_2,
-        WIRE_FEATURE_ZSTD,
-        WIRE_FEATURE_ATTACHMENTS,
-        WIRE_FEATURE_ATTACHMENT_PROOFS,
-      ];
+const OFFERED_WIRE_FEATURES: string[] = [
+  WIRE_FEATURE_BINARY,
+  WIRE_FEATURE_BINARY_2,
+  ...(zstdDecompress === null ? [] : [WIRE_FEATURE_ZSTD]),
+  WIRE_FEATURE_ATTACHMENTS,
+  WIRE_FEATURE_ATTACHMENT_PROOFS,
+  WIRE_FEATURE_DOC_GET_BATCH,
+  WIRE_FEATURE_DOC_VALUES,
+];
+
+/**
+ * One document as getDocument reads it: its JSON (the server's text, and parsed), its value (null
+ * for none), and the content hash of both - the token replaceDocumentIf compares against, so a
+ * write cannot replace a value it did not read.
+ */
+export interface KdbDocument {
+  docId: string;
+  json: string;
+  body: unknown;
+  value: Uint8Array | null;
+  contentHash: string;
+  /** The commit the document was read at. */
+  commit: CommitHash;
+}
+
+/** One id's answer from getBatch, in request order. */
+export interface BatchDocument {
+  docId: string;
+  /** False for a document that does not exist at the batch's commit. */
+  present: boolean;
+  /** Lowercase hex, what replaceIf / replaceDocumentIf compare against; "" when absent. */
+  contentHash: string;
+  /** The server's JSON text; null when absent or hashes-only. */
+  json: string | null;
+  /** The document's value; null for none, or when absent or hashes-only. */
+  value: Uint8Array | null;
+}
+
+export interface GetBatchOptions extends CallOptions {
+  /** Serve only once main contains this commit (a commit hash this client wrote or read). */
+  minCommit?: string;
+  /** Return content hashes without bodies. */
+  hashesOnly?: boolean;
+}
+
+/** What a write does with its document's value, and the value it sets. */
+interface ValueOp {
+  mode: ValueMode;
+  value?: Uint8Array;
+}
+
+function valueOp(write: Pick<DocWrite, "docId" | "value" | "clearValue">): ValueOp {
+  const set = write.value !== undefined && write.value.length > 0;
+  if (set && write.clearValue) {
+    throw new KdbError(`kdb: write of ${write.docId} both sets and clears its value`);
+  }
+  if (set) return { mode: "set", value: write.value! };
+  return write.clearValue ? { mode: "clear" } : { mode: "" };
+}
+
+/** A wire value as bytes, null for none: a binary body carries it raw, a JSON envelope as base64. */
+function valueFromWire(v: unknown): Uint8Array | null {
+  const b = valueBytes(v);
+  return b !== undefined && b.length > 0 ? b : null;
+}
 
 /**
  * One typed SQL cell (queryValues): null for NULL, a number for an integer that fits one exactly
@@ -399,13 +465,19 @@ export class Client implements KdbOperations {
     docId: string,
     options: CallOptions = {},
   ): Promise<{ body: unknown; commit: CommitHash }> {
+    const result = await this.#documentGet(ns, docId, options);
+    return { body: JSON.parse(result.json!), commit: result.commitHex };
+  }
+
+  /** DOCUMENT_GET, its error thrown; KdbNotFoundError when there is no document. */
+  async #documentGet(ns: string, docId: string, options: CallOptions): Promise<DocumentGetResultDto> {
     const reply = await this.#request("documentGet", { namespace: ns, docId }, options, "get");
     const result = this.#expect<DocumentGetResultDto>(reply, "documentGetResult");
     this.#throwIfError(result.error, result.errorCode, result.retryAfterMs);
     if (result.json === undefined || result.json === null) {
       throw new KdbNotFoundError(ns, docId);
     }
-    return { body: JSON.parse(result.json), commit: result.commitHex };
+    return result;
   }
 
   async getWithHash(
@@ -413,12 +485,176 @@ export class Client implements KdbOperations {
     docId: string,
     options: CallOptions = {},
   ): Promise<{ body: unknown; contentHash: string }> {
-    const { body } = await this.get(ns, docId, options);
+    const result = await this.#documentGet(ns, docId, options);
+    const body: unknown = JSON.parse(result.json!);
     // Hashed from the canonical form this client would write, not from the server's byte-exact
     // text: the server compares against a hash of what it stores, and re-serializing here is
-    // what makes the round trip idempotent for a caller that reads, edits and writes back.
+    // what makes the round trip idempotent for a caller that reads, edits and writes back. The
+    // value, when the server sent one, is part of the hash: replaceIf keeps it.
     const json = JSON.stringify(body);
-    return { body, contentHash: await contentHash(assertUuid(docId), json) };
+    return { body, contentHash: await contentHash(assertUuid(docId), json, valueFromWire(result.value)) };
+  }
+
+  // --- document values ----------------------------------------------------------------------
+
+  /**
+   * Reads a document's JSON and value in one round trip, with the content hash of both and the
+   * commit read at. Throws KdbNotFoundError if there is no such document. Needs a server that
+   * agreed wire feature "doc-values".
+   */
+  async getDocument(ns: string, docId: string, options: CallOptions = {}): Promise<KdbDocument> {
+    this.#requireDocValues("getDocument");
+    assertUuid(docId);
+    const result = await this.#documentGet(ns, docId, options);
+    const json = result.json!;
+    const value = valueFromWire(result.value);
+    return {
+      docId,
+      json,
+      body: JSON.parse(json),
+      value,
+      // The server's own text, not a re-serialization: this is the hash of what it stores.
+      contentHash: await contentHash(docId, json, value),
+      commit: result.commitHex,
+    };
+  }
+
+  /**
+   * `upsert` with the write's value request: the JSON is merged as upsert merges it
+   * (`write.replace` is not honoured here; use replaceDocumentIf or commit to replace), and the
+   * value is set, cleared or kept as the write says. Never conflicts.
+   */
+  async upsertDocument(ns: string, write: DocWrite, options: CallOptions = {}): Promise<CommitHash> {
+    assertUuid(write.docId);
+    const op = valueOp(write);
+    if (op.mode !== "") this.#requireDocValues("upsertDocument");
+    const state = await this.#ensureNamespace(ns, options);
+    const payload: Record<string, unknown> = {
+      namespace: ns,
+      docId: write.docId,
+      json: JSON.stringify(write.body),
+      sessionId: state.sessionId,
+    };
+    if (op.value) payload.value = op.value;
+    if (op.mode !== "") payload.valueMode = op.mode;
+    const reply = await this.#request("upsert", payload, options, "upsert");
+    const result = this.#expect<UpsertResultDto>(reply, "upsertResult");
+    this.#throwIfError(result.error, result.errorCode, result.retryAfterMs);
+    return result.commitHex;
+  }
+
+  /** `putIfAbsent` with the write's value: creates the document, JSON and value in one commit. */
+  async putDocumentIfAbsent(ns: string, write: DocWrite, options: CallOptions = {}): Promise<CommitHash> {
+    return this.#writeTransaction(
+      ns, write.docId, write.body, { opIndex: 0, kind: "EXPECT_ABSENT" }, options, write.replace === true, write,
+    );
+  }
+
+  /**
+   * `replaceIf` with the write's value: makes the write the whole document - JSON replaced, value
+   * set, cleared or kept as it says - only if the stored document's content hash, value included,
+   * is still `expectedContentHash` (from getDocument or getBatch). KdbPreconditionError otherwise.
+   */
+  async replaceDocumentIf(
+    ns: string,
+    write: DocWrite,
+    expectedContentHash: string,
+    options: CallOptions = {},
+  ): Promise<CommitHash> {
+    return this.#writeTransaction(
+      ns,
+      write.docId,
+      write.body,
+      { opIndex: 0, kind: "EXPECT_CONTENT_HASH", contentHashHex: expectedContentHash },
+      options,
+      true,
+      write,
+    );
+  }
+
+  /**
+   * Reads up to 256 documents by id in one round trip, all at one commit, which it returns. The
+   * result is in `docIds` order, one entry per id (repeats included). A batch whose bodies would
+   * not fit one frame is refused with KdbResourceExhaustedError: ask again with fewer ids. Needs
+   * a server that agreed wire feature "doc-get-batch"; entries carry values under "doc-values".
+   */
+  async getBatch(
+    ns: string,
+    docIds: string[],
+    options: GetBatchOptions = {},
+  ): Promise<{ documents: BatchDocument[]; commit: CommitHash }> {
+    if (!this.#features.has(WIRE_FEATURE_DOC_GET_BATCH)) {
+      throw new KdbUnsupportedError(
+        "getBatch",
+        `the connection did not agree wire feature "${WIRE_FEATURE_DOC_GET_BATCH}" (an older or JVM server, or a jsonOnly connection)`,
+      );
+    }
+    if (docIds.length > MAX_DOCUMENT_GET_BATCH_IDS) {
+      throw new KdbResourceExhaustedError(
+        `kdb: batch of ${docIds.length} ids exceeds ${MAX_DOCUMENT_GET_BATCH_IDS}`,
+      );
+    }
+    const ids = docIds.map((id) => assertUuid(id).toLowerCase());
+    const reply = await this.#request(
+      "documentGetBatch",
+      { namespace: ns, ids, minCommit: options.minCommit ?? "", hashesOnly: options.hashesOnly === true },
+      options,
+      "getBatch",
+    );
+    const result = this.#expect<DocumentGetBatchResultDto>(reply, "documentGetBatchResult");
+    if (result.error) {
+      throw classifiedError(
+        result.error,
+        (result.errorCode || undefined) as ErrorCode | undefined,
+        result.retryAfterMs || undefined,
+      );
+    }
+    if (result.entries.length !== ids.length) {
+      throw new KdbProtocolError(`kdb: batch of ${ids.length} ids answered with ${result.entries.length} entries`);
+    }
+    const documents = result.entries.map((e, i): BatchDocument => {
+      if (e.id !== ids[i]) {
+        throw new KdbProtocolError(`kdb: batch entry ${i} is ${e.id}, asked for ${ids[i]}`);
+      }
+      const full = e.present && options.hashesOnly !== true;
+      return {
+        docId: docIds[i]!,
+        present: e.present,
+        contentHash: e.present ? e.contentHash : "",
+        json: full ? e.json : null,
+        value: full && e.value.length > 0 ? e.value : null,
+      };
+    });
+    return { documents, commit: result.commitHex };
+  }
+
+  #requireDocValues(operation: string): void {
+    if (!this.#features.has(WIRE_FEATURE_DOC_VALUES)) {
+      throw new KdbUnsupportedError(
+        operation,
+        `the connection did not agree wire feature "${WIRE_FEATURE_DOC_VALUES}" (an older or JVM server, or a jsonOnly connection)`,
+      );
+    }
+  }
+
+  /**
+   * Gives each write that sets or clears a value its `value` and `valueMode`. Over binary bodies a
+   * set value travels raw in TX_COMMIT's side channel (returned), with no value in the JSON;
+   * otherwise it goes inline as base64. Keys are added after the rest, as Go's encoder orders them.
+   */
+  #applyValues(operations: OpDto[], values: ReadonlyMap<number, ValueOp>): TxOpValueDto[] {
+    const side: TxOpValueDto[] = [];
+    for (const [index, op] of values) {
+      if (op.mode === "") continue;
+      this.#requireDocValues("a document value write");
+      const dto = operations[index]!;
+      if (op.mode === "set") {
+        if (this.#features.has(WIRE_FEATURE_BINARY)) side.push({ opIndex: index, value: op.value! });
+        else dto.value = bytesToBase64(op.value!);
+      }
+      dto.valueMode = op.mode;
+    }
+    return side;
   }
 
   async upsert(
@@ -561,6 +797,11 @@ export class Client implements KdbOperations {
   }
 
   async commit(tx: Transaction, options: CallOptions = {}): Promise<CommitHash> {
+    const values = new Map<number, ValueOp>();
+    tx.writes.forEach((write, i) => {
+      const op = valueOp(write);
+      if (op.mode !== "") values.set(i, op);
+    });
     const state = await this.#ensureNamespace(tx.namespace, options);
     const operations: OpDto[] = [
       ...tx.writes.map((write): OpDto => ({
@@ -580,11 +821,13 @@ export class Client implements KdbOperations {
         )
       : undefined;
 
+    const opValues = this.#applyValues(operations, values);
     return this.#commitTransaction(
       tx.namespace,
       state,
       this.#buildTransaction(tx.baseVersion, operations, preconditions),
       options,
+      opValues,
     );
   }
 
@@ -1242,20 +1485,24 @@ export class Client implements KdbOperations {
     precondition: PreconditionDto | undefined,
     options: CallOptions,
     replace = false,
+    value?: Pick<DocWrite, "value" | "clearValue">,
   ): Promise<CommitHash> {
     assertUuid(docId);
+    const op = value ? valueOp({ docId, ...value }) : { mode: "" as const };
+    if (op.mode !== "") this.#requireDocValues("a document value write");
     const state = await this.#ensureNamespace(ns, options);
     const operations: OpDto[] = [
       replace
         ? { kind: "write", docId, patch: JSON.stringify(body), replace: true }
         : { kind: "write", docId, patch: JSON.stringify(body) },
     ];
+    const opValues = this.#applyValues(operations, new Map([[0, op]]));
     const tx = this.#buildTransaction(
       state.head,
       operations,
       precondition ? [precondition] : undefined,
     );
-    return this.#commitTransaction(ns, state, tx, options);
+    return this.#commitTransaction(ns, state, tx, options, opValues);
   }
 
   #buildTransaction(
@@ -1282,6 +1529,7 @@ export class Client implements KdbOperations {
     state: NamespaceState,
     tx: TransactionDto,
     options: CallOptions,
+    opValues: TxOpValueDto[] = [],
   ): Promise<CommitHash> {
     // On the namespace's own session: shared with other byte-carrying commits, exclusive against
     // exec - the server clears the session's pending transaction as this lands, so it must not
@@ -1293,6 +1541,7 @@ export class Client implements KdbOperations {
           namespace: ns,
           sessionId,
           transactionBytes: bytesToWire(utf8Encode(JSON.stringify(tx))),
+          ...(opValues.length > 0 ? { opValues } : {}),
         },
         options,
       ),
