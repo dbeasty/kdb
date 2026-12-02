@@ -10,6 +10,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use std::sync::Arc;
+
 use kdb_client::{BatchOptions, Client, ConnectOptions, DocWrite, Error, ErrorCode, Uuid};
 
 const NS: &str = "vault/items";
@@ -18,7 +20,40 @@ struct Server {
     child: Child,
     addr: String,
     token: String,
+    bin: PathBuf,
+    args: Vec<String>,
+    port: u16,
     _dir: TempDir,
+}
+
+impl Server {
+    /// Kills the server and starts it again on the same data and port: every connection to it,
+    /// and every session on them, is gone.
+    async fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.child = Command::new(&self.bin)
+            .args(&self.args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("restart kdb-service");
+        wait_listening(self.port).await;
+    }
+}
+
+async fn wait_listening(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .is_err()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "kdb-service did not start listening on {port}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 impl Drop for Server {
@@ -127,26 +162,30 @@ async fn start_server(value_kb: u32) -> Server {
     let port = free_port();
     let sql = format!("tcp://127.0.0.1:{port}?bind=true");
     let kb = value_kb.to_string();
+    let args: Vec<String> = [
+        "--data-dir",
+        d,
+        "--rbac",
+        "--namespace",
+        NS,
+        "--sql-addr",
+        &sql,
+        "--peer-addr",
+        "",
+        "--stream-addr",
+        "",
+        "--admin-addr",
+        "",
+        "--control-addr",
+        "",
+        "--document-value-max-kb",
+        &kb,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     let child = Command::new(&bin)
-        .args([
-            "--data-dir",
-            d,
-            "--rbac",
-            "--namespace",
-            NS,
-            "--sql-addr",
-            &sql,
-            "--peer-addr",
-            "",
-            "--stream-addr",
-            "",
-            "--admin-addr",
-            "",
-            "--control-addr",
-            "",
-            "--document-value-max-kb",
-            &kb,
-        ])
+        .args(&args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -155,22 +194,13 @@ async fn start_server(value_kb: u32) -> Server {
         child,
         addr: format!("tcp://127.0.0.1:{port}"),
         token,
+        bin,
+        args,
+        port,
         _dir: TempDir(dir),
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            return server;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "kdb-service did not start listening on {port}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_listening(port).await;
+    server
 }
 
 fn new_id() -> Uuid {
@@ -457,6 +487,135 @@ async fn against_kdb_service() {
             .await,
         Err(Error::Unsupported(_))
     ));
+}
+
+/// The session pool against the real server: many writes at once on a few sessions, then a
+/// server restart under the client - the next request redials and opens new sessions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pool_and_reconnect_over_tcp() {
+    let mut s = start_server(64).await;
+    let c = Arc::new(
+        Client::connect(
+            &s.addr,
+            ConnectOptions {
+                sessions_per_namespace: Some(4),
+                namespaces: vec![NS.into()],
+                ..ConnectOptions::with_token(&s.token)
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let ids = write_concurrently(&c, 32).await;
+    c.health_check().await.unwrap();
+    // A client that named no namespace checks with a read the server refuses: still an answer.
+    connect(&s).await.health_check().await.unwrap();
+
+    assert_eq!(c.reconnects(), 0);
+    s.restart().await;
+    // The first request after the restart finds the connection gone and redials.
+    let (batch, _) = c
+        .get_batch(NS, &ids, BatchOptions::default())
+        .await
+        .expect("read after the restart");
+    assert!(
+        batch.iter().all(|e| e.document.is_some()),
+        "a write was lost"
+    );
+    write_concurrently(&c, 16).await;
+    let id = new_id();
+    c.compare_and_swap(NS, &id, 3, |cur| {
+        assert!(cur.is_none());
+        Some(DocWrite::new(id, r#"{"v":1}"#).set_value(b"cas".to_vec()))
+    })
+    .await
+    .unwrap();
+
+    // A health check across a restart replaces the connection before any request needs it.
+    s.restart().await;
+    c.health_check().await.expect("health check redials");
+    assert_eq!(c.reconnects(), 2);
+    assert_eq!(
+        c.get(NS, &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .unwrap()
+            .expose(),
+        b"cas"
+    );
+
+    // The background check does it unasked.
+    let k = Client::connect(
+        &s.addr,
+        ConnectOptions {
+            health_check_interval: Some(Duration::from_millis(50)),
+            namespaces: vec![NS.into()],
+            ..ConnectOptions::with_token(&s.token)
+        },
+    )
+    .await
+    .unwrap();
+    s.restart().await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while k.reconnects() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the background check never redialled"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(k.get(NS, &id).await.unwrap().is_some());
+    assert_eq!(k.reconnects(), 1);
+
+    // Without redial the client stays down, and says so.
+    let once = Client::connect(
+        &s.addr,
+        ConnectOptions {
+            no_reconnect: true,
+            ..ConnectOptions::with_token(&s.token)
+        },
+    )
+    .await
+    .unwrap();
+    once.get(NS, &id).await.unwrap();
+    s.restart().await;
+    let mut failed = false;
+    for _ in 0..50 {
+        match once.get(NS, &id).await {
+            Ok(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            Err(Error::Closed | Error::Protocol(_) | Error::Io(_)) => {
+                failed = true;
+                break;
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    assert!(failed, "a client without redial read across a restart");
+}
+
+/// `n` upserts at once, each with a value; returns their ids once all landed.
+async fn write_concurrently(c: &Arc<Client>, n: usize) -> Vec<Uuid> {
+    let ids: Vec<Uuid> = (0..n).map(|_| new_id()).collect();
+    let tasks: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let (c, id) = (c.clone(), *id);
+            tokio::spawn(async move {
+                c.upsert(
+                    NS,
+                    DocWrite::new(id, format!(r#"{{"i":{i}}}"#)).set_value(vec![i as u8; 64]),
+                )
+                .await
+            })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap().expect("pooled write");
+    }
+    ids
 }
 
 fn kdb_wire_hash(d: &kdb_client::Document) -> kdb_client::Hash {
