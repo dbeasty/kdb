@@ -1,6 +1,6 @@
 # Tag-triggered release pipeline (docs/kdb-release-plan.md): test gate, cross-compiled binaries,
-# the embeddable Go source bundle, Kotlin jars, checksums as a GitHub release, and a container
-# image pushed to GHCR.
+# the embeddable Go source bundle, Kotlin jars, checksums as a GitHub release, the TypeScript and
+# Rust clients, and a container image pushed to GHCR.
 #
 # Cut a release with:
 #   git tag v0.1.0 && git push origin v0.1.0
@@ -160,6 +160,60 @@ jobs:
             exit 0
           fi
           npm publish --access public
+
+  # The Rust crates (rust/kdb-wire, rust/kdb-client), at the server's own version like the npm
+  # client: scripts/rust-release.sh sets the workspace version from VERSION, then packages and
+  # verifies both (kdb-wire first: kdb-client is verified against it). The .crate files are always
+  # attached to the GitHub release. crates.io has no trusted publishing for this repository yet,
+  # so the publish needs a CARGO_REGISTRY_TOKEN repository secret (a crates.io API token with the
+  # publish-new and publish-update scopes); without one the step is skipped with a notice.
+  rust-crates:
+    needs: test-gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      # The interop suites run against the server built from this very tag, over tcp, tcps and
+      # grpcs, so the crates only ship if they speak to it.
+      - name: Build kdb-service and kdb-service-grpc
+        run: |
+          cd go && go build -o bin/kdb-service ./cmd/kdb-service
+          cd grpc && go build -o ../bin/kdb-service-grpc ./cmd/kdb-service-grpc
+      - name: Set the version from VERSION, package and verify
+        run: make release-rust VERSION="$(cat VERSION)"
+      - name: Test (codec goldens, client, interop against this tag's kdb-service)
+        run: cd rust && cargo test --workspace --all-features --locked
+      - name: Attach the crates to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/crates/*.crate
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::notice::No CARGO_REGISTRY_TOKEN secret: kdb-wire and kdb-client were NOT published to crates.io (the .crate files are on the release). Add the secret to publish from the next tag."
+            exit 0
+          fi
+          version="$(cat VERSION)"
+          cd rust
+          # In dependency order; a crate already on crates.io at this version (a re-run) is skipped.
+          for crate in kdb-wire kdb-client; do
+            if curl -sf -A "kdb-release-workflow" "https://crates.io/api/v1/crates/$crate/$version" >/dev/null; then
+              echo "$crate $version is already on crates.io"
+              continue
+            fi
+            cargo publish -p "$crate" --all-features --allow-dirty --locked
+          done
 
   image:
     needs: test-gate

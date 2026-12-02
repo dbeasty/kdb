@@ -13,6 +13,7 @@ use crate::WireError;
 /// What a write does to its document's value. Keep is what every write that predates values asks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ValueMode {
+    /// The document's value stays as it is.
     #[default]
     Keep,
     /// The write's value becomes the document's, whole.
@@ -22,6 +23,7 @@ pub enum ValueMode {
 }
 
 impl ValueMode {
+    /// The transaction JSON's `valueMode`: "" (omitted), "set" or "clear".
     pub fn as_wire(&self) -> &'static str {
         match self {
             ValueMode::Keep => "",
@@ -31,43 +33,64 @@ impl ValueMode {
     }
 }
 
+/// One operation of a transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     /// Writes `patch` at `doc_id`: merged over the stored JSON, or, with `replace`, the whole
     /// JSON. `value` with `value_mode` Set replaces the document's value.
     Write {
+        /// The document written.
         doc_id: Uuid,
+        /// The JSON object written.
         patch: String,
+        /// `patch` replaces the stored JSON instead of merging over it.
         replace: bool,
+        /// The value, with `value_mode` Set.
         value: Option<SecretBytes>,
+        /// What happens to the document's value.
         value_mode: ValueMode,
     },
+    /// Deletes the document at `doc_id`.
     Delete {
+        /// The document deleted.
         doc_id: Uuid,
     },
 }
 
+/// What a precondition asserts about its operation's document when the transaction lands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreconditionKind {
+    /// The document does not exist.
     ExpectAbsent,
+    /// Some version of the document exists.
     ExpectPresent,
+    /// The document's content hash (JSON and value) is this one.
     ExpectContentHash(Hash),
 }
 
+/// An assertion the transaction commits only if it holds: all of them, or nothing commits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Precondition {
+    /// The index, in [`Transaction::operations`], of the operation whose document it is about.
     pub op_index: usize,
+    /// What it asserts.
     pub kind: PreconditionKind,
 }
 
+/// A transaction a client commits (TX_COMMIT).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Transaction {
+    /// The transaction's id, chosen by the client.
     pub id: Uuid,
     /// The commit this transaction is anchored on; a zero hash anchors it on head.
     pub base_version: Hash,
+    /// When the client made it, in microseconds since the Unix epoch.
     pub timestamp_micros: i64,
+    /// The client's author id.
     pub author_node_id: Uuid,
+    /// What it does, in order.
     pub operations: Vec<Op>,
+    /// What must hold for it to commit.
     pub preconditions: Vec<Precondition>,
 }
 

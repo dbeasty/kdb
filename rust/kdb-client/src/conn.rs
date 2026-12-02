@@ -41,6 +41,18 @@ impl Conn {
         }
     }
 
+    /// Whether the connection is gone: its reader saw the stream end or fail, or it was shut down.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Gives the connection up: whoever waits for a reply on it is failed now, and a request sent
+    /// after this fails with [`Error::Closed`] without reaching the server.
+    pub(crate) fn shutdown(&self, reason: &str) {
+        self.reader.abort();
+        fail_pending(&self.pending, &self.closed, reason);
+    }
+
     pub(crate) fn next_correlation(&self) -> i32 {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
@@ -59,6 +71,11 @@ impl Conn {
         let frame = codec.encode(&msg)?;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(corr, tx);
+        // The reader may have failed between the check above and the insert, after draining.
+        if self.closed.load(Ordering::Acquire) {
+            self.pending.lock().unwrap().remove(&corr);
+            return Err(Error::Closed);
+        }
         let sent = async {
             let mut w = self.writer.lock().await;
             w.write_all(&frame).await?;
@@ -109,9 +126,12 @@ async fn read_loop<R: AsyncRead + Unpin>(mut r: R, pending: Arc<Pending>, closed
             let _ = tx.send(msg.map_err(Error::Wire));
         }
     };
+    fail_pending(&pending, &closed, &failure.to_string());
+}
+
+fn fail_pending(pending: &Pending, closed: &AtomicBool, reason: &str) {
     closed.store(true, Ordering::Release);
     let waiters: Vec<_> = pending.lock().unwrap().drain().map(|(_, tx)| tx).collect();
-    let reason = failure.to_string();
     for tx in waiters {
         let _ = tx.send(Err(Error::Protocol(format!("connection lost: {reason}"))));
     }

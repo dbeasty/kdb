@@ -5,6 +5,7 @@
 use crate::message::{Body, Header, Message};
 use crate::{body_binary, envelope, WireError};
 
+/// The bytes of a frame's header, before its encoding tag.
 pub const FRAME_HEADER_SIZE: usize = 12;
 /// The default and largest frame either side accepts.
 pub const MAX_FRAME_BYTES: usize = 16 << 20;
@@ -18,10 +19,12 @@ const TAG_BINARY_ZSTD: u8 = 3;
 /// whatever was agreed.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Codec {
+    /// The handshake agreed `binary-frames`.
     pub binary: bool,
 }
 
 impl Codec {
+    /// One whole frame for `msg`: header, encoding tag and body.
     pub fn encode(&self, msg: &Message) -> Result<Vec<u8>, WireError> {
         let t = msg.header.message_type;
         let (tag, payload) =

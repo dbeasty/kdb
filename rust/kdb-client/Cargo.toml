@@ -1,14 +1,21 @@
 [package]
 name = "kdb-client"
-description = "Async Rust client for KDB"
+description = "Async client for the KDB document database: tcp, tcps and gRPC with mutual TLS, document values, batch reads, compare-and-set, pooled write sessions"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+authors.workspace = true
+documentation = "https://docs.rs/kdb-client"
+readme = "README.md"
+keywords = ["kdb", "database", "client", "async", "mtls"]
+categories = ["database", "asynchronous", "network-programming"]
+publish = ["crates-io"]
+include = ["src/**/*.rs", "tests/**", "README.md", "Cargo.toml"]
 
 [dependencies]
-kdb-wire = { path = "../kdb-wire" }
+kdb-wire.workspace = true
 tokio = { version = "1", features = ["net", "io-util", "rt", "sync", "time", "macros"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
@@ -26,9 +33,11 @@ default = []
 # The gRPC transport (KdbWire.Connect over HTTP/2, rustls, client certificates).
 grpc = ["dep:tonic", "dep:tonic-prost", "dep:prost", "dep:tokio-stream"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dev-dependencies]
 rcgen = "0.14"
 sha2 = "0.10"
 hex = "0.4"
-kdb-wire = { path = "../kdb-wire" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process"] }
