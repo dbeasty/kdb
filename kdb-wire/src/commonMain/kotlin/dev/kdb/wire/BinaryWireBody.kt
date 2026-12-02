@@ -44,7 +44,7 @@ public const val WIRE_FEATURE_ATTACHMENT_PROOFS: String = "attachment-proofs"
 public val SUPPORTED_WIRE_FEATURES: List<String> =
     listOf(
         WIRE_FEATURE_BINARY, WIRE_FEATURE_BINARY_2, WIRE_FEATURE_ZSTD, WIRE_FEATURE_ATTACHMENTS,
-        WIRE_FEATURE_ATTACHMENT_PROOFS, WIRE_FEATURE_DOC_GET_BATCH,
+        WIRE_FEATURE_ATTACHMENT_PROOFS, WIRE_FEATURE_DOC_GET_BATCH, WIRE_FEATURE_DOC_VALUES,
     )
 
 /** The features in [offered] this build supports; what a server acks. The others extend or
@@ -363,6 +363,12 @@ internal fun encodeBinaryBody(message: WireMessage): ByteArray? {
             w.string(1, message.namespace)
             w.string(2, message.sessionId)
             w.bytes(3, message.transactionBytes)
+            for (v in message.opValues) {
+                w.nested(4) {
+                    int(1, v.opIndex.toLong())
+                    bytes(2, v.value)
+                }
+            }
         }
         is WireMessage.TxRollback -> {
             w.string(1, message.namespace)
@@ -386,11 +392,14 @@ internal fun encodeBinaryBody(message: WireMessage): ByteArray? {
             w.optString(5, message.error)
             w.optString(6, message.errorCode)
             w.optInt(7, message.retryAfterMs)
+            message.value?.let { w.bytes(8, it) }
         }
         is WireMessage.Upsert -> {
             w.string(1, message.namespace)
             w.string(2, message.docId)
             w.string(3, message.json)
+            message.value?.let { w.bytes(5, it) }
+            w.string(6, message.valueMode)
         }
         is WireMessage.UpsertResult -> {
             w.string(1, message.namespace)
@@ -562,16 +571,31 @@ internal fun decodeBinaryBody(
             var namespace = ""
             var sessionId = ""
             var transactionBytes = ByteArray(0)
+            var opValues: ArrayList<WireTxOpValue>? = null
             r.forEachField { f, wt ->
                 when (f) {
                     1 -> namespace = r.string(wt)
                     2 -> sessionId = r.string(wt)
                     3 -> transactionBytes = r.bytes(wt)
+                    4 -> {
+                        val sub = r.nested(wt)
+                        var opIndex = 0
+                        var value = ByteArray(0)
+                        sub.forEachField { sf, swt ->
+                            when (sf) {
+                                1 -> opIndex = sub.int(swt)
+                                2 -> value = sub.bytes(swt)
+                                else -> return@forEachField false
+                            }
+                            true
+                        }
+                        (opValues ?: ArrayList<WireTxOpValue>().also { opValues = it }).add(WireTxOpValue(opIndex, value))
+                    }
                     else -> return@forEachField false
                 }
                 true
             }
-            WireMessage.TxCommit(header, namespace, sessionId, transactionBytes)
+            WireMessage.TxCommit(header, namespace, sessionId, transactionBytes, opValues ?: emptyList())
         }
         WireMessageType.TX_ROLLBACK -> {
             var namespace = ""
@@ -624,6 +648,7 @@ internal fun decodeBinaryBody(
             var error: String? = null
             var errorCode: String? = null
             var retryAfterMs: Int? = null
+            var value: ByteArray? = null
             r.forEachField { f, wt ->
                 when (f) {
                     1 -> namespace = r.string(wt)
@@ -633,26 +658,31 @@ internal fun decodeBinaryBody(
                     5 -> error = r.string(wt)
                     6 -> errorCode = r.string(wt)
                     7 -> retryAfterMs = r.int(wt)
+                    8 -> value = r.bytes(wt).takeIf { it.isNotEmpty() }
                     else -> return@forEachField false
                 }
                 true
             }
-            WireMessage.DocumentGetResult(header, namespace, docId, json, commitHex, error, errorCode, retryAfterMs)
+            WireMessage.DocumentGetResult(header, namespace, docId, json, commitHex, error, errorCode, retryAfterMs, value)
         }
         WireMessageType.UPSERT -> {
             var namespace = ""
             var docId = ""
             var json = ""
+            var value: ByteArray? = null
+            var valueMode = ""
             r.forEachField { f, wt ->
                 when (f) {
                     1 -> namespace = r.string(wt)
                     2 -> docId = r.string(wt)
                     3 -> json = r.string(wt)
+                    5 -> value = r.bytes(wt).takeIf { it.isNotEmpty() }
+                    6 -> valueMode = r.string(wt)
                     else -> return@forEachField false
                 }
                 true
             }
-            WireMessage.Upsert(header, namespace, docId, json)
+            WireMessage.Upsert(header, namespace, docId, json, value, valueMode)
         }
         WireMessageType.UPSERT_RESULT -> {
             var namespace = ""

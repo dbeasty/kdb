@@ -26,3 +26,30 @@ public data class KdbSession(
     // finishCommittedSession; released by SessionManager.end.
     var pinRelease: (suspend () -> Unit)? = null,
 )
+
+/**
+ * A write whose document value is longer than its namespace allows - [maxBytes] 0 meaning the
+ * namespace takes none (Go: server.ValueTooLargeError). Never truncated: the same write is refused
+ * again. The wire classifies it VALUE_TOO_LARGE.
+ */
+public class ValueTooLargeException(
+    public val docId: String,
+    public val bytes: Int,
+    public val maxBytes: Int,
+) : IllegalArgumentException(
+        if (maxBytes == 0) {
+            "kdb server: document $docId: this namespace does not take document values"
+        } else {
+            "kdb server: document $docId: value of $bytes bytes exceeds this namespace's $maxBytes"
+        },
+    )
+
+/** A batch read refused whole because its answer would be too large (Go: ResourceExhaustedError);
+ * the client asks again with fewer ids. The wire classifies it RESOURCE_EXHAUSTED. */
+public class BatchTooLargeException(
+    message: String,
+) : IllegalStateException(message)
+
+/** The most body bytes one DOCUMENT_GET_BATCH answer may carry before it is refused (Go:
+ * maxDocumentGetBatchBytes). */
+public const val MAX_DOCUMENT_GET_BATCH_BYTES: Long = 12L shl 20

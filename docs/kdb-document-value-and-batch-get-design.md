@@ -110,7 +110,8 @@ Code: `go/kdb/wire/document_batch_ops.go`, `go/kdb/server/document_batch.go`,
     (item 1).
 - **Binary only.** Both messages are always binary bodies (tag 2), like the attachment messages,
   and there is no JSON form. A client sends them only after the handshake agrees feature
-  `doc-get-batch`, which the Go server acks and the Kotlin server doesn't.
+  `doc-get-batch`, which both servers ack and serve (Kotlin's since the values port; see
+  "Item 1 as built (part 3)").
 - **One snapshot.** The whole batch reads from one `HeadCommit`, with that tree pinned, after
   `MinCommit` is satisfied. Entries come back in request order, and repeated ids are allowed.
 - **Bounds, refused rather than truncated.** A batch is refused whole with `RESOURCE_EXHAUSTED`
@@ -224,7 +225,7 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
   - A replace keeps it too, so a replace reads the stored document when the namespace may hold
     values. `storage.ValueTracker` says whether it may.
   - A merge rebase spells the value out as set or clear.
-  - Kotlin has no clear: it refuses one rather than dropping it.
+  - Kotlin has the same three modes (`KdbValueMode`); see part 3.
 - **Stored bodies.** A body is `0x00 || uvarint(len json) || json || value`, and a body without a
   value is unchanged (`document.EncodeBody`/`DecodeBody`, Kotlin `KdbDocumentBody`). Every place
   that stores a body uses it:
@@ -252,8 +253,7 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
 ## Item 1 as built (part 2: wire, server, client)
 
 - **Wire feature.** `doc-values` (`wire.WireFeatureDocValues`). The Go server acks it, and a write
-  of a value to a namespace without values is refused. Kotlin doesn't ack it; its decoders skip the
-  Go-only fields below.
+  of a value to a namespace without values is refused. The Kotlin server does the same (part 3).
   - `UpsertMessage` binary fields 5 `value` and 6 `valueMode` (`""`, `"set"`, `"clear"`); in JSON,
     `value` (base64) and `valueMode`.
   - `DocumentGetResultMessage` binary field 8 `value`; JSON `value`.
@@ -283,6 +283,9 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
 - **Not done.**
   - Raw op values inside `TxCommitMulti`. Cross-namespace commits carry values as base64 in the
     transaction JSON.
+  - Kotlin merges: a Kotlin merge rebase carries values as Go's does, but Kotlin merges are not
+    deterministic, so there is no claim that a Kotlin merge stores what a Go merge would.
+  - The Kotlin JDBC client sends no values (it has no API for them).
 - **TS client (`packages/kdb-client`).** Matches the Go client: it offers `doc-values` and
   `doc-get-batch`, and adds `DocWrite.value`/`clearValue` (`Uint8Array`), `getDocument`,
   `upsertDocument`, `putDocumentIfAbsent`, `replaceDocumentIf` and `getBatch` (0x58/0x59, which it
@@ -357,6 +360,47 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
   - Write-back from a projection sends JSON and keeps the source's value; a value set on the
     projection doesn't go back.
   - Kotlin peer sync of values.
+
+## Item 1 as built (part 4: the Kotlin server)
+
+The Kotlin server (kdb-server, kdb-service) accepts and serves values as the Go server does.
+
+- **Wire.** `WIRE_FEATURE_DOC_VALUES` is in `SUPPORTED_WIRE_FEATURES`, so the server acks
+  `doc-values` with binary frames, as Go does, whether or not the namespace has values on (a
+  value write to a namespace without them is refused). Kotlin encodes and decodes Upsert fields 5
+  and 6, `DocumentGetResult` field 8, `TxCommit` field 4 (the raw side channel, which a JSON codec
+  refuses), and the JSON forms. Go and Kotlin pin the same frames
+  (`go/kdb/wire/document_value_frames_test.go`, `kdb-wire/.../DocumentValueWireTest.kt`).
+- **Model.** `KdbOp.Write.valueMode` (`KdbValueMode`: keep, set, clear) is request-only, like
+  `replace`. A keep write that carries a value is a stored op replayed, and staging treats it as a
+  set; a Go client never sends one.
+  - A merge keeps the value from the baseline it merges over.
+  - A replace keeps the value stored in the tree the write lands on, not the client's older base.
+  - A merge rebase spells the value out as set or clear.
+  - Upsert is anchored on the head read inside the write gate, so a keep after a queued value
+    change keeps the newer value.
+- **Preconditions.** Kotlin had none: its transaction codec ignored `preconditions`, so a Go
+  client's compare-and-set against a Kotlin server committed unconditionally. `KdbTransaction` now
+  carries them (`KdbPrecondition`, the Go names), the codec reads and writes them (an unknown kind
+  is refused), and the engine checks them against the target tree inside the gate under every
+  conflict policy, exempting guarded ops from the base-version check. A failure is a
+  `PRECONDITION_FAILED` conflict with `actualContentHash`. The server's conflict report now lists
+  its conflicts, as Go's does, so a Go client sees `PreconditionError`. Go/Kotlin golden:
+  `transactionPreconditionGolden`.
+- **Cap.** `checkDocumentValues` runs before the write gate on every commit and Upsert:
+  `VALUE_TOO_LARGE` for a value over `EmbeddedKdbRuntime.documentValueMaxBytes`, or any value when
+  `documentValuesOn` is off.
+- **Batch get.** The server now serves `DOCUMENT_GET_BATCH`. It had acked `doc-get-batch` without
+  a handler, so a Go client's batch never got an answer. Entries carry the value, and the hash
+  covers it. Over 256 ids or 12 MiB is `RESOURCE_EXHAUSTED`. A `minCommit` the node doesn't hold
+  is `UNAVAILABLE`, since one node never receives it by waiting.
+- **Config.** `openFileRuntime(documentValueMaxBytes = …)` writes the marker, as Go's
+  `DocumentValueMaxBytes` does. kdb-service takes `--document-value-max-kb` (env
+  `KDB_DOCUMENT_VALUE_MAX_KB`), 0 to 256. A `--memory` service has no marker; values are just on.
+- **Cross-implementation test.** `go/kdb/client/jvm_document_values_interop_test.go` (tag
+  `interop`) runs the Go client against a real kdb-service. It covers values through Upsert, get,
+  batch and TX_COMMIT, put-if-absent and compare-and-swap over the value hash, keep, set and clear,
+  and the cap. CI's `go-interop` job starts the service with `--document-value-max-kb 1`.
 
 ## Item 4 as built: client certificate to principal (reduced scope)
 

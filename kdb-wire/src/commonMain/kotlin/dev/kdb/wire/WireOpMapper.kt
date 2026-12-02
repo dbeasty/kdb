@@ -3,6 +3,7 @@ package dev.kdb.wire
 import dev.kdb.codec.KdbHash
 import dev.kdb.codec.KdbUuid
 import dev.kdb.document.KdbOp
+import dev.kdb.document.KdbValueMode
 import dev.kdb.document.normalizeValue
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -21,6 +22,8 @@ internal fun KdbOp.toOpDto(): OpDto =
                 patch = patch,
                 replace = replace,
                 value = normalizeValue(value)?.let { Base64.encode(it) },
+                // Only a request's mode travels; a stored op (value, mode keep) carries its value alone.
+                valueMode = valueMode.wireName.ifEmpty { null },
             )
         is KdbOp.Delete ->
             OpDto(
@@ -62,13 +65,10 @@ internal fun OpDto.toKdbOp(): KdbOp =
                 docId = KdbUuid.fromString(docId ?: error("write missing docId")),
                 patch = patch ?: error("write missing patch"),
                 replace = replace,
-                value =
-                    when (valueMode) {
-                        // A stored op carries its value; "set" on a request means the same thing here.
-                        null, "set" -> value?.let { normalizeValue(Base64.decode(it)) }
-                        // Never silently a keep: a dropped clear would leave the old secret in place.
-                        else -> error("write value mode \"$valueMode\" is not supported by the Kotlin engine")
-                    },
+                // A stored op carries its value with no mode; a request says set or clear. A mode
+                // this build does not know is refused, never a silent keep (Go: ParseValueMode).
+                value = value?.let { normalizeValue(Base64.decode(it)) },
+                valueMode = KdbValueMode.fromWireName(valueMode),
             )
         "delete" ->
             KdbOp.Delete(

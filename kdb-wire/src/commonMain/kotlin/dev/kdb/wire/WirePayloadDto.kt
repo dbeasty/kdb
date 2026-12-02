@@ -97,6 +97,8 @@ internal data class DocumentGetResultDto(
     val error: String? = null,
     val errorCode: String? = null,
     val retryAfterMs: Int? = null,
+    // The document's value as standard base64 (Go's []byte in JSON); absent for none.
+    val value: String? = null,
 )
 
 @Serializable
@@ -104,6 +106,10 @@ internal data class UpsertDto(
     val namespace: String,
     val docId: String,
     val json: String,
+    val sessionId: String? = null,
+    // Go: upsertDto.Value (base64) / ValueMode ("set", "clear", absent for keep).
+    val value: String? = null,
+    val valueMode: String? = null,
 )
 
 @Serializable

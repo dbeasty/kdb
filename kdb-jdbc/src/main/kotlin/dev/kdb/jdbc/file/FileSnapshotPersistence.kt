@@ -99,6 +99,19 @@ internal fun markShallowRoot(
     dataRoot: String,
     namespaceId: String,
     rootHex: String,
+) = rewriteMarker(dataRoot, namespaceId) { fields ->
+    val roots = (fields["shallowRoots"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }.orEmpty()
+    fields["shallowRoots"] = JsonArray((roots + rootHex).distinct().map { JsonPrimitive(it) })
+    fields["bodiesExternal"] = JsonPrimitive(true)
+}
+
+/** Rewrites [namespaceId]'s marker (meta.json) through [edit], keeping every field it leaves alone
+ * and adding namespaceId if absent; written as Go writes it (temp file, fsync, rename, directory
+ * fsync). Refuses to overwrite a marker that does not parse. */
+internal fun rewriteMarker(
+    dataRoot: String,
+    namespaceId: String,
+    edit: (MutableMap<String, kotlinx.serialization.json.JsonElement>) -> Unit,
 ) {
     val path = NamespacePaths.metaFile(dataRoot, namespaceId)
     Files.createDirectories(path.parent)
@@ -111,9 +124,7 @@ internal fun markShallowRoot(
         }
     val fields = LinkedHashMap<String, kotlinx.serialization.json.JsonElement>(old ?: emptyMap())
     fields.putIfAbsent("namespaceId", JsonPrimitive(namespaceId))
-    val roots = (fields["shallowRoots"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }.orEmpty()
-    fields["shallowRoots"] = JsonArray((roots + rootHex).distinct().map { JsonPrimitive(it) })
-    fields["bodiesExternal"] = JsonPrimitive(true)
+    edit(fields)
     val tmp = path.resolveSibling(path.fileName.toString() + ".tmp")
     FileChannel.open(tmp, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE).use { ch ->
         ch.write(java.nio.ByteBuffer.wrap(JsonObject(fields).toString().encodeToByteArray()))

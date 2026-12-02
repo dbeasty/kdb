@@ -26,6 +26,7 @@ import dev.kdb.auth.store.dynamicAuthEngine
 import dev.kdb.dag.inMemoryCommitDag
 import dev.kdb.server.runSqlWireListen
 import dev.kdb.server.sqlWireHostFactory
+import dev.kdb.embed.MAX_DOCUMENT_VALUE_BYTES
 import dev.kdb.jdbc.file.openFileRuntime
 import dev.kdb.peersync.PeerHostConfig
 import dev.kdb.peersync.peerSyncHostFactory
@@ -226,8 +227,16 @@ private fun openRuntime(config: ServiceConfig): EmbeddedKdbRuntime =
                 catalog = config.namespace.substringBefore('/').ifEmpty { "app" },
                 namespaceId = config.namespace,
                 schema = config.schema,
+                documentValueMaxBytes = config.documentValueMaxKB shl 10,
             )
-        else -> openMemoryRuntimeBlocking("app", config.namespace, config.schema)
+        // A memory namespace has no marker to record values in: they are simply on.
+        else ->
+            openMemoryRuntimeBlocking("app", config.namespace, config.schema).also { rt ->
+                if (config.documentValueMaxKB > 0) {
+                    rt.documentValuesOn = true
+                    rt.documentValueMaxBytes = config.documentValueMaxKB shl 10
+                }
+            }
     }
 
 internal data class ServiceConfig(
@@ -240,6 +249,13 @@ internal data class ServiceConfig(
     val authRegistry: Boolean = false,
     /** Layer 16 §9.5: `--expire-field <path>` [`--expire-grace <duration>`] [`--expire-interval <duration>`]. */
     val expiry: DocumentExpiryPolicy? = null,
+    /**
+     * `--document-value-max-kb` (env KDB_DOCUMENT_VALUE_MAX_KB; Go's storage.documentValueMaxKB):
+     * turns document values on and caps each at this many KiB, at most 256. 0 leaves them off.
+     * Turning them on marks the namespace (meta.json `features: ["document-values"]`), after which
+     * builds older than this one must not open it: they would drop the values.
+     */
+    val documentValueMaxKB: Int = 0,
 ) {
     companion object {
         /** Accepts Go-style `30s`/`5m`/`1h30m`, ISO-8601 `PT30S`, or a bare number of milliseconds. */
@@ -250,7 +266,20 @@ internal data class ServiceConfig(
             return d.inWholeMilliseconds
         }
 
-        fun parse(args: Array<String>): ServiceConfig {
+        /** A document value cap in KiB: 0 (off) to 256 (Go: config validation of documentValueMaxKB). */
+        internal fun parseValueMaxKB(
+            flag: String,
+            raw: String?,
+        ): Int {
+            val kb = raw?.trim()?.toIntOrNull() ?: error("$flag requires a whole number of KiB")
+            require(kb in 0..(MAX_DOCUMENT_VALUE_BYTES shr 10)) { "$flag must be 0..${MAX_DOCUMENT_VALUE_BYTES shr 10} KiB, not $kb" }
+            return kb
+        }
+
+        fun parse(
+            args: Array<String>,
+            env: Map<String, String> = System.getenv(),
+        ): ServiceConfig {
             var dataDir: String? = null
             var memory = false
             var namespace = "demo/users"
@@ -268,6 +297,7 @@ internal data class ServiceConfig(
             var expireField: String? = null
             var expireGraceMillis = 0L
             var expireIntervalMillis = 60_000L
+            var documentValueMaxKB = env["KDB_DOCUMENT_VALUE_MAX_KB"]?.let { parseValueMaxKB("KDB_DOCUMENT_VALUE_MAX_KB", it) } ?: 0
             var i = 0
             while (i < args.size) {
                 when (args[i]) {
@@ -289,6 +319,7 @@ internal data class ServiceConfig(
                     "--expire-field" -> expireField = args.getOrNull(++i) ?: error("--expire-field requires a path")
                     "--expire-grace" -> expireGraceMillis = parseDurationMillis("--expire-grace", args.getOrNull(++i))
                     "--expire-interval" -> expireIntervalMillis = parseDurationMillis("--expire-interval", args.getOrNull(++i))
+                    "--document-value-max-kb" -> documentValueMaxKB = parseValueMaxKB("--document-value-max-kb", args.getOrNull(++i))
                     "--auth" -> {
                         when (args.getOrNull(++i)) {
                             "none" -> authConfigPath = null
@@ -325,7 +356,7 @@ internal data class ServiceConfig(
                     require(expireIntervalMillis > 0) { "--expire-interval must be > 0" }
                     DocumentExpiryPolicy(it, expireGraceMillis, expireIntervalMillis)
                 }
-            return ServiceConfig(dataDir, namespace, KdbSchema.NONE, productConfig, authRegistry, expiry)
+            return ServiceConfig(dataDir, namespace, KdbSchema.NONE, productConfig, authRegistry, expiry, documentValueMaxKB)
         }
     }
 }

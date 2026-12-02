@@ -161,7 +161,7 @@ internal class DefaultTransactionEngine(
     ): List<OperationViolation> {
         require(dag.hasCommit(transaction.baseVersion))
         val baseline = dag.getCommitOrThrow(transaction.baseVersion).documentTreeHash
-        return runSchemaPhase(transaction, storage, dag.namespaceId, schema, baseline).violations
+        return runSchemaPhase(transaction, storage, dag.namespaceId, schema, baseline, baseline).violations
     }
 
     /**
@@ -197,12 +197,27 @@ internal class DefaultTransactionEngine(
                 dag.namespaceId,
                 incomingSchema,
                 baselineDocTreeHash,
+                targetDocTreeHash,
             )
         if (schemaFrame.violations.isNotEmpty()) {
             return TransactionResult.SchemaError(schemaFrame.violations)
         }
 
         val writes = schemaFrame.writesByOpIndex.toMutableMap()
+
+        // Preconditions are evaluated before - and independently of - the conflict policy (Go:
+        // prepare.go): a client that said "only if absent" or "only if the hash is still X" asked a
+        // question LAST_WRITE has no standing to wave through. A guarded op is then exempt from the
+        // base-version conflict check - its precondition was the check.
+        var guarded = emptySet<Int>()
+        if (transaction.preconditions.isNotEmpty()) {
+            when (val outcome = evaluatePreconditions(transaction, dag.namespaceId, storage, targetDocTreeHash)) {
+                is PreconditionOutcome.Malformed -> return TransactionResult.SchemaError(listOf(outcome.violation))
+                is PreconditionOutcome.Failed ->
+                    return TransactionResult.Conflict(toReport(transaction, anchorCommit, outcome.failures), outcome.failures)
+                PreconditionOutcome.Held -> guarded = guardedOpIndexes(transaction)
+            }
+        }
 
         val conflicts =
             when (conflictPolicy) {
@@ -215,7 +230,7 @@ internal class DefaultTransactionEngine(
                         baseDocTreeHash,
                         targetDocTreeHash,
                         writes,
-                    ) +
+                    ).filter { it.opIndex !in guarded } +
                         detectAttachmentConflicts(
                             transaction,
                             dag.namespaceId,
@@ -408,7 +423,11 @@ internal class DefaultTransactionEngine(
                             }
                         branch[op.docId] = after
                         primary[op.docId] = rebased
-                        KdbOp.Write(op.docId, rebased.json, replace = true, value = rebased.value)
+                        // A whole document, value spelled out: set it, or clear it - never keep, which
+                        // would take the primary's value back over whatever the rebase decided (Go:
+                        // branchDocuments.rebase).
+                        val mode = if (rebased.value != null) KdbValueMode.SET else KdbValueMode.CLEAR
+                        KdbOp.Write(op.docId, rebased.json, replace = true, value = rebased.value, valueMode = mode)
                     }
                     is KdbOp.Delete -> {
                         branch[op.docId] = null
@@ -542,25 +561,43 @@ internal class DefaultTransactionEngine(
         namespaceId: String,
         initialSchema: KdbSchema,
         baselineTreeHash: KdbHash,
+        targetTreeHash: KdbHash,
     ): MutableSchemaOutcome {
         var rolling = initialSchema
         val violations = mutableListOf<OperationViolation>()
         val writes = mutableMapOf<Int, KdbDocument>()
+        val guarded = guardedOpIndexes(transaction)
 
         for ((index, op) in transaction.operations.withIndex()) {
             when (op) {
                 is KdbOp.Write -> {
-                    val baseDoc = storage.getDocument(namespaceId, op.docId, baselineTreeHash)
+                    val mode = op.effectiveValueMode
+                    // What the write builds on is the document as stored now (the target tree) when
+                    // a precondition guards it - which exempts it from the base-version conflict
+                    // check - or when it is a replace, which takes nothing from the stored document
+                    // but the value it keeps. The baseline is the client's last known head, which can
+                    // be behind: keeping the value from there would write an older secret back over a
+                    // newer one that nothing reported (Go: stageWrites).
+                    val baseDoc =
+                        when {
+                            op.replace && mode != KdbValueMode.KEEP -> null
+                            op.replace || index in guarded -> storage.getDocument(namespaceId, op.docId, targetTreeHash)
+                            else -> storage.getDocument(namespaceId, op.docId, baselineTreeHash)
+                        }
                     val candidate =
                         try {
-                            // A merge keeps the stored value unless the write names one; a replace
-                            // is the whole document, value included (Go spells keep/set/clear out
-                            // with WriteOp.ValueMode; the Kotlin server takes no value requests).
-                            if (baseDoc != null && !op.replace) {
-                                val merged = baseDoc.merge(op.patch)
-                                if (op.value != null) merged.copy(value = normalizeValue(op.value)) else merged
-                            } else {
-                                KdbDocument.fromJson(op.docId, op.patch).copy(value = normalizeValue(op.value))
+                            val doc =
+                                if (baseDoc != null && !op.replace) {
+                                    baseDoc.merge(op.patch)
+                                } else {
+                                    KdbDocument.fromJson(op.docId, op.patch)
+                                }
+                            // The value is never merged: keep carries the stored one over (merge
+                            // already has, for a merge), set replaces it whole, clear drops it.
+                            when (mode) {
+                                KdbValueMode.SET -> doc.copy(value = normalizeValue(op.value))
+                                KdbValueMode.CLEAR -> doc.copy(value = null)
+                                KdbValueMode.KEEP -> doc.copy(value = baseDoc?.value)
                             }
                         } catch (_: Throwable) {
                             violations +=
@@ -652,6 +689,86 @@ internal class DefaultTransactionEngine(
         return commit.takeIf { it.parentHashes == parents }
     }
 
+    private sealed class PreconditionOutcome {
+        object Held : PreconditionOutcome()
+
+        class Failed(
+            val failures: List<OperationConflict>,
+        ) : PreconditionOutcome()
+
+        class Malformed(
+            val violation: OperationViolation,
+        ) : PreconditionOutcome()
+    }
+
+    /** The operations carrying a real (non-EXPECT_ANY) precondition (Go: guardedOpIndexes). */
+    private fun guardedOpIndexes(transaction: KdbTransaction): Set<Int> =
+        transaction.preconditions.filter { it.kind != KdbPreconditionKind.EXPECT_ANY }.map { it.opIndex }.toSet()
+
+    /**
+     * Checks every declared precondition against [targetTreeHash] - the tree the transaction lands
+     * on - inside the caller's write gate (Go: evaluatePreconditions). Not the conflict check: that
+     * one is content-addressed, while a compare-and-set compares the stored hash literally and fails
+     * on a mismatch even when the incoming content equals what is there.
+     */
+    private suspend fun evaluatePreconditions(
+        transaction: KdbTransaction,
+        namespaceId: String,
+        storage: StorageAdapter,
+        targetTreeHash: KdbHash,
+    ): PreconditionOutcome {
+        fun malformed(
+            index: Int,
+            detail: String,
+        ) = PreconditionOutcome.Malformed(
+            OperationViolation(
+                index,
+                transaction.operations.getOrNull(index) ?: transaction.operations.first(),
+                listOf(FieldViolation("", ViolationType.CUSTOM_CONSTRAINT, detail)),
+            ),
+        )
+        val opCount = transaction.operations.size
+        val byIndex = mutableMapOf<Int, KdbPrecondition>()
+        for (p in transaction.preconditions) {
+            // A malformed set is the client's error, not a conflict: retrying it fails identically.
+            if (p.opIndex < 0 || p.opIndex >= opCount) {
+                return malformed(0, "kdb precondition: op index ${p.opIndex} out of range for $opCount operations")
+            }
+            if (byIndex.put(p.opIndex, p) != null) {
+                return malformed(0, "kdb precondition: duplicate precondition for op index ${p.opIndex}")
+            }
+        }
+        val failures = mutableListOf<OperationConflict>()
+        for ((index, op) in transaction.operations.withIndex()) {
+            val pre = byIndex[index] ?: continue
+            if (pre.kind == KdbPreconditionKind.EXPECT_ANY) continue
+            val docId =
+                op.addressedDocId()
+                    ?: return malformed(index, "precondition declared on an operation that names no document")
+            val existing = storage.getDocument(namespaceId, docId, targetTreeHash)
+            val actual = existing?.contentHash
+            val holds =
+                when (pre.kind) {
+                    KdbPreconditionKind.EXPECT_ABSENT -> existing == null
+                    KdbPreconditionKind.EXPECT_PRESENT -> existing != null
+                    KdbPreconditionKind.EXPECT_CONTENT_HASH -> existing != null && actual == pre.contentHash
+                    KdbPreconditionKind.EXPECT_ANY -> true
+                }
+            if (holds) continue
+            failures +=
+                OperationConflict(
+                    opIndex = index,
+                    op = op,
+                    type = ConflictOperationType.PRECONDITION_FAILED,
+                    existingDoc = existing,
+                    incomingDoc = null,
+                    baseDoc = existing,
+                    actualContentHash = actual,
+                )
+        }
+        return if (failures.isEmpty()) PreconditionOutcome.Held else PreconditionOutcome.Failed(failures)
+    }
+
     private fun toReport(
         transaction: KdbTransaction,
         anchor: KdbHash,
@@ -672,6 +789,7 @@ internal class DefaultTransactionEngine(
                                 c.incomingDoc != null -> c.incomingDoc.json
                                 else -> null
                             },
+                        actualContentHash = c.actualContentHash?.toHex(),
                     )
                 },
         )

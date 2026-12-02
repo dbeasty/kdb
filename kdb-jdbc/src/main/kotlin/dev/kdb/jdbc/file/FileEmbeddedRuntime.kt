@@ -26,6 +26,7 @@ import dev.kdb.storage.engine.StorageEngineTarget
 import dev.kdb.storage.io.FileBackedPlatformIoShimFactory
 import dev.kdb.storage.io.SegmentNameBuilder
 import dev.kdb.storage.io.PlatformIoConfig
+import dev.kdb.embed.MAX_DOCUMENT_VALUE_BYTES
 import kotlinx.coroutines.runBlocking
 
 private const val DEFAULT_MEMORY_BUDGET: Long = 64L * 1024 * 1024
@@ -37,11 +38,27 @@ public fun openFileRuntime(
     schema: KdbSchema = KdbSchema.NONE,
     acquireDirectoryLock: Boolean = true,
     lockHolder: String = "kdb-jdbc",
+    /**
+     * Turns document values on for [namespaceId] with this cap in bytes (Go:
+     * FileRuntimeOptions.DocumentValueMaxBytes): 1..[MAX_DOCUMENT_VALUE_BYTES]. Turning them on
+     * records `features: ["document-values"]` in the namespace marker before any write, and never
+     * comes off. 0 takes no values - though a namespace whose marker has them still reads them.
+     */
+    documentValueMaxBytes: Int = 0,
 ): EmbeddedKdbRuntime {
+    require(documentValueMaxBytes in 0..MAX_DOCUMENT_VALUE_BYTES) {
+        "kdb: document value cap $documentValueMaxBytes bytes is outside 0..$MAX_DOCUMENT_VALUE_BYTES"
+    }
     if (acquireDirectoryLock) {
         DataDirectoryLockRegistry.acquire(dataRoot, lockHolder)
     }
     NamespacePaths.ensureDirs(dataRoot, namespaceId)
+    NamespaceMarker.checkFeatures(dataRoot, namespaceId)
+    if (documentValueMaxBytes > 0 && !NamespaceMarker.hasFeature(dataRoot, namespaceId, FEATURE_DOCUMENT_VALUES)) {
+        // Turned on: recorded before any write can carry a value, so a build that knows the marker
+        // never opens these documents without understanding them (Go: OpenFileRuntime).
+        NamespaceMarker.addFeature(dataRoot, namespaceId, FEATURE_DOCUMENT_VALUES)
+    }
     val io =
         FileBackedPlatformIoShimFactory.open(
             PlatformIoConfig(
@@ -121,6 +138,8 @@ public fun openFileRuntime(
         indexStoreFactory = storeFactory,
         attachmentShim = io,
     ).also { rt ->
+        rt.documentValueMaxBytes = documentValueMaxBytes
+        rt.documentValuesOn = NamespaceMarker.hasFeature(dataRoot, namespaceId, FEATURE_DOCUMENT_VALUES)
         // A snapshot installed from a peer is made durable as Go makes it (FileSnapshotPersistence),
         // and the roots earlier installs left are known again.
         rt.snapshotPersistence = FileSnapshotPersistence(dataRoot, io)
