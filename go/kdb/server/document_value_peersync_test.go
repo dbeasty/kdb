@@ -515,3 +515,32 @@ func TestPeerSyncMergeCarriesDocumentValues(t *testing.T) {
 		t.Fatalf("the value conflict settled differently or to neither side: %v / %v", va, vb)
 	}
 }
+
+// TestPeerSyncSquashCarriesDocumentValues: a squash catch-up jumps a node to the peer's head with
+// the changed documents fetched by content hash - values included, and durable across a restart.
+func TestPeerSyncSquashCarriesDocumentValues(t *testing.T) {
+	source := openValueNode(t, t.TempDir(), storage.HistoryModeFull)
+	defer source.Runtime.Close()
+	addr := serveValues(t, source)
+	dir := t.TempDir()
+	b := openValueNode(t, dir, storage.HistoryModeFull)
+	commitValueOps(t, source, document.WriteOp{DocID: codec.UUID{MSB: 99, LSB: 1}, Patch: `{"before":true}`})
+	if res, err := pullValues(b, addr, false); err != nil || res.Namespaces[0].Err != nil {
+		b.Runtime.Close()
+		t.Fatalf("first pull: %v %+v", err, res)
+	}
+	want := seedValues(t, source)
+	res, err := peersync.SyncV2(wire.NewCodec(wire.EncodingJSON), tcp.NewTransport(core.DefaultConnectOptions()), peersync.V2ClientConfig{
+		NodeID: b.NodeID.String(), PeerURI: addr, Namespaces: []string{valueNS},
+		Mode: peersync.SyncPull, Local: b.PeerNamespaces(), CatchUp: peersync.CatchUpSquash,
+	})
+	if err != nil || res.Namespaces[0].Err != nil || res.Namespaces[0].Squashed == "" {
+		b.Runtime.Close()
+		t.Fatalf("squash: %v %+v", err, res)
+	}
+	requireValueState(t, "after the squash", b, want)
+	b.Runtime.Close()
+	b = openValueNode(t, dir, storage.HistoryModeFull)
+	defer b.Runtime.Close()
+	requireValueState(t, "after the squash and a restart", b, want)
+}
