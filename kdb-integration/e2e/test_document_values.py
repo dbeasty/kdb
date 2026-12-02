@@ -45,13 +45,18 @@ def vput(srv: KdbServer, doc_id: str, body: dict | None = None, value: bytes | N
     args = ["--doc-id", doc_id, "--mode", mode]
     if body is not None:
         args += ["--json", json.dumps(body)]
-    if value is not None:
-        args += ["--value-hex", value.hex()]
     if clear:
         args.append("--clear-value")
     if expect:
         args += ["--expect", expect]
-    return _v("vput", srv, *args, **kw)
+    if value is None:
+        return _v("vput", srv, *args, **kw)
+    # Through a file: one argument is capped at 128 KiB on Linux, and a 64 KiB value as hex is
+    # more than that.
+    with tempfile.NamedTemporaryFile(prefix="kdb-e2e-value-") as f:
+        f.write(value)
+        f.flush()
+        return _v("vput", srv, *args, "--value-file", f.name, **kw)
 
 
 def vget(srv: KdbServer, doc_id: str, **kw) -> dict:

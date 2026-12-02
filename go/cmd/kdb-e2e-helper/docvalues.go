@@ -27,7 +27,8 @@ var valueCommands = map[string]bool{
 type valueFlags struct {
 	cf                     commonFlags
 	docID, jsonBody, mode  string
-	valueHex, expect, ids  string
+	valueHex, valueFile    string
+	expect, ids            string
 	clearValue, hashesOnly bool
 	count, valueBytes      int
 	seed                   int64
@@ -42,6 +43,7 @@ func runValues(cmd string, args []string) error {
 	fs.StringVar(&f.jsonBody, "json", "{}", "document JSON")
 	fs.StringVar(&f.mode, "mode", "upsert", "vput: upsert | create | replace-if")
 	fs.StringVar(&f.valueHex, "value-hex", "", "vput: the value, hex encoded (empty keeps the stored value)")
+	fs.StringVar(&f.valueFile, "value-file", "", "vput: read the value from this file (one argument is capped at 128 KiB on Linux)")
 	fs.BoolVar(&f.clearValue, "clear-value", false, "vput: remove the value")
 	fs.StringVar(&f.expect, "expect", "", "vput replace-if: the expected content hash")
 	fs.StringVar(&f.ids, "ids", "", "vbatch: comma-separated document ids")
@@ -101,6 +103,13 @@ func (f valueFlags) write() (client.DocWrite, error) {
 		v, err := hex.DecodeString(f.valueHex)
 		if err != nil {
 			return w, fmt.Errorf("--value-hex: %w", err)
+		}
+		w.Value = v
+	}
+	if f.valueFile != "" {
+		v, err := os.ReadFile(f.valueFile)
+		if err != nil {
+			return w, err
 		}
 		w.Value = v
 	}

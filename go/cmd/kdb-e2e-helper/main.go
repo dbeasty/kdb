@@ -60,7 +60,7 @@ func usage() {
   read-attachment --addr URI --namespace NS --doc-id ID (--name N | --attachment-id ID)
           [--as-of C] [--out F] [--pause-after BYTES --ready-file F --go-file F]
   list-attachments --addr URI --namespace NS --doc-id ID [--as-of C]
-  vput    --addr URI --namespace NS --doc-id ID [--json JSON] [--value-hex H | --clear-value]
+  vput    --addr URI --namespace NS --doc-id ID [--json JSON] [--value-hex H | --value-file F | --clear-value]
           [--mode upsert|create|replace-if] [--expect HASH]
   vget    --addr URI --namespace NS --doc-id ID
   vbatch  --addr URI --namespace NS --ids ID,ID,... [--hashes-only]
