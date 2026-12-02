@@ -25,6 +25,15 @@ export interface DocWrite {
    * which can add and overwrite keys but never drop one.
    */
   replace?: boolean;
+  /**
+   * The document's value (a bounded byte string stored beside the JSON and covered by its content
+   * hash): when non-empty it becomes the value whole. `clearValue` removes it. With neither, the
+   * write keeps the stored value - through a replace too. Needs a server that agreed wire feature
+   * "doc-values" and a namespace with values on; a value the namespace refuses throws
+   * KdbValueTooLargeError.
+   */
+  value?: Uint8Array;
+  clearValue?: boolean;
 }
 
 export type Precondition =

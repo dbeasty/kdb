@@ -109,6 +109,29 @@ const bytes = await client.readAttachmentAt(ns, docId, "video.mp4", 5_000_000, 6
 An offset past the end throws `KdbAttachmentRangeError`. (`ReadAttachmentOptions.offset` is a
 cheaper, unverified partial read.)
 
+## Document values and batch get
+
+A document can also carry a *value*: a bounded byte string (a `Uint8Array`) stored beside its JSON,
+covered by its content hash, and invisible to SQL and indexes - what a ciphertext wants. It needs a
+server that agrees the `doc-values` wire feature and a namespace with values on (`kdb-service
+--document-value-max-kb 64`). A write sets the value whole (`value`), removes it (`clearValue`) or,
+by default, keeps it - through a replace too.
+
+```ts
+await client.upsertDocument(ns, { docId, body: { site: "example.org" }, value: sealed });
+const doc = await client.getDocument(ns, docId); // { body, json, value, contentHash, commit }
+await client.replaceDocumentIf(ns, { docId, body: doc.body, value: resealed }, doc.contentHash);
+await client.putDocumentIfAbsent(ns, { docId: other, body: {}, value: sealed });
+await client.commit({ namespace: ns, baseVersion, writes: [{ docId, body: {}, clearValue: true }] });
+```
+
+A value over the namespace's cap is refused with `KdbValueTooLargeError`; it is never truncated.
+In a transaction a set value travels raw beside the transaction JSON (TX_COMMIT's side channel),
+not as base64 inside it.
+
+`getBatch` reads up to 256 documents by id at one commit, values included (`doc-get-batch`);
+`{ hashesOnly: true }` returns only their content hashes.
+
 ## Error handling
 
 Everything thrown extends `KdbError`, which carries the server's `code` and `retryAfterMs` when
@@ -143,7 +166,7 @@ does not guess at types — a driver that silently parsed `"0123"` as `123` woul
 Typed coercion arrives with `@limidus/kdb-codegen` (Phase 2), which derives types from the KDB schema.
 
 **Content hashes are computed locally.** `getWithHash` and `replaceIf` compare a hash defined as
-a pure function of `(documentId, json)`; it never crosses the wire. That is why those methods,
+a pure function of `(documentId, json, value)`; it never crosses the wire. That is why those methods,
 and `compareAndSwap`, are async even when nothing is being sent.
 
 **Every request has a deadline** (default 30s, overridable per call). This is a correctness

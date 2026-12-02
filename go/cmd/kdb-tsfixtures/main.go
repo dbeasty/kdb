@@ -88,6 +88,7 @@ func main() {
 	writeJSON(filepath.Join(dir, "binary-frames-2.json"), buildBinaryFrames2())
 	writeJSON(filepath.Join(dir, "hashes.json"), buildHashes())
 	writeJSON(filepath.Join(dir, "transactions.json"), buildTransactions())
+	writeJSON(filepath.Join(dir, "doc-values.json"), buildDocValues())
 	writeReplicaFixtures(*replicaDir)
 	writeRustFixtures(*rustDir)
 	fmt.Println("wrote fixtures to", dir, ",", *replicaDir, "and", *rustDir)

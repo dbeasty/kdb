@@ -45,6 +45,10 @@ export const MSG = {
   ATTACHMENT_DATA: 0x47,
   ATTACHMENT_LIST: 0x48,
   ATTACHMENT_LIST_RESULT: 0x49,
+  // Batch point reads (go/kdb/wire/document_batch_ops.go): always binary bodies, behind wire
+  // feature "doc-get-batch".
+  DOCUMENT_GET_BATCH: 0x58,
+  DOCUMENT_GET_BATCH_RESULT: 0x59,
 } as const;
 
 /**
@@ -74,7 +78,9 @@ export type MessageKind =
   | "attachmentGet"
   | "attachmentData"
   | "attachmentList"
-  | "attachmentListResult";
+  | "attachmentListResult"
+  | "documentGetBatch"
+  | "documentGetBatchResult";
 
 /**
  * Which type code to stamp on an outbound frame of each kind.
@@ -111,6 +117,8 @@ export const TYPE_CODE_BY_KIND: Record<MessageKind, number> = {
   attachmentData: MSG.ATTACHMENT_DATA,
   attachmentList: MSG.ATTACHMENT_LIST,
   attachmentListResult: MSG.ATTACHMENT_LIST_RESULT,
+  documentGetBatch: MSG.DOCUMENT_GET_BATCH,
+  documentGetBatchResult: MSG.DOCUMENT_GET_BATCH_RESULT,
 };
 
 /** Client mode strings (`ClientMode.String()`, go/kdb/wire/types.go:241-247). */
@@ -202,6 +210,19 @@ export interface TxCommitDto {
   sessionId: string;
   /** Encoded per bytes.ts - an array of numbers, not base64 and not a Uint8Array. */
   transactionBytes: number[] | Uint8Array;
+  /**
+   * Document values carried raw beside the transaction (wire feature "doc-values", binary bodies
+   * only - there is no JSON form). Each names a write whose valueMode is "set" and whose value is
+   * left out of transactionBytes.
+   */
+  opValues?: TxOpValueDto[];
+}
+
+/** One write's document value, by operation index (TxCommit binary field 4). */
+export interface TxOpValueDto {
+  opIndex: number;
+  /** Uint8Array from a binary body; base64 accepted when encoding. */
+  value: Uint8Array | string;
 }
 
 export interface TxRollbackDto {
@@ -227,6 +248,11 @@ export interface DocumentGetResultDto {
   docId: string;
   /** Absent or null when no document exists at commitHex. */
   json?: string | null;
+  /**
+   * The document's value (wire feature "doc-values"): a Uint8Array from a binary body, base64 in
+   * a JSON envelope. Absent for none.
+   */
+  value?: Uint8Array | string | null;
   commitHex: string;
   error?: string | null;
   errorCode?: string | null;
@@ -243,7 +269,14 @@ export interface UpsertDto {
    * holder" (go/kdb/wire/document_ops.go:41-47). Always send it.
    */
   sessionId: string;
+  /** With valueMode "set": the new value, whole (Uint8Array, or base64 in a JSON envelope). */
+  value?: Uint8Array | string;
+  /** "set" or "clear"; absent keeps the stored value. Needs wire feature "doc-values". */
+  valueMode?: ValueMode;
 }
+
+/** What a write does to the document's value: keep it (""), replace it whole, or remove it. */
+export type ValueMode = "" | "set" | "clear";
 
 export interface UpsertResultDto {
   namespace: string;
@@ -327,6 +360,13 @@ export interface OpDto {
   scheme?: number;
   size?: number;
   mime?: string;
+  /**
+   * For a write: the document's value as base64, with valueMode "set". Left out (omitted) when it
+   * travels raw in TxCommitDto.opValues. Last, after every other key, as Go's encoder orders it.
+   */
+  value?: string;
+  /** For a write: "set" or "clear"; omitted keeps the stored value. */
+  valueMode?: "set" | "clear";
 }
 
 /** Kinds travel as enum constant names, matching kotlinx.serialization's convention. */

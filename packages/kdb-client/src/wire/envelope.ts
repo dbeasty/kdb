@@ -7,6 +7,7 @@
 
 import { KdbProtocolError } from "../errors.ts";
 import { decodeAttachmentBody, encodeAttachmentBody } from "./attachments.ts";
+import { decodeDocumentBatchBody, encodeDocumentBatchBody } from "./document-batch.ts";
 import {
   decodeBinaryBody,
   ENCODING_BINARY,
@@ -25,6 +26,7 @@ import {
   parseEnvelope,
 } from "./frame.ts";
 import { type MessageKind, TYPE_CODE_BY_KIND } from "./messages.ts";
+import { bytesToBase64 } from "./bytes.ts";
 
 export interface WireMessage<K extends MessageKind = MessageKind, P = unknown> {
   kind: K;
@@ -49,8 +51,8 @@ export function encodeMessage(
 ): Uint8Array {
   const options: { maxFrameBytes?: number } = {};
   if (maxFrameBytes !== undefined) options.maxFrameBytes = maxFrameBytes;
-  // Attachment messages are always binary bodies: they have no JSON form at all.
-  const attachmentBody = encodeAttachmentBody(kind, payload);
+  // Attachment and batch-get messages are always binary bodies: they have no JSON form at all.
+  const attachmentBody = encodeAttachmentBody(kind, payload) ?? encodeDocumentBatchBody(kind, payload);
   if (attachmentBody !== undefined) {
     return encodeFrameBody(TYPE_CODE_BY_KIND[kind], correlationId, ENCODING_BINARY, attachmentBody, options);
   }
@@ -61,8 +63,23 @@ export function encodeMessage(
       return encodeFrameBody(TYPE_CODE_BY_KIND[kind], correlationId, ENCODING_BINARY, body, options);
     }
   }
-  const envelope: Record<string, unknown> = { kind, [kind]: payload };
+  const envelope: Record<string, unknown> = { kind, [kind]: jsonPayload(kind, payload) };
   return encodeFrame(TYPE_CODE_BY_KIND[kind], correlationId, envelope, options);
+}
+
+/**
+ * The payload as the JSON envelope carries it: a document value as base64 (Go's encoding/json
+ * form for []byte), never a Uint8Array, which JSON.stringify would write as an object.
+ */
+function jsonPayload(kind: MessageKind, payload: unknown): unknown {
+  if (payload === null || typeof payload !== "object") return payload;
+  const p = payload as Record<string, unknown>;
+  if (kind === "txCommit" && Array.isArray(p.opValues) && p.opValues.length > 0) {
+    // Binary bodies only: in JSON a write's value travels inside the transaction.
+    throw new KdbProtocolError("kdb: TX_COMMIT op values have no JSON form; put the values in the transaction");
+  }
+  if (!(p.value instanceof Uint8Array)) return payload;
+  return { ...p, value: p.value.length > 0 ? bytesToBase64(p.value) : undefined };
 }
 
 /**
@@ -89,7 +106,9 @@ export function decodeMessage(frame: Uint8Array, maxFrameBytes?: number): WireMe
     // A binary body has no `kind`: it is the header's type code, which is unambiguous here
     // because the handshake and its ack - the one pair sharing a code - never go binary.
     const { kind, payload } =
-      decodeAttachmentBody(header.typeCode, body) ?? decodeBinaryBody(header.typeCode, body);
+      decodeAttachmentBody(header.typeCode, body) ??
+      decodeDocumentBatchBody(header.typeCode, body) ??
+      decodeBinaryBody(header.typeCode, body);
     return { kind, payload, correlationId: header.correlationId, header };
   }
   if (encodingTag !== ENCODING_JSON) {

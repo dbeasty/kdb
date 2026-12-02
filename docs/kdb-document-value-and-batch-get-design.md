@@ -292,7 +292,15 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
   - Peer sync of values (section above).
   - Raw op values inside `TxCommitMulti`. Cross-namespace commits carry values as base64 in the
     transaction JSON.
-  - The TS client.
+- **TS client (`packages/kdb-client`).** Matches the Go client: it offers `doc-values` and
+  `doc-get-batch`, and adds `DocWrite.value`/`clearValue` (`Uint8Array`), `getDocument`,
+  `upsertDocument`, `putDocumentIfAbsent`, `replaceDocumentIf` and `getBatch` (0x58/0x59, which it
+  lacked). Over binary bodies a transaction's set values go through the TX_COMMIT field 4 side
+  channel. `getWithHash` now hashes the value too, so `replaceIf` (which keeps it) still matches.
+  `VALUE_TOO_LARGE` is `KdbValueTooLargeError`. Goldens: `kdb-tsfixtures` writes
+  `doc-values.json` (hashes, value and batch frames, transactions) apart from `hashes.json`, which
+  the Rust, Kotlin and replica tests share and which don't hash values. `interop-values.test.ts`
+  runs it against `kdb-service --document-value-max-kb 64`.
 
 ## Item 4 as built: client certificate to principal (reduced scope)
 
