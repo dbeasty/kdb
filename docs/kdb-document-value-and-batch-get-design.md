@@ -343,6 +343,19 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
   whose body won. When both sides' bodies are the same (or the settled body is a field merge) and
   the values differ, the later write wins (origin commit timestamp, then hash), the same on every
   node.
+- **Keep both.** A fork copy keeps the losing side's whole state: `ForkDoc.Value` is written with
+  the body, and `ForkID` covers the value (`kdb:fork/2:` with the value's hex; a fork without a
+  value keeps its `kdb:fork/1:` id), so a later conflict that loses the same body with another
+  value doesn't land on an id the merge won't write again. A fork settlement spells out the kept
+  side's value too (`Settlement.Value`, `ValueSet`), because two sides whose bodies match can't be
+  told apart by body. This covers every path that forks:
+  - a stored procedure in the merge (`ProcedureConflict.Value0`, `Value1`);
+  - an operator resolving a queued divergence (`Choose` gets each side's write with its value);
+  - an authority overruling a provisional decision. The entry records the displaced side's value
+    (`ConflictDetail.IncomingValue`). Resolving spells each value out as set or clear: the kept
+    side's value is the document's current one. Before, the resolve's delete-then-write left
+    every choice without a value, `take` included.
+  - Tests: `go/kdb/server/document_value_fork_test.go`, two nodes over peer sync, for each path.
 - **Kotlin.** Its host serves only snapshot pages: a document with a value is refused with
   `DocumentValueNotSyncableException` (`UNSUPPORTED`), where it used to go out as JSON alone. Its
   frame decoder and the replica's refuse a page document that carries `value`. Kotlin doesn't
@@ -356,7 +369,11 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
   - a divergent merge (a value-only change and a value conflict);
   - refusal to an older peer, and refusal into a namespace with values off.
 - **Not done.**
-  - A fork copy made by a "keep both" settlement holds the losing body without its value.
+  - A field-merge settles a conflict where one side changed only the body and the other only the
+    value by taking the body side's state, so the other side's new value is lost. Field-merge
+    should treat the value as one more field.
+  - A `take` from a procedure or an operator settles a conflict whose two bodies match by the
+    later write's value, not by the side it took. Setting `Settlement.ValueSet` there would fix it.
   - Write-back from a projection sends JSON and keeps the source's value; a value set on the
     projection doesn't go back.
   - Kotlin peer sync of values.

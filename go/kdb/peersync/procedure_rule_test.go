@@ -108,7 +108,7 @@ func TestChainProcedureCanForkAndDelete(t *testing.T) {
 	t.Run("fork", func(t *testing.T) {
 		f := newChainFixture(t, "app/proc-fork", `{"t":"draft"}`, `{"t":"mine"}`, `{"t":"theirs"}`)
 		run := func(_, _ string, c ProcedureConflict) (Settlement, bool, error) {
-			fork, ok := ForkOf(c.DocID, c.Side1, c.Origin1.Commit)
+			fork, ok := ForkOf(c.DocID, c.Side1, c.Value1, c.Origin1.Commit)
 			if !ok {
 				t.Fatal("side 1 should fork")
 			}
