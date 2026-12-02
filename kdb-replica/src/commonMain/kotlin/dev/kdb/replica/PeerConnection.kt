@@ -392,7 +392,7 @@ public class PeerConnection private constructor(
         if (commits.size != 1) throw ProtocolException("kdb replica: a snapshot page must carry exactly one commit")
         return SnapshotPage(
             commit = commits[0],
-            docs = r.objects("docs").map { ReplicaDocument(it.str("id"), it.str("body")) },
+            docs = r.objects("docs").map { replicaDocument(it) },
             next = r.str("next"),
             done = r.bool("done"),
             total = r.int("total"),
@@ -509,7 +509,7 @@ public class PeerConnection private constructor(
                 },
                 "objectFetchResult",
             )
-        return r.objects("docs").map { ReplicaDocument(it.str("id"), it.str("body")) } to r.strings("missing")
+        return r.objects("docs").map { replicaDocument(it) } to r.strings("missing")
     }
 
     public suspend fun projectFetch(
@@ -536,7 +536,7 @@ public class PeerConnection private constructor(
         return ProjectPage(
             atHex = r.str("atHex"),
             reset = r.bool("reset"),
-            writes = r.objects("writes").map { ReplicaDocument(it.str("id"), it.str("body")) },
+            writes = r.objects("writes").map { replicaDocument(it) },
             deletes = r.strings("deletes"),
             next = r.str("next"),
             done = r.bool("done"),
@@ -622,6 +622,16 @@ public class PeerConnection private constructor(
 internal fun stringArray(xs: List<String>): JsonArray = JsonArray(xs.map { JsonPrimitive(it) })
 
 private fun JsonElement?.prim(): JsonPrimitive? = if (this is JsonPrimitive && this !is JsonNull) this else null
+
+/**
+ * One document of a snapshot, object-fetch or projection page. A Go host sends a document's value
+ * ("value") only to a peer that agreed the "values" capability, which this replica never offers -
+ * so one arriving anyway is refused, never stored without its value.
+ */
+internal fun replicaDocument(o: JsonObject): ReplicaDocument {
+    if (o.strOrNull("value") != null) throw ProtocolException("kdb replica: document ${o.str("id")} carries a value, which this replica does not hold")
+    return ReplicaDocument(o.str("id"), o.str("body"))
+}
 
 internal fun JsonObject.strOrNull(k: String): String? = this[k].prim()?.contentOrNull
 

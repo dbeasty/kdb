@@ -193,6 +193,11 @@ func (c *v2Conn) trySquash(cfg V2ClientConfig, env IngestEnv, ns string, remoteM
 	if err != nil {
 		return false, err
 	}
+	for id, doc := range bodies {
+		if err := env.checkValueIn(id.String(), doc.Value); err != nil {
+			return false, err
+		}
+	}
 	if len(bodies) != len(wanted) {
 		return false, fmt.Errorf("peer sync: squash to %s: the peer supplied %d of %d changed documents", target.Hash.Hex(), len(bodies), len(wanted))
 	}
@@ -234,7 +239,7 @@ func (s *RepairSession) SquashHead(ns string, have codec.Hash) (wire.SquashHeadR
 // commits in between this node does not hold: diff is the tree difference from from's tree to
 // target's, and bodies the verified bodies of every document diff changes. target is admitted as a
 // shallow root. Refused with errSquashDeclined when main has moved off from meanwhile.
-func InstallSquash(env IngestEnv, from, target document.Commit, diff []document.TreeDifference, bodies map[codec.UUID]string) error {
+func InstallSquash(env IngestEnv, from, target document.Commit, diff []document.TreeDifference, bodies map[codec.UUID]document.Document) error {
 	node := env.Node
 	if node == nil {
 		node = lockOnlyNode{}
@@ -297,11 +302,11 @@ func InstallSquash(env IngestEnv, from, target document.Commit, diff []document.
 				ops = append(ops, document.DeleteOp{DocID: d.DocID})
 				continue
 			}
-			body := bodies[d.DocID]
-			if err := env.Storage.PutDocument(env.NamespaceID, document.Document{ID: d.DocID, JSON: body}); err != nil {
+			doc := bodies[d.DocID]
+			if err := env.Storage.PutDocument(env.NamespaceID, document.Document{ID: d.DocID, JSON: doc.JSON, Value: doc.Value}); err != nil {
 				return restore(err)
 			}
-			ops = append(ops, document.WriteOp{DocID: d.DocID, Patch: body})
+			ops = append(ops, document.WriteOp{DocID: d.DocID, Patch: doc.JSON, Value: doc.Value})
 		}
 		built, err := env.Storage.CommitTree(env.NamespaceID, from.DocumentTreeHash)
 		if err != nil {
@@ -330,7 +335,8 @@ func InstallSquash(env IngestEnv, from, target document.Commit, diff []document.
 			changed := make(map[codec.Hash]string, len(bodies))
 			for _, d := range diff {
 				if d.Remote != (codec.Hash{}) {
-					changed[d.Remote] = bodies[d.DocID]
+					// The stored body: the JSON alone, or framed with the value (document.EncodeBody).
+					changed[d.Remote] = string(document.EncodeBody(bodies[d.DocID]))
 				}
 			}
 			if err := env.SquashInstalled(target, changed); err != nil {

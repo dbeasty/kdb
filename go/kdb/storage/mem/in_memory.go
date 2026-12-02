@@ -272,24 +272,24 @@ func (a *InMemoryStorageAdapter) CountDocuments(_ string, treeHash codec.Hash) (
 }
 
 // StoreForeignTree implements storage.ForeignTreeStore.
-func (a *InMemoryStorageAdapter) StoreForeignTree(namespaceID string, tree document.DocumentTree, bodies map[codec.UUID]string) error {
-	docs := make([]document.Document, 0, tree.Size())
+func (a *InMemoryStorageAdapter) StoreForeignTree(namespaceID string, tree document.DocumentTree, docs map[codec.UUID]document.Document) error {
+	held := make([]document.Document, 0, tree.Size())
 	var bad error
 	tree.Walk(func(id codec.UUID, h codec.Hash) bool {
-		body, ok := bodies[id]
-		doc := document.Document{ID: id, JSON: body}
+		doc, ok := docs[id]
+		doc.ID = id
 		got, err := doc.ContentHash()
 		if !ok || err != nil || got != h {
 			bad = fmt.Errorf("foreign tree %s: document %s's body is missing or does not match its content hash", tree.TreeHash.Hex(), id)
 			return false
 		}
-		docs = append(docs, doc)
+		held = append(held, doc)
 		return true
 	})
 	if bad != nil {
 		return bad
 	}
-	for _, d := range docs {
+	for _, d := range held {
 		if err := a.blobStore.RememberDocument(d); err != nil {
 			return err
 		}

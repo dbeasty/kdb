@@ -22,7 +22,7 @@ var ErrForeignTreeNeedsObjects = errors.New("engine: grafting a foreign tree nee
 // Every body is checked against the content hash the tree names before anything is written. The
 // bodies and one full tree object go to the blob store, which is flushed and synced before this
 // returns - so a caller may refer to the tree (admit the commit naming it, log it) only after.
-func (e *ServerEngine) StoreForeignTree(_ string, tree document.DocumentTree, bodies map[codec.UUID]string) error {
+func (e *ServerEngine) StoreForeignTree(_ string, tree document.DocumentTree, docs map[codec.UUID]document.Document) error {
 	if e.memTable == nil {
 		return errors.New("engine: no blob store to hold a foreign tree")
 	}
@@ -32,12 +32,13 @@ func (e *ServerEngine) StoreForeignTree(_ string, tree document.DocumentTree, bo
 	puts := make([]TreeChange, 0, tree.Size())
 	var bad error
 	tree.Walk(func(id codec.UUID, h codec.Hash) bool {
-		body, ok := bodies[id]
+		doc, ok := docs[id]
 		if !ok {
 			bad = fmt.Errorf("engine: foreign tree %s names document %s, whose body was not supplied", tree.TreeHash.Hex(), id)
 			return false
 		}
-		got, err := (document.Document{ID: id, JSON: body}).ContentHash()
+		doc.ID = id
+		got, err := doc.ContentHash()
 		if err != nil || got != h {
 			bad = fmt.Errorf("engine: foreign tree %s: document %s's body does not match its content hash", tree.TreeHash.Hex(), id)
 			return false
@@ -49,7 +50,10 @@ func (e *ServerEngine) StoreForeignTree(_ string, tree document.DocumentTree, bo
 		return bad
 	}
 	for _, p := range puts {
-		e.memTable.Put(p.ContentHash, []byte(bodies[p.DocID]))
+		// The stored body: the JSON alone, or framed with the value (document.EncodeBody).
+		d := docs[p.DocID]
+		d.ID = p.DocID
+		e.memTable.Put(p.ContentHash, document.EncodeBody(d))
 	}
 	e.memTable.Put(tree.TreeHash, encodeTreeObject(treeObject{
 		kind:     treeObjectKindFull,

@@ -50,6 +50,7 @@ func (s *KdbServerRuntime) PeerIngestEnv() peersync.IngestEnv {
 		SquashRefused:         s.squashRefusal(),
 		Conflicts:             s.Conflicts,
 		CanInstallSnapshot:    s.Runtime.CanInstallSnapshot,
+		ValuesOff:             func() bool { return !s.Runtime.DocumentValuesOn() },
 		StagingDir:            s.peerStagingDir(),
 		Attachments:           s.Runtime.AttachmentStore(s.Runtime.DefaultNamespace),
 		AttachmentTableSeeded: s.Runtime.PersistAttachmentSeed,

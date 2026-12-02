@@ -138,9 +138,9 @@ type projectionPager struct {
 
 func (pp *projectionPager) full() bool { return pp.size >= pp.maxBytes }
 
-func (pp *projectionPager) write(id codec.UUID, body string) {
-	pp.page.Writes = append(pp.page.Writes, wire.SnapshotDoc{DocID: id.String(), Body: body})
-	pp.size += len(body)
+func (pp *projectionPager) write(id codec.UUID, body string, value []byte) {
+	pp.page.Writes = append(pp.page.Writes, wire.SnapshotDoc{DocID: id.String(), Body: body, Value: value})
+	pp.size += len(body) + len(value)
 }
 
 func (pp *projectionPager) delete(id codec.UUID) {
@@ -201,7 +201,7 @@ func (pp *projectionPager) resetSeek(walker storage.TreeWalker, atCommit documen
 				return pp.page, true, nil
 			}
 			if d != nil && pp.matches(*d) {
-				pp.write(d.ID, d.JSON)
+				pp.write(d.ID, d.JSON, d.Value)
 			}
 			last = ids[i].String()
 		}
@@ -381,7 +381,7 @@ func (pp *projectionPager) resetScan(walker storage.TreeWalker, atCommit documen
 				return pp.page, nil
 			}
 			if d != nil && pp.matches(*d) {
-				pp.write(d.ID, d.JSON)
+				pp.write(d.ID, d.JSON, d.Value)
 			}
 		}
 	}
@@ -440,7 +440,7 @@ func (pp *projectionPager) deltaDiff(walker storage.TreeWalker, fromCommit, atCo
 				return wire.ProjectPageMessage{}, true, err
 			}
 			if len(docs) == 1 && docs[0] != nil && pp.matches(*docs[0]) {
-				pp.write(d.DocID, docs[0].JSON)
+				pp.write(d.DocID, docs[0].JSON, docs[0].Value)
 				continue
 			}
 		}
@@ -489,7 +489,7 @@ func (pp *projectionPager) deltaReplay(at codec.Hash, fromCommit document.Commit
 		pp.page.Next = id.String()
 		w, isWrite := op.(document.WriteOp)
 		if isWrite && pp.matches(document.Document{ID: id, JSON: w.Patch}) {
-			pp.write(id, w.Patch)
+			pp.write(id, w.Patch, w.Value)
 		} else if heldAtFrom(id) {
 			// Deleted at the source, no longer matching, or no longer readable: gone from the
 			// projection.
@@ -578,7 +578,7 @@ func SyncProjection(w wire.Codec, transport stream.Transport, cfg ProjectionConf
 	}
 	defer conn.Close()
 	var wb WriteBackTarget
-	caps := []string{wire.SyncCapFilter}
+	caps := []string{wire.SyncCapFilter, wire.SyncCapValues}
 	at0, holdsAttachments := cfg.Target.(AttachmentProjectionTarget)
 	if holdsAttachments {
 		caps = append(caps, wire.SyncCapAttachments)
@@ -650,7 +650,7 @@ func SyncProjection(w wire.Codec, transport stream.Transport, cfg ProjectionConf
 				return res, err
 			}
 			received[id] = struct{}{}
-			ops = append(ops, document.WriteOp{DocID: id, Patch: d.Body})
+			ops = append(ops, projectedWrite(id, d))
 		}
 		for _, s := range page.Deletes {
 			id, err := codec.ParseUUID(s)

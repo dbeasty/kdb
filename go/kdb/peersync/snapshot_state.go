@@ -182,6 +182,7 @@ func foldState(env IngestEnv, walker storage.TreeWalker, commit document.Commit)
 				if err != nil {
 					doc = document.Document{ID: o.DocID, JSON: o.Patch}
 				}
+				doc.Value = o.Value
 				puts[o.DocID] = doc
 				delete(deletes, o.DocID)
 			case document.DeleteOp:

@@ -10,6 +10,7 @@ import (
 
 	"github.com/limidus/kdb/go/kdb/auth"
 	"github.com/limidus/kdb/go/kdb/codec"
+	"github.com/limidus/kdb/go/kdb/document"
 	"github.com/limidus/kdb/go/kdb/embed"
 	"github.com/limidus/kdb/go/kdb/peersync"
 	"github.com/limidus/kdb/go/kdb/schema"
@@ -53,7 +54,7 @@ func fetcherFrom(t *testing.T, peer *KdbServerRuntime) (BodyFetcher, func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fetch := func(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]string, error) {
+	fetch := func(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]document.Document, error) {
 		s, err := peersync.OpenRepairSession(wire.NewCodec(wire.EncodingJSON), tcp.NewTransport(core.DefaultConnectOptions()), peersync.V2ClientConfig{
 			NodeID: "scrubber", PeerURI: "tcp://" + ln.Addr().String(), Namespaces: []string{ns},
 		})
@@ -189,10 +190,10 @@ func TestScrubRefusesABodyThatDoesNotMatch(t *testing.T) {
 	rt, a = openFileNode(t, dir)
 	defer rt.Close()
 	head := mustHeadOf(t, a)
-	lying := func(ns string, wanted map[codec.UUID]codec.Hash, _ string) (map[codec.UUID]string, error) {
-		out := map[codec.UUID]string{}
+	lying := func(ns string, wanted map[codec.UUID]codec.Hash, _ string) (map[codec.UUID]document.Document, error) {
+		out := map[codec.UUID]document.Document{}
 		for id := range wanted {
-			out[id] = `{"payload":"forged"}`
+			out[id] = document.Document{JSON: `{"payload":"forged"}`}
 		}
 		return out, nil
 	}
@@ -211,7 +212,7 @@ func TestScrubOfAHealthyNamespaceIsClean(t *testing.T) {
 		}
 	}
 	head := mustHeadOf(t, a)
-	rep, err := a.Scrub(func(string, map[codec.UUID]codec.Hash, string) (map[codec.UUID]string, error) {
+	rep, err := a.Scrub(func(string, map[codec.UUID]codec.Hash, string) (map[codec.UUID]document.Document, error) {
 		return nil, errors.New("must not be asked")
 	})
 	if err != nil || rep.Checked != 20 || len(rep.Damaged) != 0 || mustHeadOf(t, a) != head {
@@ -282,7 +283,7 @@ func TestRepairSessionDiffFindsTheDocumentsThatDiffer(t *testing.T) {
 		}
 	}
 	got, err := s.Fetch("app/data", map[codec.UUID]codec.Hash{onlyB: bh}, "")
-	if err != nil || got[onlyB] != `{"only":"b"}` {
+	if err != nil || got[onlyB].JSON != `{"only":"b"}` {
 		t.Fatalf("fetch by content hash: %v %v", got, err)
 	}
 	if got, _ := s.Fetch("app/data", map[codec.UUID]codec.Hash{onlyB: {}}, ""); len(got) != 0 {

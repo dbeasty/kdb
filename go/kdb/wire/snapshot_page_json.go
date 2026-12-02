@@ -26,6 +26,9 @@ func appendSnapshotPageJSON(dst []byte, m SnapshotPageMessage) ([]byte, error) {
 		// Bodies are JSON, so most of their quotes are escaped: an eighth more is a fair guess,
 		// and a wrong one only costs a regrowth.
 		size += len(d.DocID) + len(d.Body) + len(d.Body)/8 + 20
+		if len(d.Value) > 0 {
+			size += base64.StdEncoding.EncodedLen(len(d.Value)) + 12
+		}
 	}
 	if cap(dst)-len(dst) < size {
 		grown := make([]byte, len(dst), len(dst)+size)
@@ -45,6 +48,10 @@ func appendSnapshotPageJSON(dst []byte, m SnapshotPageMessage) ([]byte, error) {
 		dst = appendJSONString(dst, d.DocID)
 		dst = append(dst, `,"body":`...)
 		dst = appendJSONString(dst, d.Body)
+		if len(d.Value) > 0 {
+			dst = append(dst, `,"value":`...)
+			dst = appendJSONBytes(dst, d.Value)
+		}
 		dst = append(dst, '}')
 	}
 	dst = append(dst, ']')

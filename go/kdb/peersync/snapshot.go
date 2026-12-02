@@ -135,16 +135,13 @@ func snapshotPageSeek(env IngestEnv, state snapshotState, tree document.Document
 			if d == nil {
 				return wire.SnapshotPageMessage{}, fmt.Errorf("peer sync: document %s of tree %s is not readable", ids[i], commit.DocumentTreeHash.Hex())
 			}
-			if len(d.Value) > 0 {
-				return wire.SnapshotPageMessage{}, fmt.Errorf("peer sync: document %s: %w", d.ID, storage.ErrDocumentValueNotSyncable)
-			}
-			if len(page.Docs) > 0 && size+len(d.JSON) > maxBytes {
+			if len(page.Docs) > 0 && size+len(d.JSON)+len(d.Value) > maxBytes {
 				page.Done = false
 				page.Next = page.Docs[len(page.Docs)-1].DocID
 				return page, nil
 			}
-			page.Docs = append(page.Docs, wire.SnapshotDoc{DocID: d.ID.String(), Body: d.JSON})
-			size += len(d.JSON)
+			page.Docs = append(page.Docs, wire.SnapshotDoc{DocID: d.ID.String(), Body: d.JSON, Value: d.Value})
+			size += len(d.JSON) + len(d.Value)
 		}
 		last := ids[len(ids)-1]
 		cursor = &last
@@ -180,16 +177,13 @@ func snapshotPageScan(env IngestEnv, state snapshotState, commit document.Commit
 			if d == nil {
 				return wire.SnapshotPageMessage{}, fmt.Errorf("peer sync: document %s of tree %s is not readable", ids[start+i], commit.DocumentTreeHash.Hex())
 			}
-			if len(d.Value) > 0 {
-				return wire.SnapshotPageMessage{}, fmt.Errorf("peer sync: document %s: %w", d.ID, storage.ErrDocumentValueNotSyncable)
-			}
-			if len(page.Docs) > 0 && size+len(d.JSON) > maxBytes {
+			if len(page.Docs) > 0 && size+len(d.JSON)+len(d.Value) > maxBytes {
 				page.Done = false
 				page.Next = page.Docs[len(page.Docs)-1].DocID
 				return page, nil
 			}
-			page.Docs = append(page.Docs, wire.SnapshotDoc{DocID: d.ID.String(), Body: d.JSON})
-			size += len(d.JSON)
+			page.Docs = append(page.Docs, wire.SnapshotDoc{DocID: d.ID.String(), Body: d.JSON, Value: d.Value})
+			size += len(d.JSON) + len(d.Value)
 		}
 	}
 	return page, nil
@@ -242,7 +236,12 @@ func InstallSnapshot(env IngestEnv, fetch func(after string) (wire.SnapshotPageM
 		return document.Commit{}, err
 	}
 	defer spool.close()
-	target, err := fetchSnapshotPages(fetch, func(d wire.SnapshotDoc) error { return spool.add(d.DocID, d.Body) })
+	target, err := fetchSnapshotPages(fetch, func(d wire.SnapshotDoc) error {
+		if err := env.checkValueIn(d.DocID, d.Value); err != nil {
+			return err
+		}
+		return spool.add(d.DocID, d.Body, d.Value)
+	})
 	if err != nil {
 		return document.Commit{}, err
 	}
@@ -321,7 +320,7 @@ func InstallSnapshot(env IngestEnv, fetch func(after string) (wire.SnapshotPageM
 				if err != nil {
 					return err
 				}
-				batch = append(batch, document.Document{ID: id, JSON: d.Body})
+				batch = append(batch, document.Document{ID: id, JSON: d.Body, Value: d.Value})
 			}
 			var b document.DocumentTree
 			var err error
@@ -448,7 +447,7 @@ func spoolOps(spool *pageSpool) func(fn func([]document.Op) error) error {
 				if err != nil {
 					return err
 				}
-				ops = append(ops, document.WriteOp{DocID: id, Patch: d.Body})
+				ops = append(ops, document.WriteOp{DocID: id, Patch: d.Body, Value: d.Value})
 			}
 			err := fn(ops)
 			clear(ops)

@@ -1214,7 +1214,7 @@ func (l lazyReplication) SyncNow(name string) (peersync.V2Result, error) {
 	return peersync.V2Result{}, fmt.Errorf("no replication peers are configured")
 }
 
-func (l lazyReplication) FetchBodies(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]string, error) {
+func (l lazyReplication) FetchBodies(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]document.Document, error) {
 	if r := l.node.Replicator(); r != nil {
 		return r.FetchBodies(ns, wanted, treeHex)
 	}

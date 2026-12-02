@@ -33,7 +33,8 @@ const RepairMessage = "kdb:repair/1"
 // BodyFetcher returns verified bodies for wanted (document id to content hash) from wherever it
 // can - replication.Replicator.FetchBodies asks the configured peers. treeHex names the tree the
 // documents are from, which a peer holding the same history can look in first.
-type BodyFetcher func(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]string, error)
+// A document comes with its value, when it has one.
+type BodyFetcher func(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]document.Document, error)
 
 // ScrubReport is what a scrub found and did.
 type ScrubReport struct {
@@ -115,25 +116,32 @@ func (s *KdbServerRuntime) Scrub(fetch BodyFetcher) (ScrubReport, error) {
 		return rep, nil
 	}
 
-	bodies := map[codec.UUID]string{}
+	bodies := map[codec.UUID]document.Document{}
 	if fetch != nil {
 		got, err := fetch(ns, damaged, rep.TreeHex)
 		if err != nil {
 			rep.FetchError = err.Error()
 		}
-		for id, body := range got {
+		for id, doc := range got {
 			// Verified by the fetcher; checked again here, since a repair must never write a body
 			// that is not the one the tree names.
-			if want, asked := damaged[id]; asked && bodyMatches(&document.Document{ID: id, JSON: body}, want) {
-				bodies[id] = body
+			doc.ID = id
+			if want, asked := damaged[id]; asked && bodyMatches(&doc, want) {
+				bodies[id] = doc
 			}
 		}
 	}
 	if len(bodies) > 0 {
 		ops := make([]document.Op, 0, len(bodies))
 		for _, id := range ids {
-			if body, ok := bodies[id]; ok {
-				ops = append(ops, document.WriteOp{DocID: id, Patch: body})
+			if doc, ok := bodies[id]; ok {
+				// The value spelled out (set, or clear when the version has none): the repair
+				// writes exactly the version the tree names, whatever the damaged copy held.
+				mode := document.ValueClear
+				if len(doc.Value) > 0 {
+					mode = document.ValueSet
+				}
+				ops = append(ops, document.WriteOp{DocID: id, Patch: doc.JSON, Value: doc.Value, ValueMode: mode})
 				rep.Repaired = append(rep.Repaired, id.String())
 			}
 		}

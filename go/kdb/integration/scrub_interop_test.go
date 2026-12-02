@@ -9,6 +9,7 @@ import (
 
 	"github.com/limidus/kdb/go/kdb/auth"
 	"github.com/limidus/kdb/go/kdb/codec"
+	"github.com/limidus/kdb/go/kdb/document"
 	"github.com/limidus/kdb/go/kdb/embed"
 	"github.com/limidus/kdb/go/kdb/peersync"
 	"github.com/limidus/kdb/go/kdb/schema"
@@ -75,7 +76,7 @@ func TestKotlinReadsAGoLogRepairedByScrub(t *testing.T) {
 	}
 	defer ln.Close()
 	rt, a = open()
-	rep, err := a.Scrub(func(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]string, error) {
+	rep, err := a.Scrub(func(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]document.Document, error) {
 		s, err := peersync.OpenRepairSession(wire.NewCodec(wire.EncodingJSON), tcp.NewTransport(core.DefaultConnectOptions()), peersync.V2ClientConfig{
 			NodeID: "scrubber", PeerURI: "tcp://" + ln.Addr().String(), Namespaces: []string{ns},
 		})
