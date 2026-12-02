@@ -60,6 +60,11 @@ func usage() {
   read-attachment --addr URI --namespace NS --doc-id ID (--name N | --attachment-id ID)
           [--as-of C] [--out F] [--pause-after BYTES --ready-file F --go-file F]
   list-attachments --addr URI --namespace NS --doc-id ID [--as-of C]
+  vput    --addr URI --namespace NS --doc-id ID [--json JSON] [--value-hex H | --value-file F | --clear-value]
+          [--mode upsert|create|replace-if] [--expect HASH]
+  vget    --addr URI --namespace NS --doc-id ID
+  vbatch  --addr URI --namespace NS --ids ID,ID,... [--hashes-only]
+  vload   --addr URI --namespace NS [--count N] [--value-bytes B] [--seed S] [--prefix HEX8]
 
 TLS flags: --tls-ca FILE [--tls-cert FILE --tls-key FILE]`)
 }
@@ -106,6 +111,9 @@ func (c *commonFlags) dial(ctx context.Context) (*client.Client, error) {
 func run(cmd string, args []string) error {
 	if attachmentCommands[cmd] {
 		return runAttachment(cmd, args)
+	}
+	if valueCommands[cmd] {
+		return runValues(cmd, args)
 	}
 	fs := flag.NewFlagSet("kdb-e2e-helper "+cmd, flag.ExitOnError)
 	var cf commonFlags
