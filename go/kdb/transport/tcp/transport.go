@@ -3,6 +3,7 @@ package tcp
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net"
 	"net/url"
@@ -377,4 +378,21 @@ type TransportURI struct {
 	Port   int
 	Bind   bool
 	Secure bool
+}
+
+// PeerCertificate is auth.PeerCertificateSource: the client certificate this TLS connection's
+// handshake verified, nil on a plaintext connection or when the client sent none.
+func (c *socketConnection) PeerCertificate() *x509.Certificate {
+	tc, ok := c.conn.(*tls.Conn)
+	if !ok {
+		return nil
+	}
+	return verifiedLeaf(tc.ConnectionState().VerifiedChains)
+}
+
+func verifiedLeaf(chains [][]*x509.Certificate) *x509.Certificate {
+	if len(chains) == 0 || len(chains[0]) == 0 {
+		return nil
+	}
+	return chains[0][0]
 }

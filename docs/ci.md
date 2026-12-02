@@ -65,6 +65,17 @@ make bundle-check
 make bundle-verify
 ```
 
+The Rust client (`rust-client`): fmt, clippy, the codec goldens, and the interop test against a
+`kdb-service` built from this tree (from `rust/`):
+
+```bash
+(cd ../go && go build -o bin/kdb-service ./cmd/kdb-service)
+(cd ../go/grpc && go build -o ../bin/kdb-service-grpc ./cmd/kdb-service-grpc)
+cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo build -p kdb-wire --target wasm32-unknown-unknown
+```
+
 One e2e shard (from `kdb-integration/e2e`, after `make build-go`):
 
 ```bash

@@ -180,14 +180,22 @@ framing and every reader, (c) wire messages and the server, (d) the size cap pol
 3. **Make the limits smaller so a batch fits.** The batch cap is set so that a full response
    (ids × (max value + max JSON)) fits in one frame. If a response still won't fit, the request is
    refused with `RESOURCE_EXHAUSTED`. There is no truncation and no continuation.
-4. **Cert principals: reduced.** passwordjar reuses a patched Vaultwarden (Rust) as the only
-   KDB client. Bitwarden clients never talk to KDB. Per-device certificates, the device deny-list
-   and DPoP stay in Vaultwarden. KDB's item 4 covers one caller, the Vaultwarden service:
-   - its client certificate (fingerprint or SAN) maps to an RBAC principal,
-   - the `off`, `principal` and `require-match` modes from section 7,
-   - a small deny-list for revoking that service's certificate.
+4. **Cert principals: as item 4 asked.** *(Corrected 2026-11-30. An earlier version of this
+   note reduced the item on the grounds that a patched Vaultwarden would be KDB's only client.
+   That is out of date.)* KDB is passwordjar's storage, and each passwordjar device talks to KDB
+   directly through the Rust `kdb-client`. So item 4 is per-device:
+   - each device's client certificate (SHA-256 fingerprint or SAN) maps to an RBAC principal;
+   - revoking a device means adding its certificate to the deny-list;
+   - the `off`, `principal` and `require-match` modes from section 7.
 
-## Deployment (user, 2026-11-29)
+   Out of scope: KDB as a certificate authority (devices get their certificates from passwordjar's
+   own CA), device-bound tokens (DPoP), and checking revocation lists or OCSP.
+
+## Deployment (user, 2026-11-29; superseded 2026-11-30)
+
+*Superseded:* passwordjar devices now talk to KDB directly through the Rust client, so KDB faces
+the network with `--rbac`, TLS and per-device certificates (item 4), not loopback behind
+Vaultwarden. The plan as first written, kept for the record:
 
 To start with, kdb-service runs on the same host as Vaultwarden:
 
@@ -285,3 +293,39 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
   - Raw op values inside `TxCommitMulti`. Cross-namespace commits carry values as base64 in the
     transaction JSON.
   - The TS client.
+
+## Item 4 as built: client certificate to principal (reduced scope)
+
+- **Where it applies.** On `tcps://` and `grpcs://` with `--tls-client-auth`, the handshake looks
+  at the client certificate the TLS handshake verified against `--tls-ca`. That's the leaf of the
+  first verified chain, never just the one the client presented
+  (`auth.PeerCertificateSource`).
+  - The TCP side reads it from `tls.Conn`.
+  - The gRPC side reads it from the stream's peer.
+- **Configuration.** `--cert-map FILE` holds
+  `{"principals":[{"sha256":"<hex>","user":"u"} | {"san":"<name>","user":"u"}],"deny":["<hex>"]}`.
+  The file is read at start, so a change needs a restart. Fingerprints are the SHA-256 of the
+  certificate's DER, with or without colons.
+- **Modes** (`--cert-auth`):
+  - `off` (the default): credentials decide, as before. The deny-list still applies.
+  - `principal`: the certificate names the user, and no token is needed. A token that's also sent
+    must name the same user.
+  - `require-match`: a mapped certificate *and* credentials naming the same user. The token is a
+    second factor.
+- **The deny-list** is checked first. A denied certificate is refused even with a valid token, and
+  even when it's mapped.
+- **Startup checks.** A mapping mode without `--rbac` is refused at startup, and so is any
+  certificate setting without `--tls-client-auth`.
+- **Tests.**
+  - `go/kdb/auth/cert_test.go` covers every mode.
+  - `go/kdb/client/cert_auth_test.go` runs over a real `tcps://` listener.
+  - `rust/kdb-client/tests/grpc.rs` runs `require-match` and a denied certificate over `grpcs://`.
+- **Per device.** Each passwordjar device has its own certificate, signed by passwordjar's CA
+  (`--tls-ca`). `--cert-map` maps each one, by fingerprint or SAN, to that device's RBAC user.
+  Revoking a lost device means adding its fingerprint to `deny`.
+- **Revocation needs a restart.** The map is read at start, so a deny takes effect when the
+  service restarts. Reloading it without a restart is a possible follow-up.
+- **Out of scope:**
+  - KDB as a certificate authority: devices get their certificates from passwordjar;
+  - device-bound tokens (DPoP);
+  - checking revocation lists or OCSP. The deny-list is the revocation mechanism.

@@ -121,7 +121,7 @@ func (e *defaultEngine) plan(
 	if attachViolations := preflightAttachments(tx, d.NamespaceID, d, store, targetDocTreeHash, anchorCommit); len(attachViolations) > 0 {
 		return PreparedCommit{}, ResultSchemaError{Violations: attachViolations}, nil
 	}
-	schemaFrame := runSchemaPhase(tx, store, d.NamespaceID, incomingSchema, baselineDocTreeHash)
+	schemaFrame := runSchemaPhase(tx, store, d.NamespaceID, incomingSchema, baselineDocTreeHash, targetDocTreeHash)
 	if schemaFrame.err != nil {
 		return PreparedCommit{}, nil, schemaFrame.err
 	}

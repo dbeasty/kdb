@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -178,6 +179,9 @@ type sqlWireConnHandler struct {
 	authMu        sync.RWMutex
 	principal     auth.Principal
 	authenticated bool
+	// peerCert says which client certificate the connection's TLS handshake verified, for a
+	// connection that can tell (tcps://, grpcs://); nil otherwise.
+	peerCert auth.PeerCertificateSource
 
 	// sendMu serializes replies onto the connection.
 	sendMu sync.Mutex
@@ -218,6 +222,9 @@ func (h *sqlWireConnHandler) isAuthenticated() bool {
 }
 
 func (h *sqlWireConnHandler) run(conn FrameConn) {
+	if src, ok := conn.(auth.PeerCertificateSource); ok {
+		h.peerCert = src
+	}
 	// Every session on this connection dies with it. Without this, a client that dropped
 	// mid-transaction left its document locks held forever (nothing else released them) and its
 	// session in the manager's map for the process lifetime - the map only ever grew. Deferred
@@ -557,7 +564,11 @@ func (h *sqlWireConnHandler) handleHandshake(msg wire.HandshakeMessage) wire.Mes
 		return handshakeAck(msg, false, "", &reason)
 	}
 	creds := auth.Credentials{User: msg.Request.User, Password: msg.Request.Password, Token: msg.Request.Token}
-	principal, err := h.runtime.AuthEngine.Authenticator().Authenticate(context.Background(), creds)
+	var cert *x509.Certificate
+	if h.peerCert != nil {
+		cert = h.peerCert.PeerCertificate()
+	}
+	principal, err := auth.AuthenticateWithCert(context.Background(), h.runtime.AuthEngine.Authenticator(), h.runtime.CertPolicy, cert, creds)
 	if err != nil {
 		reason := err.Error()
 		return handshakeAck(msg, false, "", &reason)

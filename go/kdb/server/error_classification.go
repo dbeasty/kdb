@@ -98,6 +98,9 @@ func classifyError(err error) (wire.ErrorCode, *int) {
 		}
 		return wire.ErrorCodeConflict, nil
 	}
+	if errors.Is(err, ErrUnknownNamespace) {
+		return wire.ErrorCodeNamespaceNotFound, nil
+	}
 	var tooLargeValue *ValueTooLargeError
 	if errors.As(err, &tooLargeValue) {
 		return wire.ErrorCodeValueTooLarge, nil

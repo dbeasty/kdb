@@ -385,9 +385,12 @@ fn batch_and_value_frames() {
                 }
             }
             Body::DocumentGetResult(m) => {
-                assert_eq!(m.json.as_deref().unwrap(), want["json"]);
+                assert_eq!(serde_json::json!(m.json), want["json"], "{name}");
                 assert_eq!(value_hex(&m.value), want["valueHex"], "{name}");
                 assert_eq!(m.commit_hex, want["commitHex"]);
+                if let Some(code) = want.get("errorCode") {
+                    assert_eq!(serde_json::json!(m.error_code), *code, "{name}");
+                }
             }
             Body::Upsert(m) => {
                 assert_eq!(m.json, want["json"]);

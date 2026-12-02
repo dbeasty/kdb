@@ -191,7 +191,7 @@ func (e *defaultEngine) Validate(
 	if err != nil {
 		return nil, err
 	}
-	out := runSchemaPhase(tx, store, d.NamespaceID, sch, base.DocumentTreeHash)
+	out := runSchemaPhase(tx, store, d.NamespaceID, sch, base.DocumentTreeHash, base.DocumentTreeHash)
 	if out.err != nil {
 		return nil, out.err
 	}
@@ -349,7 +349,7 @@ func runSchemaPhase(
 	store storage.Adapter,
 	namespaceID string,
 	initialSchema schema.KdbSchema,
-	baselineTreeHash codec.Hash,
+	baselineTreeHash, targetTreeHash codec.Hash,
 ) schemaOutcome {
 	rolling := initialSchema
 	var violations []OperationViolation
@@ -379,6 +379,7 @@ func runSchemaPhase(
 	if vt, ok := store.(storage.ValueTracker); ok {
 		valuesInUse = vt.ValuesInUse(namespaceID)
 	}
+	guarded := guardedOpIndexes(tx)
 
 	for index, op := range tx.Operations {
 		switch o := op.(type) {
@@ -391,8 +392,18 @@ func runSchemaPhase(
 			if !o.Replace || (o.ValueMode == document.ValueKeep && valuesInUse) {
 				var touched bool
 				if baseDoc, touched = pending[o.DocID]; !touched {
+					// What the write builds on is the document as stored now (the target tree)
+					// when the write is checked against it - a precondition guards it, which
+					// exempts it from the base-version conflict check - or when all it takes from
+					// the stored document is the value it keeps. The baseline is the client's last
+					// known head, which can be behind: keeping the value from there would write an
+					// older secret back over a newer one that nothing reported.
+					tree := baselineTreeHash
+					if _, isGuarded := guarded[index]; isGuarded || o.Replace {
+						tree = targetTreeHash
+					}
 					var readErr error
-					baseDoc, readErr = store.GetDocument(namespaceID, o.DocID, baselineTreeHash)
+					baseDoc, readErr = store.GetDocument(namespaceID, o.DocID, tree)
 					if readErr != nil {
 						return schemaOutcome{rollingSchema: rolling, err: readErr}
 					}

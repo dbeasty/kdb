@@ -112,6 +112,8 @@ func classifiedError(errMsg string, code *wire.ErrorCode, retryAfterMs *int) err
 		return &ResourceExhaustedError{Message: errMsg}
 	case wire.ErrorCodeValueTooLarge:
 		return &ValueTooLargeError{Message: errMsg}
+	case wire.ErrorCodeNamespaceNotFound:
+		return fmt.Errorf("%w: %s", ErrNamespaceNotFound, errMsg)
 	case wire.ErrorCodeUnavailable:
 		return &UnavailableError{Message: errMsg}
 	case wire.ErrorCodeDeadlineExceeded:
@@ -144,6 +146,10 @@ func (e *UnsupportedError) Unwrap() error { return ErrUnsupported }
 
 // ErrNotFound is returned by GetJSON when no document exists at the given id.
 var ErrNotFound = errors.New("kdb: not found")
+
+// ErrNamespaceNotFound is returned when a request names a namespace the server does not hold
+// (NAMESPACE_NOT_FOUND). A read never creates a namespace; the first write to it does.
+var ErrNamespaceNotFound = errors.New("kdb: namespace not found")
 
 // ErrUnauthenticated is returned by Connect when the handshake's auth step fails.
 var ErrUnauthenticated = errors.New("kdb: unauthenticated")

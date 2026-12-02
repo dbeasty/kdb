@@ -14,6 +14,7 @@ package kdbgrpc
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net"
 	"net/url"
@@ -21,10 +22,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/limidus/kdb/go/kdb/auth"
 	"github.com/limidus/kdb/go/kdb/server"
 	"github.com/limidus/kdb/go/kdb/wire"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
 
 	kdbwirev1 "github.com/limidus/kdb/go/grpc/gen/kdbwire/v1"
 )
@@ -231,6 +234,20 @@ func newStreamConn(stream kdbwirev1.KdbWire_ConnectServer) *streamConn {
 }
 
 func (c *streamConn) Incoming() <-chan []byte { return c.in }
+
+// PeerCertificate is auth.PeerCertificateSource: the client certificate this stream's TLS
+// handshake verified, nil on grpc:// or when the client sent none.
+func (c *streamConn) PeerCertificate() *x509.Certificate {
+	p, ok := peer.FromContext(c.stream.Context())
+	if !ok {
+		return nil
+	}
+	info, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok {
+		return nil
+	}
+	return auth.VerifiedLeaf(info.State.VerifiedChains)
+}
 
 func (c *streamConn) Send(frame []byte) error {
 	c.sendMu.Lock()

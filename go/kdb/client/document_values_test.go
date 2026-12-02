@@ -110,3 +110,30 @@ func TestDocumentValueCapIsEnforced(t *testing.T) {
 		t.Fatalf("value on a namespace without values: %v", err)
 	}
 }
+
+// TestReplaceKeepingValueAfterUpsertKeepsTheNewestValue: an Upsert does not move the client's
+// session head, so a later conditional replace is anchored on an older commit. Keeping the value
+// must keep the one stored now - the one its precondition checked - not the one at that older
+// commit, which would write a superseded secret back with nothing reported.
+func TestReplaceKeepingValueAfterUpsertKeepsTheNewestValue(t *testing.T) {
+	c := connectTestClient(t, startValueServer(t, 64<<10))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	id := newDocID(t)
+	if _, err := c.PutDocumentIfAbsent(ctx, "app/data", client.DocWrite{DocID: id, JSON: []byte(`{"a":1}`), Value: []byte("v1")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.UpsertDocument(ctx, "app/data", client.DocWrite{DocID: id, JSON: []byte(`{}`), Value: []byte("v2")}); err != nil {
+		t.Fatal(err)
+	}
+	d, _, err := c.GetDocument(ctx, "app/data", id)
+	if err != nil || string(d.Value) != "v2" {
+		t.Fatalf("after upsert: %q %v", d.Value, err)
+	}
+	if _, err := c.ReplaceDocumentIf(ctx, "app/data", client.DocWrite{DocID: id, JSON: []byte(`{"b":2}`)}, d.ContentHash); err != nil {
+		t.Fatal(err)
+	}
+	if d, _, _ = c.GetDocument(ctx, "app/data", id); string(d.Value) != "v2" || string(d.JSON) != `{"b":2}` {
+		t.Fatalf("replace keeping the value: %s / %q, want {\"b\":2} / v2", d.JSON, d.Value)
+	}
+}

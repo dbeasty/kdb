@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -168,5 +169,18 @@ func TestDocumentGetBatchInternalErrorReplyKeepsType(t *testing.T) {
 	}).(wire.DocumentGetBatchResultMessage)
 	if !ok || reply.H.CorrelationID != 7 || reply.ErrorCode != wire.ErrorCodeInternal {
 		t.Fatalf("internal error reply: %+v (%v)", reply, ok)
+	}
+}
+
+// TestUnknownNamespaceClassifiesAsNamespaceNotFound: a request naming a namespace this server
+// does not hold is NAMESPACE_NOT_FOUND on the wire, not INTERNAL.
+func TestUnknownNamespaceClassifiesAsNamespaceNotFound(t *testing.T) {
+	err := fmt.Errorf("%w: %s", ErrUnknownNamespace, "vault/never-written")
+	if code, retry := classifyError(err); code != wire.ErrorCodeNamespaceNotFound || retry != nil {
+		t.Fatalf("classified as %s %v", code, retry)
+	}
+	reply := documentGetBatchError(wire.DocumentGetBatchMessage{Namespace: "vault/never-written"}, err)
+	if r := reply.(wire.DocumentGetBatchResultMessage); r.ErrorCode != wire.ErrorCodeNamespaceNotFound {
+		t.Fatalf("batch reply code %s", r.ErrorCode)
 	}
 }

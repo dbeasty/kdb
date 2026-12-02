@@ -59,6 +59,7 @@ func buildRustFrames() []rustFrame {
 	json1 := `{"b":"x"}`
 	retry := 50
 	tooLarge := wire.ErrorCodeValueTooLarge
+	notFoundNS := wire.ErrorCodeNamespaceNotFound
 	cases := []struct {
 		name   string
 		msg    wire.Message
@@ -75,6 +76,12 @@ func buildRustFrames() []rustFrame {
 				{"id": z.String(), "present": false, "contentHash": "", "json": "", "valueHex": ""}}, "error": "", "errorCode": "", "retryAfterMs": 0}},
 		{"documentGetBatchResultError", wire.DocumentGetBatchResultMessage{H: hdr(wire.MsgDocumentGetBatchResult, 23), Namespace: "vault/items", Error: "busy", ErrorCode: wire.ErrorCodeBusy, RetryAfterMs: 50},
 			map[string]any{"namespace": "vault/items", "commitHex": "", "entries": []any{}, "error": "busy", "errorCode": "BUSY", "retryAfterMs": 50}},
+		{"documentGetBatchResultNamespaceNotFound", wire.DocumentGetBatchResultMessage{H: hdr(wire.MsgDocumentGetBatchResult, 28), Namespace: "vault/never",
+			Error: "kdb server: unknown namespace: vault/never", ErrorCode: wire.ErrorCodeNamespaceNotFound},
+			map[string]any{"namespace": "vault/never", "commitHex": "", "entries": []any{}, "error": "kdb server: unknown namespace: vault/never", "errorCode": "NAMESPACE_NOT_FOUND", "retryAfterMs": 0}},
+		{"documentGetResultNamespaceNotFound", wire.DocumentGetResultMessage{H: hdr(wire.MsgDocumentGetResult, 29), Namespace: "vault/never", DocID: a.String(),
+			Error: strptr("kdb server: unknown namespace: vault/never"), ErrorCode: &notFoundNS},
+			map[string]any{"namespace": "vault/never", "docId": a.String(), "json": nil, "valueHex": "", "commitHex": "", "errorCode": "NAMESPACE_NOT_FOUND"}},
 		{"documentGetResultValue", wire.DocumentGetResultMessage{H: hdr(wire.MsgDocumentGetResult, 24), Namespace: "vault/items", DocID: a.String(), JSON: &json1, Value: secret, CommitHex: head},
 			map[string]any{"namespace": "vault/items", "docId": a.String(), "json": json1, "valueHex": hex.EncodeToString(secret), "commitHex": head}},
 		{"upsertSetValue", wire.UpsertMessage{H: hdr(wire.MsgUpsert, 25), Namespace: "vault/items", DocID: a.String(), JSON: json1, SessionID: "s", Value: secret, ValueMode: "set"},

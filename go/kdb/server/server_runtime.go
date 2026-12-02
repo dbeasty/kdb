@@ -78,6 +78,9 @@ type KdbServerRuntime struct {
 	// Defaults to auth.AllowAll; set to auth.NewRegistryAuthEngine(store) to enable RBAC
 	// (component 38 spec §4, sub-phase C).
 	AuthEngine auth.Engine
+	// CertPolicy maps verified client certificates to RBAC users and refuses denied ones at the
+	// handshake (auth.AuthenticateWithCert). nil: certificates only get a connection through TLS.
+	CertPolicy *auth.CertPolicy
 
 	// CommitListener, if set, is invoked with namespaceID and the new commit after every
 	// successful Commit/Upsert/Replay - the cross-write notification bridge a stream hub's
