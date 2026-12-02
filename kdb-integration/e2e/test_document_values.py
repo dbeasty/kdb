@@ -9,6 +9,8 @@ that shape through the Go client (kdb-e2e-helper v* commands) end to end:
   restart and kill -9 under history = none;
 - a cluster: values replicate across a writing mesh, to a snapshot joiner, through a value-only
   change and a value conflict, and are refused (never dropped) by a node with values off;
+- a write-back projection: a value set or cleared on the projection reaches the source, and a
+  JSON-only edit keeps the source's;
 - --cert-map: per-device certificates map to users, and a deny written to the map takes effect
   without a restart (SIGHUP, and the file watch).
 """
@@ -35,8 +37,8 @@ VALUE_KB = 64
 
 # -- helper wrappers ---------------------------------------------------------------------------
 
-def _v(cmd: str, srv: KdbServer, *args: str, **kw) -> dict:
-    r = helper(cmd, "--addr", srv.sql_addr, "--namespace", srv.namespace, *args, **kw)
+def _v(cmd: str, srv: KdbServer, *args: str, namespace: str | None = None, **kw) -> dict:
+    r = helper(cmd, "--addr", srv.sql_addr, "--namespace", namespace or srv.namespace, *args, **kw)
     return json.loads(r.stdout)
 
 
@@ -348,6 +350,62 @@ def test_node_with_values_off_refuses_rather_than_drops(make_vcluster):
     finally:
         plain.stop()
         plain.cleanup()
+
+
+@pytest.mark.cluster
+def test_writeback_projection_carries_values():
+    import hashlib
+
+    source = values_node().start()
+    replica = None
+    flt = "region = 'EU'"
+    proj = source.namespace + ".projection-" + hashlib.sha256(flt.encode()).hexdigest()[:8]
+    doc = rand_id(random.Random(41))
+    try:
+        assert vput(source, doc, {"region": "EU", "n": 1}, b"from-source")["ok"]
+        replica = values_node(extra_args=[
+            "--peer", f"name=src,addr={source.peer_addr},namespaces={source.namespace},"
+                      f"interval=300ms,writeback=true,filter={flt}"]).start()
+
+        def proj_value():
+            try:
+                got = vget(replica, doc, namespace=proj)
+            except (AssertionError, ValueError):
+                return None  # the projection namespace is not there before the first sync
+            return got.get("value_hex") if got.get("present") else None
+
+        def source_doc():
+            got = vget(source, doc)
+            return got["json"], bytes.fromhex(got["value_hex"])
+
+        def wait_source(what, want):
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                if source_doc() == want:
+                    return
+                time.sleep(0.2)
+            raise AssertionError(f"timed out waiting for {what}: source has {source_doc()}\n{tail(replica.logs())}")
+
+        deadline = time.time() + 15
+        while proj_value() != b"from-source".hex():
+            assert time.time() < deadline, f"projection never got the value: {proj_value()}"
+            time.sleep(0.2)
+
+        secret = os.urandom(2000)
+        assert vput(replica, doc, {"region": "EU", "n": 2}, secret, namespace=proj)["ok"]
+        wait_source("a value set on the projection", ({"region": "EU", "n": 2}, secret))
+        assert vput(replica, doc, {"region": "EU", "n": 3}, namespace=proj)["ok"]  # JSON only
+        wait_source("a JSON-only edit, keeping the value", ({"region": "EU", "n": 3}, secret))
+        assert vput(replica, doc, {"region": "EU", "n": 4}, clear=True, namespace=proj)["ok"]
+        wait_source("a value cleared on the projection", ({"region": "EU", "n": 4}, b""))
+    finally:
+        for srv in (replica, source):
+            if srv is None:
+                continue
+            try:
+                srv.stop()
+            finally:
+                srv.cleanup()
 
 
 # -- certificate map reload --------------------------------------------------------------------
