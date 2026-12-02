@@ -142,6 +142,15 @@ func binarySizeHint(message Message) int {
 			n += 16 + len(v.Value)
 		}
 		return n
+	case TxCommitMultiMessage:
+		n := fixed
+		for _, p := range m.Parts {
+			n += len(p.Namespace) + len(p.TransactionBytes) + 16
+			for _, v := range p.OpValues {
+				n += 24 + len(v.Value)
+			}
+		}
+		return n
 	case DeltaCommitMessage:
 		n := fixed + len(m.Payload.SchemaDeltaBytes)
 		for _, op := range m.Payload.Operations {

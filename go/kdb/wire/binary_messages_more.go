@@ -129,6 +129,18 @@ func appendMoreBinaryBody(b []byte, message Message) ([]byte, bool) {
 				return appendBytes(b, 2, p.TransactionBytes)
 			})
 		}
+		// Field 3: every part's raw op values, {1 part index, 2 op index, 3 value} - TX_COMMIT's
+		// field 4 with the part named. Sent only under WireFeatureMultiOpValues: a reader that
+		// predates it skips the field and would commit those writes with their values empty.
+		for i, p := range m.Parts {
+			for _, v := range p.OpValues {
+				b = appendNested(b, 3, func(b []byte) []byte {
+					b = appendInt(b, 1, int64(i))
+					b = appendInt(b, 2, int64(v.OpIndex))
+					return appendBytes(b, 3, v.Value)
+				})
+			}
+		}
 	case TxCommitMultiResultMessage:
 		b = appendString(b, 1, m.GroupID)
 		for _, p := range m.Parts {
@@ -486,6 +498,7 @@ func decodeMoreBinaryBody(header Header, r *binReader) (Message, bool) {
 		return m, true
 	case MsgTxCommitMulti:
 		m := TxCommitMultiMessage{H: header}
+		var values []multiOpValue
 		for f, wt, ok := r.next(); ok; f, wt, ok = r.next() {
 			switch f {
 			case 1:
@@ -505,9 +518,34 @@ func decodeMoreBinaryBody(header Header, r *binReader) (Message, bool) {
 				}
 				r.adopt(&sub)
 				m.Parts = append(m.Parts, p)
+			case 3:
+				sub := r.sub(wt)
+				var v multiOpValue
+				for f, wt, ok := sub.next(); ok; f, wt, ok = sub.next() {
+					switch f {
+					case 1:
+						v.part = sub.int(wt)
+					case 2:
+						v.OpIndex = int(sub.int(wt))
+					case 3:
+						v.Value = cloneBytes(sub.bytes(wt))
+					default:
+						sub.skip(wt)
+					}
+				}
+				r.adopt(&sub)
+				values = append(values, v)
 			default:
 				r.skip(wt)
 			}
+		}
+		// Values may precede the parts they name; they attach once every part is known.
+		for _, v := range values {
+			if v.part < 0 || v.part >= int64(len(m.Parts)) {
+				r.fail("TX_COMMIT_MULTI op value names a part that does not exist")
+				break
+			}
+			m.Parts[v.part].OpValues = append(m.Parts[v.part].OpValues, v.TxOpValue)
 		}
 		return m, true
 	case MsgTxCommitMultiResult:
@@ -692,4 +730,10 @@ func decodeOp(r *binReader) document.Op {
 		r.fail("unknown operation kind in binary body")
 		return nil
 	}
+}
+
+// multiOpValue is a TX_COMMIT_MULTI field 3 entry while decoding: an op value and its part index.
+type multiOpValue struct {
+	TxOpValue
+	part int64
 }
