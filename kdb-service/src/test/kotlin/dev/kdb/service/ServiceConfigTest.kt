@@ -208,4 +208,16 @@ class ServiceConfigTest {
             Files.deleteIfExists(file)
         }
     }
+
+    @Test
+    fun documentValueMaxKB_flagEnvAndBounds() {
+        assertEquals(0, ServiceConfig.parse(emptyArray(), env = emptyMap()).documentValueMaxKB)
+        assertEquals(64, ServiceConfig.parse(arrayOf("--document-value-max-kb", "64"), env = emptyMap()).documentValueMaxKB)
+        assertEquals(16, ServiceConfig.parse(emptyArray(), env = mapOf("KDB_DOCUMENT_VALUE_MAX_KB" to "16")).documentValueMaxKB)
+        // The flag wins over the environment.
+        assertEquals(1, ServiceConfig.parse(arrayOf("--document-value-max-kb", "1"), env = mapOf("KDB_DOCUMENT_VALUE_MAX_KB" to "16")).documentValueMaxKB)
+        assertEquals(256, ServiceConfig.parse(arrayOf("--document-value-max-kb", "256"), env = emptyMap()).documentValueMaxKB)
+        kotlin.test.assertFailsWith<IllegalArgumentException> { ServiceConfig.parse(arrayOf("--document-value-max-kb", "257"), env = emptyMap()) }
+        kotlin.test.assertFails { ServiceConfig.parse(arrayOf("--document-value-max-kb", "lots"), env = emptyMap()) }
+    }
 }

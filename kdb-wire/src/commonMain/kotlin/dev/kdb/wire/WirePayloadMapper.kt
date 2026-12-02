@@ -5,7 +5,10 @@ import dev.kdb.compaction.CompactionIntent
 import dev.kdb.document.KdbCommit
 import dev.kdb.document.KdbOp
 import dev.kdb.index.IndexHint
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
+@OptIn(ExperimentalEncodingApi::class)
 internal fun WireMessage.toEnvelope(): WirePayloadEnvelope =
     when (this) {
         is WireMessage.Handshake ->
@@ -266,7 +269,10 @@ internal fun WireMessage.toEnvelope(): WirePayloadEnvelope =
             )
 
         is WireMessage.TxCommit ->
-            WirePayloadEnvelope(
+            if (opValues.isNotEmpty()) {
+                // Binary bodies only: in JSON a write's value travels inside the transaction.
+                throw WireDecodeException("TX_COMMIT op values have no JSON form; put the values in the transaction")
+            } else WirePayloadEnvelope(
                 kind = "txCommit",
                 txCommit =
                     TxCommitDto(
@@ -304,13 +310,19 @@ internal fun WireMessage.toEnvelope(): WirePayloadEnvelope =
                         error = error,
                         errorCode = errorCode,
                         retryAfterMs = retryAfterMs,
+                        value = value?.takeIf { it.isNotEmpty() }?.let { Base64.encode(it) },
                     ),
             )
 
         is WireMessage.Upsert ->
             WirePayloadEnvelope(
                 kind = "upsert",
-                upsert = UpsertDto(namespace = namespace, docId = docId, json = json),
+                upsert =
+                    UpsertDto(
+                        namespace = namespace, docId = docId, json = json,
+                        value = value?.takeIf { it.isNotEmpty() }?.let { Base64.encode(it) },
+                        valueMode = valueMode.ifEmpty { null },
+                    ),
             )
 
         is WireMessage.UpsertResult ->
@@ -576,12 +588,15 @@ internal fun WirePayloadEnvelope.toMessage(header: WireHeader): WireMessage =
 
         "documentGetResult" -> {
             val d = documentGetResult ?: throw WireDecodeException("missing documentGetResult body")
-            WireMessage.DocumentGetResult(header, d.namespace, d.docId, d.json, d.commitHex, d.error, d.errorCode, d.retryAfterMs)
+            WireMessage.DocumentGetResult(
+                header, d.namespace, d.docId, d.json, d.commitHex, d.error, d.errorCode, d.retryAfterMs,
+                d.value?.let { decodeBase64Value(it) },
+            )
         }
 
         "upsert" -> {
             val d = upsert ?: throw WireDecodeException("missing upsert body")
-            WireMessage.Upsert(header, d.namespace, d.docId, d.json)
+            WireMessage.Upsert(header, d.namespace, d.docId, d.json, d.value?.let { decodeBase64Value(it) }, d.valueMode ?: "")
         }
 
         "upsertResult" -> {
@@ -590,4 +605,13 @@ internal fun WirePayloadEnvelope.toMessage(header: WireHeader): WireMessage =
         }
 
         else -> throw WireDecodeException("unknown payload kind: $kind")
+    }
+
+/** A JSON body's base64 document value as bytes, null for none (Go decodes []byte the same way). */
+@OptIn(ExperimentalEncodingApi::class)
+private fun decodeBase64Value(s: String): ByteArray? =
+    try {
+        Base64.decode(s).takeIf { it.isNotEmpty() }
+    } catch (e: IllegalArgumentException) {
+        throw WireDecodeException("document value is not base64: ${e.message}")
     }

@@ -7,6 +7,9 @@ import dev.kdb.codec.KdbHash
 import dev.kdb.codec.KdbTimestamp
 import dev.kdb.codec.KdbUuid
 import dev.kdb.document.KdbCommit
+import dev.kdb.document.KdbDocument
+import dev.kdb.document.KdbValueMode
+import dev.kdb.document.normalizeValue
 import dev.kdb.document.KdbOp
 import dev.kdb.document.KdbTransaction
 import dev.kdb.embed.EmbeddedKdbRuntime
@@ -170,6 +173,8 @@ public class KdbServerRuntime(
         authorizer: WriteAuthorizer? = null,
         message: String = "",
     ): KdbCommit {
+        // Before the gate, never truncated (Go: admitWrite's checkDocumentValues).
+        checkDocumentValues(transaction.operations)
         // The base version has to survive the queue, not just the commit. It was resolved by the
         // caller before this call and is not consulted until the engine's commit runs at the
         // front of the namespace's write coordinator, which can be a long way behind other callers
@@ -369,13 +374,90 @@ public class KdbServerRuntime(
         namespaceId: String,
         docId: KdbUuid,
     ): Pair<String?, String> {
+        val (doc, head) = getDocumentFull(namespaceId, docId)
+        return doc?.json to head
+    }
+
+    /** [getDocument] returning the whole document, its value included (Go: GetDocumentFull). */
+    public suspend fun getDocumentFull(
+        namespaceId: String,
+        docId: KdbUuid,
+    ): Pair<KdbDocument?, String> {
         val head = runtime.dag.head()
         val commit = runtime.dag.getCommitOrThrow(head)
         val doc = runtime.storage.getDocument(namespaceId, docId, commit.documentTreeHash)
         if (doc != null && isExpiredAtHead(namespaceId, doc.json)) {
             return null to head.toHex()
         }
-        return doc?.json to head.toHex()
+        return doc to head.toHex()
+    }
+
+    /**
+     * Reads [ids] against one commit, entries in request order, repeated ids allowed (Go:
+     * ReadDocumentBatch). With [hashesOnly] an entry carries its content hash and no body. Refused
+     * whole with [BatchTooLargeException] when the bodies come to more than [maxBytes] - never
+     * truncated. An expired document (§9.5) reads as absent.
+     */
+    public suspend fun readDocumentBatch(
+        namespaceId: String,
+        ids: List<KdbUuid>,
+        hashesOnly: Boolean,
+        maxBytes: Long = MAX_DOCUMENT_GET_BATCH_BYTES,
+    ): Pair<List<KdbDocument?>, String> {
+        val head = runtime.dag.head()
+        val tree = runtime.dag.getCommitOrThrow(head).documentTreeHash
+        var total = 0L
+        val out =
+            ids.mapIndexed { i, id ->
+                val doc = runtime.storage.getDocument(namespaceId, id, tree)
+                if (doc == null || isExpiredAtHead(namespaceId, doc.json)) return@mapIndexed null
+                if (!hashesOnly) {
+                    total += doc.json.encodeToByteArray().size + (doc.value?.size ?: 0)
+                    if (maxBytes > 0 && total > maxBytes) {
+                        throw BatchTooLargeException(
+                            "the first ${i + 1} of ${ids.size} documents already exceed $maxBytes bytes; ask for fewer ids",
+                        )
+                    }
+                }
+                doc
+            }
+        return out to head.toHex()
+    }
+
+    /**
+     * Refuses [operations] when a write sets a value the namespace does not allow, before the write
+     * takes the gate (Go: checkDocumentValues). Clearing or keeping is always allowed.
+     */
+    public fun checkDocumentValues(operations: List<KdbOp>) {
+        for (op in operations) {
+            if (op !is KdbOp.Write || op.effectiveValueMode != KdbValueMode.SET) continue
+            val size = op.value?.size ?: 0
+            if (size == 0) continue
+            val limit = if (runtime.documentValuesOn) runtime.documentValueMaxBytes else 0
+            if (size > limit) throw ValueTooLargeException(op.docId.toString(), size, limit)
+        }
+    }
+
+    /**
+     * [upsert] with the document's value set ([KdbValueMode.SET], [value]) or cleared
+     * ([KdbValueMode.CLEAR]); [KdbValueMode.KEEP] keeps the stored value, as every Upsert that
+     * predates values does (Go: UpsertValue). The JSON is merged as Upsert merges it.
+     */
+    public suspend fun upsertValue(
+        namespaceId: String,
+        docId: KdbUuid,
+        json: String,
+        value: ByteArray?,
+        mode: KdbValueMode,
+        authorizer: WriteAuthorizer? = null,
+    ): KdbCommit {
+        val op =
+            when (mode) {
+                KdbValueMode.KEEP -> KdbOp.Write(docId, json)
+                KdbValueMode.SET -> KdbOp.Write(docId, json, value = normalizeValue(value), valueMode = KdbValueMode.SET)
+                KdbValueMode.CLEAR -> KdbOp.Write(docId, json, valueMode = KdbValueMode.CLEAR)
+            }
+        return upsertOp(namespaceId, op, authorizer)
     }
 
     /**
@@ -388,36 +470,33 @@ public class KdbServerRuntime(
         docId: KdbUuid,
         json: String,
         authorizer: WriteAuthorizer? = null,
+    ): KdbCommit = upsertOp(namespaceId, KdbOp.Write(docId, json), authorizer)
+
+    private suspend fun upsertOp(
+        namespaceId: String,
+        op: KdbOp.Write,
+        authorizer: WriteAuthorizer? = null,
     ): KdbCommit {
-        val head = runtime.dag.head()
-        val tx =
-            KdbTransaction(
-                KdbUuid.random(),
-                head,
-                listOf(KdbOp.Write(docId, json)),
-                KdbTimestamp.now(),
-                KdbUuid.random(),
+        checkDocumentValues(listOf(op))
+        var engine: TransactionEngine = upsertEngineFor(namespaceId)
+        if (authorizer != null) {
+            engine = authorizingTransactionEngine(engine, namespaceId, authorizer)
+        }
+        return writeCoordinatorFor(namespaceId).run {
+            // Anchored on the head read inside the gate, so the merge - and the value a keep carries
+            // over - is against the document as stored now, never one a queued write has since
+            // replaced (Go merges a value write at the gate for the same reason). Inside the gate the
+            // head is the branch head, so it needs no pin.
+            val head = runtime.dag.head()
+            val tx = KdbTransaction(KdbUuid.random(), head, listOf(op), KdbTimestamp.now(), KdbUuid.random())
+            commitViaEngine(
+                runtime,
+                namespaceId,
+                tx,
+                runtime.schema,
+                engine,
+                documentLocks = documentLocks,
             )
-        // See commit()'s pin comment - resolved outside the coordinator here too, since head is
-        // this call's own base version and must stay resolvable for the same reason.
-        val release = runtime.dag.pin(head)
-        try {
-            var engine: TransactionEngine = upsertEngineFor(namespaceId)
-            if (authorizer != null) {
-                engine = authorizingTransactionEngine(engine, namespaceId, authorizer)
-            }
-            return writeCoordinatorFor(namespaceId).run {
-                commitViaEngine(
-                    runtime,
-                    namespaceId,
-                    tx,
-                    runtime.schema,
-                    engine,
-                    documentLocks = documentLocks,
-                )
-            }
-        } finally {
-            release()
         }
     }
 

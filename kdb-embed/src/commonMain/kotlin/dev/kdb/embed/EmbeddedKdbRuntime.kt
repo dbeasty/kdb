@@ -52,6 +52,17 @@ public class EmbeddedKdbRuntime(
      * directory's shim, a memory runtime keeps them in memory. */
     public val attachmentShim: PlatformIoShim = InMemoryPlatformIoShim(),
 ) {
+    /**
+     * The cap on a write's document value in bytes, 0 when this runtime takes none (Go:
+     * EmbeddedKdbRuntime.DocumentValueMaxBytes; docs/kdb-document-value-and-batch-get-design.md).
+     * A file runtime sets it from openFileRuntime's documentValueMaxBytes.
+     */
+    public var documentValueMaxBytes: Int = 0
+
+    /** Whether the namespace's documents may carry values: its marker records the feature (Go:
+     * DocumentValuesOn). A value write is refused unless this is on and the value fits the cap. */
+    public var documentValuesOn: Boolean = false
+
     /** Attachment stores and settings (EmbedAttachments.kt). */
     internal val attachments: AttachmentState = AttachmentState()
 
@@ -171,3 +182,11 @@ public suspend fun openMemoryRuntime(
     }
     return runtime
 }
+
+/** The largest document value any namespace may allow (Go: embed.MaxDocumentValueBytes): values
+ * are for small secrets and keys, carried inline with their document; files go in attachments. */
+public const val MAX_DOCUMENT_VALUE_BYTES: Int = 256 shl 10
+
+/** The cap a deployment that turns values on without naming one gets (Go:
+ * DefaultDocumentValueMaxBytes). */
+public const val DEFAULT_DOCUMENT_VALUE_MAX_BYTES: Int = 64 shl 10

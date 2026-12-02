@@ -54,6 +54,16 @@ import dev.kdb.wire.PayloadEncoding
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import dev.kdb.document.KdbValueMode
+import dev.kdb.document.normalizeValue
+import dev.kdb.wire.MAX_DOCUMENT_GET_BATCH_IDS
+import dev.kdb.wire.WireDocumentGetBatchEntry
+import dev.kdb.wire.WireErrorCodes
+import dev.kdb.wire.WireTxOpValue
 import kotlinx.serialization.json.jsonPrimitive
 
 public class SqlWireHost(
@@ -156,6 +166,7 @@ public class SqlWireHost(
             is WireMessage.TransactionReplay -> handleTransactionReplay(message)
             is WireMessage.DocumentGet -> handleDocumentGet(message)
             is WireMessage.Upsert -> handleUpsert(message)
+            is WireMessage.DocumentGetBatch -> handleDocumentGetBatch(message)
             is WireMessage.Search -> handleSearch(message)
             is WireMessage.AttachmentUpload -> attachments.handleUpload(message)
             is WireMessage.AttachmentGet -> attachments.handleGet(message)
@@ -197,13 +208,80 @@ public class SqlWireHost(
         } catch (e: Throwable) {
             return documentGetError(msg, sqlAuth.authFailureMessage(e))
         }
-        val (json, headHex) = server.getDocument(msg.namespace, docId)
+        val (doc, headHex) = server.getDocumentFull(msg.namespace, docId)
         return WireMessage.DocumentGetResult(
             header(msg.header.correlationId, WireMessageType.DOCUMENT_GET_RESULT),
             namespace = msg.namespace,
             docId = msg.docId,
-            json = json,
+            json = doc?.json,
             commitHex = headHex,
+            // The document's value (Go: GetDocumentFull); an older client never asks for one, and
+            // over JSON it ignores the field.
+            value = doc?.value,
+        )
+    }
+
+    /**
+     * DOCUMENT_GET_BATCH (Go: handleDocumentGetBatch): [handleDocumentGet] for up to
+     * MAX_DOCUMENT_GET_BATCH_IDS ids at once, answered whole or refused whole, every entry read at
+     * one head. Every id is authorized before anything is read, and the first denial refuses the
+     * batch: an answer that marked some ids forbidden would tell the caller which of them exist.
+     */
+    private suspend fun handleDocumentGetBatch(msg: WireMessage.DocumentGetBatch): WireMessage.DocumentGetBatchResult {
+        fun refuse(
+            error: String,
+            code: String,
+        ) = WireMessage.DocumentGetBatchResult(
+            header(msg.header.correlationId, WireMessageType.DOCUMENT_GET_BATCH_RESULT),
+            namespace = msg.namespace,
+            error = error,
+            errorCode = code,
+        )
+        val principal =
+            try {
+                sqlAuth.authenticateConnection()
+            } catch (e: Throwable) {
+                return refuse(sqlAuth.authFailureMessage(e), WireErrorCodes.UNAUTHORIZED)
+            }
+        if (msg.ids.size > MAX_DOCUMENT_GET_BATCH_IDS) {
+            return refuse("batch of ${msg.ids.size} ids exceeds $MAX_DOCUMENT_GET_BATCH_IDS", WireErrorCodes.RESOURCE_EXHAUSTED)
+        }
+        for (id in msg.ids) {
+            try {
+                sqlAuth.authorize(principal, AuthAction.DocumentRead(msg.namespace, id.toString()))
+            } catch (e: Throwable) {
+                return refuse(sqlAuth.authFailureMessage(e), WireErrorCodes.UNAUTHORIZED)
+            }
+        }
+        // One node: a commit this server does not hold yet never arrives by waiting.
+        if (msg.minCommit.isNotEmpty()) {
+            val known = runCatching { server.runtime.dag.hasCommit(KdbHash.fromHex(msg.minCommit)) }.getOrDefault(false)
+            if (!known) return refuse("commit ${msg.minCommit} is not visible on this server", WireErrorCodes.UNAVAILABLE)
+        }
+        val (docs, commitHex) =
+            try {
+                server.readDocumentBatch(msg.namespace, msg.ids, msg.hashesOnly)
+            } catch (e: BatchTooLargeException) {
+                return refuse(e.message ?: "batch too large", WireErrorCodes.RESOURCE_EXHAUSTED)
+            } catch (e: Throwable) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                return refuse(e.message ?: e.toString(), errorCodeFor(e) ?: WireErrorCodes.INTERNAL)
+            }
+        val entries =
+            msg.ids.mapIndexed { i, id ->
+                val d = docs[i]
+                when {
+                    d == null -> WireDocumentGetBatchEntry(id)
+                    // The hash covers the value too: it is the ReplaceIf token.
+                    msg.hashesOnly -> WireDocumentGetBatchEntry(id, present = true, contentHash = d.contentHash)
+                    else -> WireDocumentGetBatchEntry(id, present = true, contentHash = d.contentHash, json = d.json, value = d.value)
+                }
+            }
+        return WireMessage.DocumentGetBatchResult(
+            header(msg.header.correlationId, WireMessageType.DOCUMENT_GET_BATCH_RESULT),
+            namespace = msg.namespace,
+            commitHex = commitHex,
+            entries = entries,
         )
     }
 
@@ -239,9 +317,15 @@ public class SqlWireHost(
         } catch (e: Throwable) {
             return upsertError(msg, sqlAuth.authFailureMessage(e))
         }
+        val mode =
+            try {
+                KdbValueMode.fromWireName(msg.valueMode)
+            } catch (e: IllegalArgumentException) {
+                return upsertError(msg, e.message ?: "bad value mode")
+            }
         val commit =
             try {
-                server.upsert(msg.namespace, docId, msg.json, sqlAuth.writeAuthorizerFor(principal))
+                server.upsertValue(msg.namespace, docId, msg.json, msg.value, mode, sqlAuth.writeAuthorizerFor(principal))
             } catch (e: Throwable) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 return upsertError(msg, e.message ?: e.toString(), errorCodeFor(e))
@@ -274,6 +358,8 @@ public class SqlWireHost(
      */
     private fun errorCodeFor(e: Throwable): String? =
         when {
+            e is ValueTooLargeException -> WireErrorCodes.VALUE_TOO_LARGE
+            e is BatchTooLargeException -> WireErrorCodes.RESOURCE_EXHAUSTED
             e is UniqueConstraintViolationException -> "UNIQUE_VIOLATION"
             e is dev.kdb.transaction.TransactionSchemaException -> "SCHEMA_VIOLATION"
             e is dev.kdb.error.SchemaViolationException -> "SCHEMA_VIOLATION"
@@ -623,7 +709,13 @@ public class SqlWireHost(
         session: KdbSession,
     ): WireMessage =
         try {
-            val tx = TransactionWireCodec.decode(msg.transactionBytes)
+            val tx =
+                try {
+                    applyOpValues(TransactionWireCodec.decode(msg.transactionBytes), msg.opValues)
+                } catch (e: IllegalArgumentException) {
+                    abortSessionAfterFailedCommit(session)
+                    return sqlError(msg, e.message ?: e.toString())
+                }
             val effective =
                 if (tx.operations.isEmpty() && session.pending != null) {
                     session.pending!!.build()
@@ -899,10 +991,26 @@ public class SqlWireHost(
             else -> cell.toString()
         }
 
+    /** The report as Go's ConflictReport marshals it (wire contract: Go's decodeConflictError reads
+     * each conflict's operationType - PRECONDITION_FAILED is how a failed compare-and-set reaches a
+     * Go client - and actualContentHash). */
     private fun encodeConflictReport(report: ConflictReport): ByteArray =
-        (
-            """{"transactionId":"${report.transactionId}","baseHash":"${report.baseHash}","targetHash":"${report.targetHash}"}"""
-        ).encodeToByteArray()
+        buildJsonObject {
+            put("transactionId", report.transactionId)
+            put("baseHash", report.baseHash)
+            put("targetHash", report.targetHash)
+            putJsonArray("conflicts") {
+                for (c in report.conflicts) {
+                    addJsonObject {
+                        put("documentId", c.documentId)
+                        put("operationType", c.operationType.name)
+                        c.localDoc?.let { put("localDoc", it) }
+                        c.incomingDoc?.let { put("incomingDoc", it) }
+                        c.actualContentHash?.let { put("actualContentHash", it) }
+                    }
+                }
+            }
+        }.toString().encodeToByteArray()
 
     /**
      * Shapes a lost optimistic-concurrency race, carrying the structured report a client needs
@@ -1078,4 +1186,26 @@ public class SqlWireHost(
             readConsistency = msg.readConsistency,
             error = error,
         )
+}
+
+/**
+ * Puts a TX_COMMIT's raw op values ([WireMessage.TxCommit.opValues]) into the writes they name (Go:
+ * applyOpValues): each must be a write asking to set a value that its JSON left empty. Throws
+ * [IllegalArgumentException] for any other.
+ */
+internal fun applyOpValues(
+    tx: KdbTransaction,
+    values: List<WireTxOpValue>,
+): KdbTransaction {
+    if (values.isEmpty()) return tx
+    val ops = tx.operations.toMutableList()
+    for (v in values) {
+        require(v.opIndex in ops.indices) { "invalid op values: op value for operation ${v.opIndex} of ${ops.size}" }
+        val w = ops[v.opIndex]
+        require(w is KdbOp.Write && w.valueMode == KdbValueMode.SET && normalizeValue(w.value) == null) {
+            "invalid op values: op value for operation ${v.opIndex}, which is not a write setting an empty value"
+        }
+        ops[v.opIndex] = w.copy(value = normalizeValue(v.value))
+    }
+    return tx.copy(operations = ops)
 }

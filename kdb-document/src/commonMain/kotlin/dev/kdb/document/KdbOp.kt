@@ -21,15 +21,32 @@ public sealed class KdbOp {
          * operationsAsStored for why), and a replayed write is always read as a whole document.
          */
         val replace: Boolean = false,
-        /** The written document's value as stored (Go: WriteOp.Value, OpWrite field 3); null for none. */
+        /**
+         * The document's value (Go: WriteOp.Value, OpWrite field 3); null for none. On a stored op -
+         * every op in a commit - it is the value the written document has. On a request it means
+         * what [valueMode] says.
+         */
         val value: ByteArray? = null,
+        /**
+         * What the write does to the document's value (Go: WriteOp.ValueMode). Request-only, like
+         * [replace]: staging resolves it into the stored op's [value], so it is never encoded, and a
+         * decoded op is always [KdbValueMode.KEEP]. A [KdbValueMode.KEEP] write that carries a
+         * [value] is a stored op replayed - the value is the document's, as if set.
+         */
+        val valueMode: KdbValueMode = KdbValueMode.KEEP,
     ) : KdbOp() {
         override fun equals(other: Any?): Boolean =
-            other is Write && docId == other.docId && patch == other.patch && replace == other.replace && sameValue(value, other.value)
+            other is Write && docId == other.docId && patch == other.patch && replace == other.replace &&
+                valueMode == other.valueMode && sameValue(value, other.value)
 
         override fun hashCode(): Int = 31 * (31 * docId.hashCode() + patch.hashCode()) + replace.hashCode()
 
-        override fun toString(): String = "Write(docId=$docId, patch=$patch, replace=$replace, value=${value?.let { "${it.size} bytes" } ?: "none"})"
+        override fun toString(): String =
+            "Write(docId=$docId, patch=$patch, replace=$replace, value=${value?.let { "${it.size} bytes" } ?: "none"}, valueMode=$valueMode)"
+
+        /** [valueMode] as staging applies it: a keep that carries a value sets it (see [valueMode]). */
+        public val effectiveValueMode: KdbValueMode
+            get() = if (valueMode == KdbValueMode.KEEP && normalizeValue(value) != null) KdbValueMode.SET else valueMode
     }
 
     public data class Delete(
@@ -207,5 +224,42 @@ public sealed class KdbOp {
                 else -> throw CommitDecodeException("unknown KdbOp branch ${uv.branch}")
             }
         }
+    }
+}
+
+/** What a write does to its document's value (Go: document.ValueMode). */
+public enum class KdbValueMode {
+    /** Leave the stored value as it is - what every write that predates values asks. */
+    KEEP,
+
+    /** Make the write's value the document's, replacing any other whole. */
+    SET,
+
+    /** Remove the document's value. */
+    CLEAR,
+    ;
+
+    /** The mode's name on the wire: "" (keep), "set" or "clear" (Go: wire.ValueModeName). */
+    public val wireName: String
+        get() =
+            when (this) {
+                KEEP -> ""
+                SET -> "set"
+                CLEAR -> "clear"
+            }
+
+    public companion object {
+        /**
+         * [wireName]'s strict inverse (Go: wire.ParseValueMode): a mode this build does not know is
+         * an error, never a silent keep, since a dropped "set" or "clear" would leave the old secret
+         * in place. Null is keep.
+         */
+        public fun fromWireName(name: String?): KdbValueMode =
+            when (name) {
+                null, "" -> KEEP
+                "set" -> SET
+                "clear" -> CLEAR
+                else -> throw IllegalArgumentException("unknown document value mode \"$name\"")
+            }
     }
 }

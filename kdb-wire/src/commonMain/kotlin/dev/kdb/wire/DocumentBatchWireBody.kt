@@ -7,7 +7,7 @@ import dev.kdb.codec.KdbUuid
  * Binary bodies of the batch point-read messages, matching go/kdb/wire/document_batch_ops.go
  * (appendDocumentBatchBody / decodeDocumentBatchBody) field for field. Like the attachment
  * messages they have no JSON form: every codec writes them as tag-2 bodies, and a client sends them
- * only to a server that agreed WIRE_FEATURE_DOC_GET_BATCH. The Kotlin server does not serve them.
+ * only to a server that agreed WIRE_FEATURE_DOC_GET_BATCH.
  *
  * As in Go, an empty string, zero integer, false and zero hash are omitted - but an id is a list
  * element and is always written, the all-zero id included.
@@ -16,6 +16,32 @@ import dev.kdb.codec.KdbUuid
 /** The peer serves DOCUMENT_GET_BATCH (Go's WireFeatureDocGetBatch). Only meaningful with
  * [WIRE_FEATURE_BINARY]. */
 public const val WIRE_FEATURE_DOC_GET_BATCH: String = "doc-get-batch"
+
+/** The peer reads and writes document values (Go's WireFeatureDocValues): Upsert's value and
+ * valueMode, DocumentGetResult's and a batch entry's value, a transaction write's value and
+ * valueMode, and TxCommit's raw op values. Only meaningful with [WIRE_FEATURE_BINARY]. A server acks
+ * it whether or not its namespace has values on; a write of one to a namespace without is refused
+ * with VALUE_TOO_LARGE. */
+public const val WIRE_FEATURE_DOC_VALUES: String = "doc-values"
+
+/** One write's document value carried beside its transaction (Go's wire.TxOpValue;
+ * [WireMessage.TxCommit.opValues]). Never printed. */
+public class WireTxOpValue(
+    public val opIndex: Int,
+    public val value: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean = other is WireTxOpValue && opIndex == other.opIndex && value.contentEquals(other.value)
+
+    override fun hashCode(): Int = 31 * opIndex + value.contentHashCode()
+
+    override fun toString(): String = "WireTxOpValue(opIndex=$opIndex, value=${value.size} bytes)"
+}
+
+/** Whether two optional byte strings are the same, null and empty being the same. */
+internal fun sameBytes(
+    a: ByteArray?,
+    b: ByteArray?,
+): Boolean = if (a == null || a.isEmpty()) b == null || b.isEmpty() else b != null && a.contentEquals(b)
 
 /** At most this many ids per batch (Go's MaxDocumentGetBatchIDs). */
 public const val MAX_DOCUMENT_GET_BATCH_IDS: Int = 256

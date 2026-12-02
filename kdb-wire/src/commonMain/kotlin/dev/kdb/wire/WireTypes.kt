@@ -338,7 +338,21 @@ public sealed class WireMessage {
         // Go peer, unpopulated here); decodable now so interop is ready when one is added.
         val errorCode: String? = null,
         val retryAfterMs: Int? = null,
-    ) : WireMessage()
+        /** The document's value (binary field 8, JSON "value" base64), null for none. Sent only to
+         * a client that agreed [WIRE_FEATURE_DOC_VALUES]. Never printed. */
+        val value: ByteArray? = null,
+    ) : WireMessage() {
+        override fun equals(other: Any?): Boolean =
+            other is DocumentGetResult && header == other.header && namespace == other.namespace && docId == other.docId &&
+                json == other.json && commitHex == other.commitHex && error == other.error && errorCode == other.errorCode &&
+                retryAfterMs == other.retryAfterMs && sameBytes(value, other.value)
+
+        override fun hashCode(): Int = header.hashCode() xor docId.hashCode() xor commitHex.hashCode()
+
+        override fun toString(): String =
+            "DocumentGetResult(header=$header, namespace=$namespace, docId=$docId, json=$json, commitHex=$commitHex, error=$error, " +
+                "errorCode=$errorCode, retryAfterMs=$retryAfterMs, value=${value?.let { "${it.size} bytes" } ?: "none"})"
+    }
 
     // Upsert writes json at docId unconditionally - create if absent, replace if present, no
     // BaseVersion, no conflict possible (component 40 spec §5).
@@ -347,7 +361,23 @@ public sealed class WireMessage {
         val namespace: String,
         val docId: String,
         val json: String,
-    ) : WireMessage()
+        /** With [valueMode] "set", the document's value, whole (binary field 5, JSON "value" base64;
+         * [WIRE_FEATURE_DOC_VALUES]). Never printed. */
+        val value: ByteArray? = null,
+        /** "set", "clear", or "" to keep the stored value, as every Upsert that predates values
+         * does (binary field 6). The JSON merge is unchanged either way. */
+        val valueMode: String = "",
+    ) : WireMessage() {
+        override fun equals(other: Any?): Boolean =
+            other is Upsert && header == other.header && namespace == other.namespace && docId == other.docId &&
+                json == other.json && valueMode == other.valueMode && sameBytes(value, other.value)
+
+        override fun hashCode(): Int = header.hashCode() xor docId.hashCode() xor json.hashCode()
+
+        override fun toString(): String =
+            "Upsert(header=$header, namespace=$namespace, docId=$docId, json=$json, " +
+                "value=${value?.let { "${it.size} bytes" } ?: "none"}, valueMode=$valueMode)"
+    }
 
     public data class UpsertResult(
         override val header: WireHeader,
@@ -442,13 +472,21 @@ public sealed class WireMessage {
         val namespace: String,
         val sessionId: String,
         val transactionBytes: ByteArray,
+        /**
+         * The document values of the transaction's writes, raw, beside the transaction JSON that
+         * would otherwise hold them as base64 (binary field 4 only; [WIRE_FEATURE_DOC_VALUES]). Each
+         * names a write whose valueMode is "set" and whose value is empty in [transactionBytes].
+         * There is no JSON form: a JSON codec refuses to encode one.
+         */
+        val opValues: List<WireTxOpValue> = emptyList(),
     ) : WireMessage() {
         override fun equals(other: Any?): Boolean =
             other is TxCommit &&
                 header == other.header &&
                 namespace == other.namespace &&
                 sessionId == other.sessionId &&
-                transactionBytes.contentEquals(other.transactionBytes)
+                transactionBytes.contentEquals(other.transactionBytes) &&
+                opValues == other.opValues
 
         override fun hashCode(): Int =
             header.hashCode() xor namespace.hashCode() xor sessionId.hashCode() xor transactionBytes.contentHashCode()

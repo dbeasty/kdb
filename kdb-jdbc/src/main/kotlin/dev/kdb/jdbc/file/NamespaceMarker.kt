@@ -83,7 +83,30 @@ internal object NamespaceMarker {
     ): List<String> = roots(dataRoot, namespaceId).shallowRoots
 
     /** Every on-disk feature this build reads (Go: knownNamespaceFeatures). */
-    private val KNOWN_FEATURES = setOf("document-values")
+    private val KNOWN_FEATURES = setOf(FEATURE_DOCUMENT_VALUES)
+
+    /** Whether [namespaceId]'s marker records [feature]. */
+    fun hasFeature(
+        dataRoot: String,
+        namespaceId: String,
+        feature: String,
+    ): Boolean {
+        val path = NamespacePaths.metaFile(dataRoot, namespaceId)
+        if (!Files.isRegularFile(path)) return false
+        val marker = runCatching { Json.parseToJsonElement(Files.readString(path)) }.getOrNull() as? JsonObject ?: return false
+        return (marker["features"] as? JsonArray)?.any { (it as? JsonPrimitive)?.content == feature } == true
+    }
+
+    /** Records [feature] in [namespaceId]'s marker, keeping every other field; written as Go writes
+     * it (temp file, fsync, rename, directory fsync). */
+    fun addFeature(
+        dataRoot: String,
+        namespaceId: String,
+        feature: String,
+    ) = rewriteMarker(dataRoot, namespaceId) { fields ->
+        val have = (fields["features"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }.orEmpty()
+        fields["features"] = JsonArray((have + feature).distinct().map { JsonPrimitive(it) })
+    }
 
     /**
      * Refuses a namespace whose marker names a feature this build does not read (Go:
@@ -114,3 +137,8 @@ public class UnknownNamespaceFeatureException(
         "kdb: namespace $namespaceId uses \"$feature\", which this build of KDB does not support; open it with the " +
             "build that wrote it or a newer one",
     )
+
+/** A namespace's documents may carry a value (Go: featureDocumentValues). A build that does not know
+ * values would read those documents without them and, on its next write of one, drop the value for
+ * good. Recorded when values are turned on, before any write; never removed. */
+internal const val FEATURE_DOCUMENT_VALUES: String = "document-values"

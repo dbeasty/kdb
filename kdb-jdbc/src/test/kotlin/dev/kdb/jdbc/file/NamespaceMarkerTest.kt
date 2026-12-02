@@ -38,4 +38,31 @@ class NamespaceMarkerTest {
             openFileRuntime(dir, "app", ns, acquireDirectoryLock = false)
         }
     }
+
+    @Test
+    fun turningValuesOnRecordsTheFeatureBeforeAnyWrite() {
+        val dir = createTempDirectory("kdb-values").toString()
+        writeMarker(dir, "app/data", """{"namespaceId":"app/data","historyMode":"full"}""")
+        val rt = openFileRuntime(dir, "app", "app/data", acquireDirectoryLock = false, documentValueMaxBytes = 1024)
+        assertTrue(rt.documentValuesOn)
+        assertEquals(1024, rt.documentValueMaxBytes)
+        kotlinx.coroutines.runBlocking { rt.close() }
+        // Recorded, every other field kept - as Go writes it.
+        val marker = NamespacePaths.metaFile(dir, "app/data").toFile().readText()
+        assertTrue(""""features":["document-values"]""" in marker, marker)
+        assertTrue(""""historyMode":"full"""" in marker, marker)
+        // Never comes off: reopened without the setting, the namespace still holds values but takes
+        // no new ones (cap 0), as Go's reopen does.
+        val again = openFileRuntime(dir, "app", "app/data", acquireDirectoryLock = false)
+        assertTrue(again.documentValuesOn)
+        assertEquals(0, again.documentValueMaxBytes)
+        kotlinx.coroutines.runBlocking { again.close() }
+        // A namespace that never turned them on has them off.
+        val off = openFileRuntime(dir, "app", "app/other", acquireDirectoryLock = false)
+        assertTrue(!off.documentValuesOn)
+        kotlinx.coroutines.runBlocking { off.close() }
+        assertFailsWith<IllegalArgumentException> {
+            openFileRuntime(dir, "app", "app/big", acquireDirectoryLock = false, documentValueMaxBytes = (256 shl 10) + 1)
+        }
+    }
 }

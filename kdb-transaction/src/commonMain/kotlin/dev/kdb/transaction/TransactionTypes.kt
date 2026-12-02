@@ -50,6 +50,8 @@ public data class OperationConflict(
     val existingDoc: KdbDocument?,
     val incomingDoc: KdbDocument?,
     val baseDoc: KdbDocument?,
+    /** The content hash found, for [dev.kdb.error.ConflictOperationType.PRECONDITION_FAILED]. */
+    val actualContentHash: dev.kdb.codec.KdbHash? = null,
 )
 
 public data class OperationViolation(

@@ -26,6 +26,9 @@ public data class ConflictItem(
     val operationType: ConflictOperationType,
     val localDoc: String?,
     val incomingDoc: String?,
+    /** The content hash found at [documentId], for [ConflictOperationType.PRECONDITION_FAILED]: what
+     * a compare-and-set caller retries against (Go: ConflictItem.ActualContentHash). */
+    val actualContentHash: String? = null,
 )
 
 public enum class ConflictOperationType {
@@ -33,4 +36,8 @@ public enum class ConflictOperationType {
     WRITE_DELETE,
     DELETE_WRITE,
     SCHEMA_INCOMPATIBLE,
+
+    /** The operation declared a precondition (compare-and-set, insert-if-absent) that did not hold
+     * against the tree the transaction landed on (Go: PreconditionFailed; last, as there). */
+    PRECONDITION_FAILED,
 }
