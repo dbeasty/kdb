@@ -64,6 +64,7 @@ impl fmt::Debug for Uuid {
 pub struct Hash(pub [u8; 32]);
 
 impl Hash {
+    /// The all-zero hash: no commit (a transaction based on it is anchored on head).
     pub const ZERO: Hash = Hash([0; 32]);
 
     /// Lower-case hex, as KDB writes hashes everywhere.
@@ -75,6 +76,7 @@ impl Hash {
         s
     }
 
+    /// Parses 64 hex digits (either case).
     pub fn from_hex(s: &str) -> Result<Hash, WireError> {
         let b = s.as_bytes();
         if b.len() != 64 {
@@ -121,18 +123,22 @@ fn hex_val(c: u8) -> Option<u8> {
 pub struct SecretBytes(Vec<u8>);
 
 impl SecretBytes {
+    /// Wraps `v`; it is zeroed when this is dropped.
     pub fn new(v: Vec<u8>) -> SecretBytes {
         SecretBytes(v)
     }
 
+    /// The bytes. Whatever the caller copies out of here is no longer zeroed for it.
     pub fn expose(&self) -> &[u8] {
         &self.0
     }
 
+    /// The length in bytes.
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
+    /// Whether there are no bytes.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -161,10 +167,12 @@ impl fmt::Debug for SecretBytes {
 pub struct SecretString(String);
 
 impl SecretString {
+    /// Wraps `s`; it is zeroed when this is dropped.
     pub fn new(s: String) -> SecretString {
         SecretString(s)
     }
 
+    /// The string. Whatever the caller copies out of here is no longer zeroed for it.
     pub fn expose(&self) -> &str {
         &self.0
     }

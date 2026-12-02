@@ -281,7 +281,16 @@ fn field<T: for<'de> Deserialize<'de>>(env: &Value, kind: &str) -> Result<T, Wir
     let v = env
         .get(kind)
         .ok_or_else(|| WireError::Malformed(format!("missing {kind} body")))?;
-    serde_json::from_value(v.clone()).map_err(|e| WireError::Malformed(format!("{kind}: {e}")))
+    serde_json::from_value(v.clone()).map_err(|e| {
+        // serde quotes the offending value in a type error, and that value may be a secret: keep
+        // only the errors that name a field and nothing else.
+        let e = e.to_string();
+        if e.starts_with("missing field") || e.starts_with("unknown field") {
+            WireError::Malformed(format!("{kind}: {e}"))
+        } else {
+            WireError::Malformed(format!("{kind}: a field has the wrong type"))
+        }
+    })
 }
 
 fn value_of(s: Option<String>) -> Result<Option<SecretBytes>, WireError> {
