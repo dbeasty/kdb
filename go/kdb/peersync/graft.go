@@ -72,7 +72,7 @@ func admitRootFromState(env IngestEnv, root codec.Hash, fetch func(after string)
 		return res, nil
 	}
 	var commit document.Commit
-	bodies := map[codec.UUID]string{}
+	bodies := map[codec.UUID]document.Document{}
 	entries := map[codec.UUID]codec.Hash{}
 	after := ""
 	for first := true; ; first = false {
@@ -99,11 +99,15 @@ func admitRootFromState(env IngestEnv, root codec.Hash, fetch func(after string)
 			if after != "" && d.DocID <= after {
 				return res, fmt.Errorf("peer sync: graft: page out of order at %s", d.DocID)
 			}
-			h, err := (document.Document{ID: id, JSON: d.Body}).ContentHash()
+			if err := env.checkValueIn(d.DocID, d.Value); err != nil {
+				return res, err
+			}
+			doc := document.Document{ID: id, JSON: d.Body, Value: d.Value}
+			h, err := doc.ContentHash()
 			if err != nil {
 				return res, err
 			}
-			bodies[id], entries[id] = d.Body, h
+			bodies[id], entries[id] = doc, h
 			after = d.DocID
 		}
 		if page.Done {

@@ -195,7 +195,7 @@ func (h *frameHandler) classify(err error) wire.ErrorCode {
 	var boundary *PushBelowBoundaryError
 	var noAttach *AttachmentsUnsupportedError
 	switch {
-	case errors.As(err, &noAttach):
+	case errors.As(err, &noAttach), errors.Is(err, storage.ErrDocumentValueNotSyncable):
 		return wire.ErrorCodeUnsupported
 	case errors.As(err, &boundary):
 		return wire.ErrorCodeShallowBoundary

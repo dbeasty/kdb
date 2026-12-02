@@ -316,7 +316,7 @@ func (m *MultiplexAdapter) WalkTree(namespaceID string, treeHash codec.Hash, vis
 }
 
 // StoreForeignTree implements storage.ForeignTreeStore by routing to the namespace's adapter.
-func (m *MultiplexAdapter) StoreForeignTree(namespaceID string, tree document.DocumentTree, bodies map[codec.UUID]string) error {
+func (m *MultiplexAdapter) StoreForeignTree(namespaceID string, tree document.DocumentTree, docs map[codec.UUID]document.Document) error {
 	a, err := m.route(namespaceID)
 	if err != nil {
 		return err
@@ -325,5 +325,5 @@ func (m *MultiplexAdapter) StoreForeignTree(namespaceID string, tree document.Do
 	if !ok {
 		return fmt.Errorf("kdb: storage for namespace %q cannot hold a foreign tree", namespaceID)
 	}
-	return f.StoreForeignTree(namespaceID, tree, bodies)
+	return f.StoreForeignTree(namespaceID, tree, docs)
 }

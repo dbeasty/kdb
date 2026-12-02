@@ -368,6 +368,9 @@ func (c *v2Conn) graftRootsFor(cfg V2ClientConfig, env IngestEnv, remote wire.Na
 			if err != nil {
 				return "", err
 			}
+			if err := checkDocValues(containsString(c.caps, wire.SyncCapValues), page.Docs); err != nil {
+				return "", err
+			}
 			reply, err := c.request(wire.GraftPushMessage{H: header(wire.MsgGraftPush, c.next()), Page: page})
 			if err != nil {
 				return "", err
@@ -400,6 +403,9 @@ func (c *v2Conn) pushBoundaryStates(cfg V2ClientConfig, env IngestEnv, remote wi
 		}
 		for after := ""; ; {
 			state, err := snapshotPage(env, gap, after, cfg.PageBytes)
+			if err == nil {
+				err = checkDocValues(containsString(c.caps, wire.SyncCapValues), state.Docs)
+			}
 			if err != nil {
 				return sent, &PeerBoundaryError{Namespace: remote.Namespace, Missing: gaps, Cause: err}
 			}

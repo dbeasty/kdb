@@ -92,7 +92,10 @@ type V2Host struct {
 	// peerAttachments: the peer understands attachments (SyncCapAttachments). A peer that does not
 	// cannot decode a commit that carries them, and is refused one (attachments.go).
 	peerAttachments bool
-	granted         map[string]bool
+	// peerValues: the peer takes document values (SyncCapValues). A peer that does not is refused
+	// any document with a value rather than sent its JSON alone (values.go).
+	peerValues bool
+	granted    map[string]bool
 	// access is each granted namespace's direction limit: "" both, wire.AccessPull or AccessPush.
 	access map[string]string
 	peer   string
@@ -198,7 +201,7 @@ func NewV2Host(w wire.Codec, cfg V2HostConfig, engine auth.Engine, ctx auth.Conn
 }
 
 // HostCapabilities are what a v2 host of this build can do.
-var HostCapabilities = []string{wire.SyncCapBranches, wire.SyncCapTags, wire.SyncCapStubs, wire.SyncCapSnapshot, wire.SyncCapFilter, wire.SyncCapRepair, wire.SyncCapDocFetch, wire.SyncCapGraft, wire.SyncCapMetaView, wire.SyncCapHome, wire.SyncCapZstdPack, wire.SyncCapSquash, wire.SyncCapAttachments}
+var HostCapabilities = []string{wire.SyncCapBranches, wire.SyncCapTags, wire.SyncCapStubs, wire.SyncCapSnapshot, wire.SyncCapFilter, wire.SyncCapRepair, wire.SyncCapDocFetch, wire.SyncCapGraft, wire.SyncCapMetaView, wire.SyncCapHome, wire.SyncCapZstdPack, wire.SyncCapSquash, wire.SyncCapAttachments, wire.SyncCapValues}
 
 // HandleFrame serves one frame, returning the reply. Every request gets one; failures are
 // PEER_ERROR. Only a frame that cannot be decoded at all returns an error, and the caller drops
@@ -307,6 +310,9 @@ func (h *V2Host) serve(msg wire.Message) (wire.Message, error) {
 		if err := h.checkPeerAttachments(m.Namespace, []document.Commit{page.Commit}); err != nil {
 			return nil, err
 		}
+		if err := checkDocValues(h.peerTakesValues(), page.Docs); err != nil {
+			return nil, err
+		}
 		page.H = header(wire.MsgSnapshotPage, m.H.CorrelationID)
 		return page, nil
 	case wire.DocFetchMessage:
@@ -387,6 +393,9 @@ func (h *V2Host) serve(msg wire.Message) (wire.Message, error) {
 		}
 		res, err := objectFetchPage(env, m)
 		if err != nil {
+			return nil, err
+		}
+		if err := checkDocValues(h.peerTakesValues(), res.Docs); err != nil {
 			return nil, err
 		}
 		res.H = header(wire.MsgObjectFetchResult, m.H.CorrelationID)
@@ -481,6 +490,7 @@ func (h *V2Host) hello(m wire.SyncHelloMessage) (wire.Message, error) {
 	h.mu.Lock()
 	h.zstdPack = slices.Contains(caps, wire.SyncCapZstdPack)
 	h.peerAttachments = slices.Contains(caps, wire.SyncCapAttachments)
+	h.peerValues = slices.Contains(caps, wire.SyncCapValues)
 	h.mu.Unlock()
 	return wire.SyncHelloAckMessage{
 		H: header(wire.MsgSyncHelloAck, m.H.CorrelationID), Accepted: true,
@@ -728,7 +738,7 @@ func (h *V2Host) stageGraftPage(env IngestEnv, page wire.SnapshotPageMessage) (*
 		return fail(fmt.Errorf("peer sync: pushed graft pages disagree about their commit (%s, then %s)", stage.commit.Hash.Hex(), page.Commit.Hash.Hex()))
 	}
 	for _, d := range page.Docs {
-		if err := stage.spool.add(d.DocID, d.Body); err != nil {
+		if err := stage.spool.add(d.DocID, d.Body, d.Value); err != nil {
 			return fail(err)
 		}
 	}
@@ -879,6 +889,9 @@ func (h *V2Host) projectFetch(m wire.ProjectFetchMessage) (wire.Message, error) 
 		return nil, err
 	}
 	if err := withProjectedAttachments(env, &page); err != nil {
+		return nil, err
+	}
+	if err := checkDocValues(h.peerTakesValues(), page.Writes); err != nil {
 		return nil, err
 	}
 	page.H = header(wire.MsgProjectPage, m.H.CorrelationID)

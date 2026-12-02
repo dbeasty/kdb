@@ -159,7 +159,7 @@ func encodeRepairMessage(msg Message) (payloadEnvelope, bool, error) {
 	case ObjectFetchResultMessage:
 		docs := make([]snapshotDocDto, len(m.Docs))
 		for i, d := range m.Docs {
-			docs[i] = snapshotDocDto{DocID: d.DocID, Body: d.Body}
+			docs[i] = snapshotDocDto(d)
 		}
 		return payloadEnvelope{Kind: "objectFetchResult", ObjectFetchResult: &objectFetchResultDto{
 			Namespace: m.Namespace, Docs: docs, Missing: m.Missing,
@@ -204,7 +204,7 @@ func decodeRepairMessage(header Header, env payloadEnvelope) (Message, bool, err
 		}
 		docs := make([]SnapshotDoc, len(d.Docs))
 		for i, x := range d.Docs {
-			docs[i] = SnapshotDoc{DocID: x.DocID, Body: x.Body}
+			docs[i] = SnapshotDoc(x)
 		}
 		return ObjectFetchResultMessage{H: header, Namespace: d.Namespace, Docs: docs, Missing: d.Missing}, true, nil
 	}
@@ -239,8 +239,10 @@ type DocProofInfo struct {
 // proof of what its tree holds for the id. Forbidden is set, with neither, when the principal may
 // not read the document.
 type FetchedDoc struct {
-	DocID     string
-	Body      string
+	DocID string
+	Body  string
+	// Value is the document's value, when it has one (only to a peer that agreed SyncCapValues).
+	Value     []byte
 	Present   bool
 	Forbidden bool
 	Proof     DocProofInfo
@@ -274,6 +276,7 @@ type docProofDto struct {
 type fetchedDocDto struct {
 	DocID     string      `json:"id"`
 	Body      string      `json:"body,omitempty"`
+	Value     []byte      `json:"value,omitempty"`
 	Present   bool        `json:"present,omitempty"`
 	Forbidden bool        `json:"forbidden,omitempty"`
 	Proof     docProofDto `json:"proof"`
@@ -296,7 +299,7 @@ func encodeDocFetchMessage(msg Message) (payloadEnvelope, bool, error) {
 		}
 		docs := make([]fetchedDocDto, len(m.Docs))
 		for i, d := range m.Docs {
-			docs[i] = fetchedDocDto{DocID: d.DocID, Body: d.Body, Present: d.Present, Forbidden: d.Forbidden, Proof: docProofDto(d.Proof)}
+			docs[i] = fetchedDocDto{DocID: d.DocID, Body: d.Body, Value: d.Value, Present: d.Present, Forbidden: d.Forbidden, Proof: docProofDto(d.Proof)}
 		}
 		return payloadEnvelope{Kind: "docFetchResult", DocFetchResult: &docFetchResultDto{Namespace: m.Namespace, CommitPayload: payload, Docs: docs}}, true, nil
 	}
@@ -325,7 +328,7 @@ func decodeDocFetchMessage(header Header, env payloadEnvelope) (Message, bool, e
 		}
 		docs := make([]FetchedDoc, len(d.Docs))
 		for i, x := range d.Docs {
-			docs[i] = FetchedDoc{DocID: x.DocID, Body: x.Body, Present: x.Present, Forbidden: x.Forbidden, Proof: DocProofInfo(x.Proof)}
+			docs[i] = FetchedDoc{DocID: x.DocID, Body: x.Body, Value: x.Value, Present: x.Present, Forbidden: x.Forbidden, Proof: DocProofInfo(x.Proof)}
 		}
 		return DocFetchResultMessage{H: header, Namespace: d.Namespace, Commit: commits[0], Docs: docs}, true, nil
 	}

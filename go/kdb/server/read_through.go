@@ -48,6 +48,7 @@ type hoardEntry struct {
 	at      string
 	present bool
 	body    string
+	value   []byte
 }
 
 // ReadThroughStats reports how a hoard is doing.
@@ -80,6 +81,12 @@ var ErrReadThroughForbidden = errors.New("read-through: the source does not let 
 // Get returns id as of source commit at: its body and true, or false when that commit does not
 // hold it.
 func (r *ReadThrough) Get(id codec.UUID, at string) (string, bool, error) {
+	doc, present, err := r.GetFull(id, at)
+	return doc.JSON, present, err
+}
+
+// GetFull is Get returning the whole document, its value included.
+func (r *ReadThrough) GetFull(id codec.UUID, at string) (document.Document, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.entries == nil {
@@ -90,19 +97,19 @@ func (r *ReadThrough) Get(id codec.UUID, at string) (string, bool, error) {
 		if e.at == at {
 			r.lru.MoveToFront(el)
 			r.hits.Add(1)
-			return e.body, e.present, nil
+			return document.Document{ID: id, JSON: e.body, Value: e.value}, e.present, nil
 		}
 		r.lru.Remove(el)
 		delete(r.entries, id)
 	}
 	doc, err := r.fetchLocked(id, at)
 	if err != nil {
-		return "", false, err
+		return document.Document{}, false, err
 	}
 	if doc.Forbidden {
-		return "", false, ErrReadThroughForbidden
+		return document.Document{}, false, ErrReadThroughForbidden
 	}
-	r.entries[id] = r.lru.PushFront(&hoardEntry{id: id, at: at, present: doc.Present, body: doc.Body})
+	r.entries[id] = r.lru.PushFront(&hoardEntry{id: id, at: at, present: doc.Present, body: doc.Body, value: doc.Value})
 	capacity := r.Capacity
 	if capacity <= 0 {
 		capacity = DefaultReadThroughCapacity
@@ -112,7 +119,7 @@ func (r *ReadThrough) Get(id codec.UUID, at string) (string, bool, error) {
 		r.lru.Remove(oldest)
 		delete(r.entries, oldest.Value.(*hoardEntry).id)
 	}
-	return doc.Body, doc.Present, nil
+	return document.Document{ID: id, JSON: doc.Body, Value: doc.Value}, doc.Present, nil
 }
 
 // fetchLocked asks the source, reconnecting once if the held session has gone away.
@@ -148,8 +155,8 @@ func (s *KdbServerRuntime) ReadDocument(namespaceID string, docID codec.UUID) (s
 	return doc.JSON, commitHex, found, err
 }
 
-// ReadDocumentFull is ReadDocument returning the whole document, its value included. A document
-// read through from a projection's source has none: peer sync does not carry values.
+// ReadDocumentFull is ReadDocument returning the whole document, its value included - also for a
+// document read through from a projection's source (DOC_FETCH carries values).
 func (s *KdbServerRuntime) ReadDocumentFull(namespaceID string, docID codec.UUID) (document.Document, string, bool, error) {
 	doc, commitHex, found, err := s.GetDocumentFull(namespaceID, docID)
 	if err != nil || found || s.ReadThrough == nil {
@@ -160,9 +167,9 @@ func (s *KdbServerRuntime) ReadDocumentFull(namespaceID string, docID codec.UUID
 		// Not yet synced once: there is no source commit to read consistently at.
 		return document.Document{}, commitHex, false, err
 	}
-	body, present, err := s.ReadThrough.Get(docID, at)
+	doc, present, err := s.ReadThrough.GetFull(docID, at)
 	if err != nil {
 		return document.Document{}, commitHex, false, err
 	}
-	return document.Document{ID: docID, JSON: body}, commitHex, present, nil
+	return doc, commitHex, present, nil
 }

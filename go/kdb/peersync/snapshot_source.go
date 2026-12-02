@@ -124,7 +124,7 @@ func (s *sortedBodies) build(env IngestEnv, streamer storage.TreeBodyStreamer, t
 		}
 		runs = append(runs, run)
 		for _, r := range recs {
-			if err := run.add(r.DocID, r.Body); err != nil {
+			if err := run.add(r.DocID, r.Body, r.Value); err != nil {
 				return err
 			}
 		}
@@ -135,12 +135,12 @@ func (s *sortedBodies) build(env IngestEnv, streamer storage.TreeBodyStreamer, t
 		recs, size = recs[:0], 0
 		return nil
 	}
-	err := streamer.StreamTreeBodies(env.NamespaceID, tree, func(id codec.UUID, body string) error {
+	err := streamer.StreamTreeBodies(env.NamespaceID, tree, func(id codec.UUID, body string, value []byte) error {
 		if s.isClosed() {
 			return errSourceClosed
 		}
-		recs = append(recs, wire.SnapshotDoc{DocID: id.String(), Body: body})
-		if size += len(body) + 64; size >= runBytes {
+		recs = append(recs, wire.SnapshotDoc{DocID: id.String(), Body: body, Value: value})
+		if size += len(body) + len(value) + 64; size >= runBytes {
 			return spill()
 		}
 		return nil
@@ -319,19 +319,19 @@ func newBodyCursor(runs []*pageSpool) (*bodyCursor, error) {
 	return c, nil
 }
 
-// body returns the body of id, if the copy has it. Ids must be asked for in ascending order. A
-// cursor that failed to read its runs has nothing more (err says why), and the caller reads from
-// storage: the copy is an optimisation, never the only way to a document.
-func (c *bodyCursor) body(id string) (string, bool) {
+// body returns the body and value of id, if the copy has it. Ids must be asked for in ascending
+// order. A cursor that failed to read its runs has nothing more (err says why), and the caller
+// reads from storage: the copy is an optimisation, never the only way to a document.
+func (c *bodyCursor) body(id string) (string, []byte, bool) {
 	if c.err != nil {
-		return "", false
+		return "", nil, false
 	}
 	for len(c.h) > 0 && c.h[0].cur().DocID < id {
 		c.dropped = c.h[0].cur().DocID
 		ok, err := c.h[0].advance()
 		if err != nil {
 			c.err = err
-			return "", false
+			return "", nil, false
 		}
 		if ok {
 			heap.Fix(&c.h, 0)
@@ -340,9 +340,9 @@ func (c *bodyCursor) body(id string) (string, bool) {
 		}
 	}
 	if len(c.h) > 0 && c.h[0].cur().DocID == id {
-		return c.h[0].cur().Body, true
+		return c.h[0].cur().Body, c.h[0].cur().Value, true
 	}
-	return "", false
+	return "", nil, false
 }
 
 // pageFromCursor adds ids' documents to page, bodies from cur where it has them, until the page
@@ -350,7 +350,7 @@ func (c *bodyCursor) body(id string) (string, bool) {
 func pageFromCursor(page *wire.SnapshotPageMessage, size *int, state snapshotState, cur *bodyCursor, ids []codec.UUID, commit document.Commit, maxBytes int) (bool, error) {
 	for _, id := range ids {
 		sid := id.String()
-		body, ok := cur.body(sid)
+		body, value, ok := cur.body(sid)
 		if !ok {
 			docs, err := state.read([]codec.UUID{id})
 			if err != nil {
@@ -359,15 +359,15 @@ func pageFromCursor(page *wire.SnapshotPageMessage, size *int, state snapshotSta
 			if docs[0] == nil {
 				return false, fmt.Errorf("peer sync: document %s of tree %s is not readable", id, commit.DocumentTreeHash.Hex())
 			}
-			body = docs[0].JSON
+			body, value = docs[0].JSON, docs[0].Value
 		}
-		if len(page.Docs) > 0 && *size+len(body) > maxBytes {
+		if len(page.Docs) > 0 && *size+len(body)+len(value) > maxBytes {
 			page.Done = false
 			page.Next = page.Docs[len(page.Docs)-1].DocID
 			return true, nil
 		}
-		page.Docs = append(page.Docs, wire.SnapshotDoc{DocID: sid, Body: body})
-		*size += len(body)
+		page.Docs = append(page.Docs, wire.SnapshotDoc{DocID: sid, Body: body, Value: value})
+		*size += len(body) + len(value)
 	}
 	return false, nil
 }

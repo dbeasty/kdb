@@ -190,9 +190,9 @@ func objectFetchPage(env IngestEnv, m wire.ObjectFetchMessage) (wire.ObjectFetch
 	}
 	out := wire.ObjectFetchResultMessage{Namespace: env.NamespaceID}
 	for _, it := range m.Items {
-		body, ok := findBody(env, it, head)
+		body, value, ok := findBody(env, it, head)
 		if ok {
-			out.Docs = append(out.Docs, wire.SnapshotDoc{DocID: it.DocID, Body: body})
+			out.Docs = append(out.Docs, wire.SnapshotDoc{DocID: it.DocID, Body: body, Value: value})
 		} else {
 			out.Missing = append(out.Missing, it.DocID)
 		}
@@ -200,14 +200,14 @@ func objectFetchPage(env IngestEnv, m wire.ObjectFetchMessage) (wire.ObjectFetch
 	return out, nil
 }
 
-func findBody(env IngestEnv, it wire.ObjectRef, head codec.Hash) (string, bool) {
+func findBody(env IngestEnv, it wire.ObjectRef, head codec.Hash) (string, []byte, bool) {
 	id, err := codec.ParseUUID(it.DocID)
 	if err != nil {
-		return "", false
+		return "", nil, false
 	}
 	want, err := codec.HashFromHex(it.ContentHex)
 	if err != nil {
-		return "", false
+		return "", nil, false
 	}
 	trees := []codec.Hash{head}
 	if it.TreeHex != "" {
@@ -220,12 +220,12 @@ func findBody(env IngestEnv, it wire.ObjectRef, head codec.Hash) (string, bool) 
 		if err != nil || doc == nil {
 			continue
 		}
-		if h, err := doc.ContentHash(); err == nil && h == want && len(doc.Value) == 0 {
-			// A version with a value cannot be handed over as JSON (storage.ErrDocumentValueNotSyncable).
-			return doc.JSON, true
+		if h, err := doc.ContentHash(); err == nil && h == want {
+			// The content hash covers the value: the version found is the one asked for, value and all.
+			return doc.JSON, doc.Value, true
 		}
 	}
-	return "", false
+	return "", nil, false
 }
 
 // RepairSession is a v2 connection to one peer for anti-entropy: comparing trees and fetching
@@ -328,11 +328,12 @@ func (s *RepairSession) Diff(ns string, local document.DocumentTree, treeHex str
 	return th, diff, err
 }
 
-// Fetch asks the peer for the bodies of wanted (document id to the content hash it must have),
-// looking first in tree treeHex when set. Every body returned has been verified to hash to what
-// was asked for; a body that does not is dropped, as if the peer did not have it.
-func (s *RepairSession) Fetch(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]string, error) {
-	out := map[codec.UUID]string{}
+// Fetch asks the peer for the documents of wanted (document id to the content hash it must have),
+// looking first in tree treeHex when set: each one's body and, when it has one, its value. Every
+// document returned has been verified to hash to what was asked for; one that does not is
+// dropped, as if the peer did not have it.
+func (s *RepairSession) Fetch(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]document.Document, error) {
+	out := map[codec.UUID]document.Document{}
 	ids := make([]codec.UUID, 0, len(wanted))
 	for id := range wanted {
 		ids = append(ids, id)
@@ -360,10 +361,11 @@ func (s *RepairSession) Fetch(ns string, wanted map[codec.UUID]codec.Hash, treeH
 			if !asked {
 				continue
 			}
-			if h, err := (document.Document{ID: id, JSON: d.Body}).ContentHash(); err != nil || h != want {
+			doc := document.Document{ID: id, JSON: d.Body, Value: d.Value}
+			if h, err := doc.ContentHash(); err != nil || h != want {
 				continue // not what was asked for: never accept an unverified body
 			}
-			out[id] = d.Body
+			out[id] = doc
 		}
 	}
 	return out, nil

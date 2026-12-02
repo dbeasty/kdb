@@ -3,6 +3,7 @@ package wire
 import (
 	"bytes"
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/limidus/kdb/go/kdb/codec"
@@ -27,7 +28,12 @@ func TestSnapshotPageJSONMatchesEncodingJSON(t *testing.T) {
 	}
 	var docs []SnapshotDoc
 	for i, s := range awkward {
-		docs = append(docs, SnapshotDoc{DocID: s, Body: awkward[len(awkward)-1-i]})
+		d := SnapshotDoc{DocID: s, Body: awkward[len(awkward)-1-i]}
+		if i%2 == 0 {
+			// A value: the optional "value" field, base64, only on the documents that have one.
+			d.Value = []byte{byte(i), 0, 0xff, '"', '\\'}
+		}
+		docs = append(docs, d)
 	}
 	pages = append(pages, SnapshotPageMessage{H: Header{MessageType: MsgSnapshotPage, ProtocolVersion: KdbWireProtocolVersion, CorrelationID: 7}, Namespace: "app/x", Commit: commit, Docs: docs, Next: "\u2028", Total: -1})
 	for i, p := range pages {
@@ -56,7 +62,7 @@ func TestSnapshotPageJSONMatchesEncodingJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := back.(SnapshotPageMessage); len(got.Docs) != len(docs) || got.Docs[2] != docs[2] || got.Next != pages[3].Next {
+	if got := back.(SnapshotPageMessage); len(got.Docs) != len(docs) || !reflect.DeepEqual(got.Docs[2], docs[2]) || got.Next != pages[3].Next {
 		t.Fatalf("round trip: %+v", got)
 	}
 }

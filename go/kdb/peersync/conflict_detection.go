@@ -333,7 +333,7 @@ func mergeNonConflicting(
 	for _, docID := range sortedDocIDs(storageWrites) {
 		switch o := storageWrites[docID].(type) {
 		case document.WriteOp:
-			if err := store.PutDocument(namespaceID, document.Document{ID: o.DocID, JSON: o.Patch}); err != nil {
+			if err := store.PutDocument(namespaceID, document.Document{ID: o.DocID, JSON: o.Patch, Value: o.Value}); err != nil {
 				return fail(err)
 			}
 		case document.DeleteOp:
@@ -477,7 +477,7 @@ func classifyConflictOp(localOp, remoteOp document.Op) kdberr.ConflictOperationT
 // commit-carried patch JSON (no storage lookup needed) - nil for a DeleteOp or a nil op.
 func documentFromOp(docID codec.UUID, op document.Op) *document.Document {
 	if w, ok := op.(document.WriteOp); ok {
-		return &document.Document{ID: docID, JSON: w.Patch}
+		return &document.Document{ID: docID, JSON: w.Patch, Value: w.Value}
 	}
 	return nil
 }

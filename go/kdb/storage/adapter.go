@@ -113,10 +113,11 @@ type HiddenDocumentLister interface {
 
 // ForeignTreeStore is implemented by adapters that can hold a document tree they did not build - a
 // peer's state at a commit this namespace grafts in (peersync.Graft) - resolvable by hash, with
-// its documents, without it becoming the live tree. Every body is checked against the content
-// hash the tree names, and the tree is durable when the call returns.
+// its documents, without it becoming the live tree. docs holds each document the tree names, with
+// its value when it has one; every one is checked against the content hash the tree names, and
+// the tree is durable when the call returns.
 type ForeignTreeStore interface {
-	StoreForeignTree(namespaceID string, tree document.DocumentTree, bodies map[codec.UUID]string) error
+	StoreForeignTree(namespaceID string, tree document.DocumentTree, docs map[codec.UUID]document.Document) error
 }
 
 // TreeWalker is implemented by adapters that can stream a tree's (doc id, content hash) entries
@@ -190,17 +191,19 @@ type ValueTracker interface {
 var ErrTreeBodiesUnsupported = errors.New("storage: this adapter cannot stream a tree's bodies")
 
 // ErrDocumentValueNotSyncable is returned where a document carrying a value (document.Document.Value)
-// would leave this node as JSON alone - a snapshot, a document fetch, a repair - because peer sync
-// does not carry values yet. Refusing is the point: a peer that took the JSON would hold the
-// document without its value, and its next write of it would drop the value for everyone.
-var ErrDocumentValueNotSyncable = errors.New("storage: this document has a value, which peer sync does not carry yet")
+// would leave this node as JSON alone - a snapshot, a document fetch, a repair, a projection - for
+// a peer that did not agree to take values (wire.SyncCapValues: an older build, or the Kotlin peer
+// sync). Refusing is the point: a peer that took the JSON would hold the document without its
+// value, and its next write of it would drop the value for everyone.
+var ErrDocumentValueNotSyncable = errors.New("storage: this document has a value, which the peer does not take")
 
 // TreeBodyStreamer is implemented by adapters that can hand over the bodies a tree names in
 // whatever order is cheapest for them to read - for the engine, the order of its log - rather
 // than one random read per document. fn sees each (document, body) the tree names that the
 // adapter finds that way, possibly more than once and never in any promised order; a document it
-// does not find is read the ordinary way. A body is fn's to keep: it shares no buffer that would
-// keep anything else alive. ErrTreeBodiesUnsupported when it cannot do this at all.
+// does not find is read the ordinary way. value is the version's value (nil without one). A body
+// and a value are fn's to keep: they share no buffer that would keep anything else alive.
+// ErrTreeBodiesUnsupported when it cannot do this at all.
 type TreeBodyStreamer interface {
-	StreamTreeBodies(namespaceID string, tree document.DocumentTree, fn func(docID codec.UUID, body string) error) error
+	StreamTreeBodies(namespaceID string, tree document.DocumentTree, fn func(docID codec.UUID, body string, value []byte) error) error
 }

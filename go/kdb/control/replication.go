@@ -355,7 +355,7 @@ func (s *Server) handlePlacement(w http.ResponseWriter, _ *http.Request, _ auth.
 // configured peers, and a Merkle comparison with one of them. The service's replicator implements
 // it; a process without peers answers these endpoints as having none.
 type RepairSource interface {
-	FetchBodies(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]string, error)
+	FetchBodies(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]document.Document, error)
 	Compare(name, ns string, local document.DocumentTree) (string, []document.TreeDifference, error)
 }
 

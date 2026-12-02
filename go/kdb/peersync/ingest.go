@@ -118,6 +118,11 @@ type IngestEnv struct {
 	// the move - the commits stay stored, the head stays put, and the refusal is queued as a
 	// conflict. How a single-home namespace refuses writes from a superseded home.
 	CheckCommit func(document.Commit) error
+	// ValuesOff, when set and true, says this namespace takes no document values (values are off
+	// for it on this node): a commit, snapshot, graft or squash bringing one is refused
+	// (ErrValuesOff) rather than stored where nothing records that the namespace holds values.
+	// nil takes them.
+	ValuesOff func() bool
 	// CanInstallSnapshot, when set, is asked before a snapshot changes anything - a namespace that
 	// could not make one durable refuses it up front rather than after installing it.
 	CanInstallSnapshot func() error
@@ -132,7 +137,8 @@ type IngestEnv struct {
 	// runtimes).
 	GraftRecorded func(root codec.Hash) error
 	// SquashInstalled makes a squash catch-up durable (see squash.go): root, now main's head and a
-	// shallow root, is recorded as one, changed (content hash to body) are the bodies it brought,
+	// shallow root, is recorded as one, changed (content hash to stored body - the JSON, framed
+	// with the value when there is one: document.EncodeBody) are the bodies it brought,
 	// which no log segment holds, and a checkpoint is taken through the current log position with
 	// main at root. Called inside the node's serialization. nil leaves the squash in memory, which
 	// is all a memory runtime has.
@@ -243,6 +249,9 @@ func StoreCommits(env IngestEnv, commits []document.Commit, stubs []document.Com
 			continue
 		}
 		if err := env.checkSkew(c); err != nil {
+			return stored, err
+		}
+		if err := env.checkCommitValues(c); err != nil {
 			return stored, err
 		}
 		if err := env.DAG.PutUnloggedCommit(c); err != nil {
@@ -738,7 +747,7 @@ func applyAndVerify(env IngestEnv, fromHead, toHead codec.Hash, ops []document.O
 	for _, op := range ops {
 		switch o := op.(type) {
 		case document.WriteOp:
-			if err := env.Storage.PutDocument(env.NamespaceID, document.Document{ID: o.DocID, JSON: o.Patch}); err != nil {
+			if err := env.Storage.PutDocument(env.NamespaceID, document.Document{ID: o.DocID, JSON: o.Patch, Value: o.Value}); err != nil {
 				return fail(err)
 			}
 		case document.DeleteOp:
