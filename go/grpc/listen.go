@@ -26,8 +26,10 @@ import (
 	"github.com/limidus/kdb/go/kdb/server"
 	"github.com/limidus/kdb/go/kdb/wire"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 
 	kdbwirev1 "github.com/limidus/kdb/go/grpc/gen/kdbwire/v1"
 )
@@ -172,46 +174,60 @@ func (s *wireService) Connect(stream kdbwirev1.KdbWire_ConnectServer) error {
 	go func() {
 		defer close(served)
 		// Returns once the incoming channel closes, having ended every session opened on this
-		// connection and released every document lock it held.
+		// connection and released every document lock it held - or once the core closed the
+		// connection itself (a revoked client certificate).
 		s.host.Serve(conn)
 	}()
 
-	var recvErr error
+	// The reader runs on its own goroutine so that the core can end the stream: a server-side
+	// gRPC stream ends only when this method returns, and Recv blocks until the client sends.
+	received := make(chan error, 1)
+	go func() { received <- s.receive(stream, conn) }()
+
+	select {
+	case recvErr := <-received:
+		// Closing incoming is what tells Serve the connection is over; waiting for it is what
+		// makes "the stream ended" and "this connection's sessions and locks are gone" the same
+		// event, rather than leaving cleanup racing the next stream.
+		conn.closeIncoming()
+		<-served
+		if recvErr != nil && !isStreamEnd(recvErr) {
+			return recvErr
+		}
+		return nil
+	case <-conn.closed:
+		// Serve closed the connection and returns without waiting on incoming; returning ends
+		// the stream, which ends the reader's Recv.
+		<-served
+		return status.Error(codes.PermissionDenied, "kdbgrpc: the server closed the connection: its client certificate is no longer admitted")
+	}
+}
+
+// receive is the reader loop: frames off the stream, through admission, to dispatch.
+func (s *wireService) receive(stream kdbwirev1.KdbWire_ConnectServer, conn *streamConn) error {
 	for {
 		msg, err := stream.Recv()
 		if err != nil {
-			recvErr = err
-			break
+			return err
 		}
 		frame := msg.GetPayload()
 		if len(frame) > s.maxFrame {
 			// Refused here rather than let through: a frame past the protocol's own bound is
 			// not something the dispatch path is expected to be handed.
-			recvErr = fmt.Errorf("kdbgrpc: frame of %d bytes exceeds the %d byte limit", len(frame), s.maxFrame)
-			break
+			return fmt.Errorf("kdbgrpc: frame of %d bytes exceeds the %d byte limit", len(frame), s.maxFrame)
 		}
 		// The same memory-pressure gate the socket transports apply in their frame reader. A
 		// server shedding load must refuse a gRPC client exactly as it refuses a TCP one.
 		if rejection := s.host.Admit(frame); rejection != nil {
 			if err := conn.Send(rejection); err != nil {
-				recvErr = err
-				break
+				return err
 			}
 			continue
 		}
-		conn.push(frame)
+		if !conn.push(frame) {
+			return nil
+		}
 	}
-
-	// Closing incoming is what tells Serve the connection is over; waiting for it is what makes
-	// "the stream ended" and "this connection's sessions and locks are gone" the same event,
-	// rather than leaving cleanup racing the next stream.
-	conn.closeIncoming()
-	<-served
-
-	if recvErr != nil && !isStreamEnd(recvErr) {
-		return recvErr
-	}
-	return nil
 }
 
 // streamConn adapts one gRPC bidirectional stream to server.FrameConn.
@@ -222,6 +238,10 @@ type streamConn struct {
 	// rejections are written from the reader goroutine, so the two can overlap - and a gRPC
 	// stream is not safe for concurrent SendMsg.
 	sendMu sync.Mutex
+	// closed is closed by Close: the core ended the connection, so Connect returns and nothing
+	// more is handed to dispatch.
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 // streamConnBuffer is how many frames may sit between the reader and dispatch. Small on purpose:
@@ -230,7 +250,7 @@ type streamConn struct {
 const streamConnBuffer = 16
 
 func newStreamConn(stream kdbwirev1.KdbWire_ConnectServer) *streamConn {
-	return &streamConn{stream: stream, in: make(chan []byte, streamConnBuffer)}
+	return &streamConn{stream: stream, in: make(chan []byte, streamConnBuffer), closed: make(chan struct{})}
 }
 
 func (c *streamConn) Incoming() <-chan []byte { return c.in }
@@ -257,7 +277,22 @@ func (c *streamConn) Send(frame []byte) error {
 
 // push hands one frame to dispatch, blocking while the buffer is full - which is the
 // backpressure that keeps a fast client from queueing work faster than the server retires it.
-// Only ever called from the reader goroutine, which is also the only caller of closeIncoming.
-func (c *streamConn) push(frame []byte) { c.in <- frame }
+// Only ever called from the reader goroutine. false: the connection was closed and the frame
+// dropped.
+func (c *streamConn) push(frame []byte) bool {
+	select {
+	case c.in <- frame:
+		return true
+	case <-c.closed:
+		return false
+	}
+}
+
+// Close ends the stream from the server's side; the core calls it to cut off a connection whose
+// client certificate was revoked. Idempotent.
+func (c *streamConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return nil
+}
 
 func (c *streamConn) closeIncoming() { close(c.in) }

@@ -361,6 +361,8 @@ memory budget, durability, abort watchdog) plus the exact build identity.
 | `--tls-cert` / `--tls-key` | enable TLS; every listener's scheme is upgraded `tcp://` → `tcps://` |
 | `--tls-ca` | CA bundle for verifying client certificates |
 | `--tls-client-auth` | require and verify client certificates (mTLS); needs `--tls-ca` |
+| `--cert-auth off\|principal\|require-match` | what a verified client certificate means at the handshake: `off` (credentials decide), `principal` (the certificate names the RBAC user), `require-match` (certificate and credentials must name the same user); a mapping mode needs `--rbac` and `--tls-client-auth` |
+| `--cert-map FILE` | JSON mapping client certificates (SHA-256 or SAN) to RBAC users, plus a `deny` list of fingerprints refused whatever else is presented. Reloaded without a restart on `SIGHUP` and when the file changes (checked every 2 s); a file that fails to parse is logged and the previous map stays. A connection whose certificate a reload denies, or no longer maps to its user, is closed |
 | `--rbac` | enable the user/role registry (durable under `--data-dir`, in-memory otherwise) |
 
 **Resource governance** — see [the governance model](kdb-lld-protocol.md#5-resource-governance)

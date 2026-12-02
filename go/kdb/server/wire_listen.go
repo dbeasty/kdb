@@ -182,6 +182,14 @@ type sqlWireConnHandler struct {
 	// peerCert says which client certificate the connection's TLS handshake verified, for a
 	// connection that can tell (tcps://, grpcs://); nil otherwise.
 	peerCert auth.PeerCertificateSource
+	// certID, certUser and certVersion record, for a connection whose certificate went through
+	// a CertPolicy at the handshake, which certificate it was, which user the handshake settled
+	// on, and the map version it was last checked against. When the policy's map is replaced
+	// the connection is checked again (recheckCert) and cut off if the certificate is now denied
+	// or no longer names that user. Guarded by authMu; certVersion nil means nothing to check.
+	certID      auth.CertIdentity
+	certUser    string
+	certVersion *auth.CertMapVersion
 
 	// sendMu serializes replies onto the connection.
 	sendMu sync.Mutex
@@ -234,10 +242,37 @@ func (h *sqlWireConnHandler) run(conn FrameConn) {
 	inFlight := make(chan struct{}, MaxInFlightFrames)
 	var wg sync.WaitGroup
 	defer wg.Wait()
-	for frame := range conn.Incoming() {
+	for {
+		// A replaced certificate map wakes an idle connection too: one whose certificate was
+		// just denied is closed now, not at its next request.
+		var superseded <-chan struct{}
+		if v := h.certVersionSnapshot(); v != nil {
+			superseded = v.Superseded()
+		}
+		var frame []byte
+		select {
+		case f, ok := <-conn.Incoming():
+			if !ok {
+				return
+			}
+			frame = f
+		case <-superseded:
+			if err := h.recheckCert(); err != nil {
+				h.revoke(conn, nil, err)
+				return
+			}
+			continue
+		}
 		message, err := h.codec.Decode(frame)
 		if err != nil {
 			continue
+		}
+		// And every request is checked against the map in force when it arrives, so no frame
+		// read after a reload runs on a revoked certificate. The check is a pointer compare
+		// unless the map changed.
+		if err := h.recheckCert(); err != nil {
+			h.revoke(conn, message, err)
+			return
 		}
 		if !h.isAuthenticated() {
 			// Before the handshake reply is written nothing runs concurrently: the handshake
@@ -263,6 +298,67 @@ func (h *sqlWireConnHandler) run(conn FrameConn) {
 		// rather than buffered in server memory.
 		h.replies.waitBelowLimit()
 	}
+}
+
+func (h *sqlWireConnHandler) certVersionSnapshot() *auth.CertMapVersion {
+	h.authMu.RLock()
+	defer h.authMu.RUnlock()
+	return h.certVersion
+}
+
+// recheckCert checks the connection's certificate again if the policy's map changed since it was
+// last checked: nil while it may go on.
+func (h *sqlWireConnHandler) recheckCert() error {
+	policy := h.runtime.CertPolicy
+	h.authMu.RLock()
+	v, id, user := h.certVersion, h.certID, h.certUser
+	h.authMu.RUnlock()
+	if v == nil || policy == nil || policy.Current() == v {
+		return nil
+	}
+	next, err := policy.Recheck(id, user)
+	if err != nil {
+		return err
+	}
+	h.authMu.Lock()
+	if h.certVersion == v {
+		h.certVersion = next
+	}
+	h.authMu.Unlock()
+	return nil
+}
+
+// revoke ends a connection whose certificate a reloaded --cert-map no longer admits: message,
+// the request that found it out (nil when the reload itself did), is answered UNAUTHORIZED, then
+// the connection is closed. Frames already dispatched before the reload finish; nothing read
+// after it runs.
+func (h *sqlWireConnHandler) revoke(conn FrameConn, message wire.Message, cause error) {
+	slog.Warn("kdb: closing connection: its client certificate is no longer admitted by --cert-map",
+		"user", h.certUserSnapshot(), "err", cause)
+	if message != nil {
+		h.dispatchAndSendReply(conn, requestErrorReply(message, "unauthorized: "+cause.Error(), wire.ErrorCodeUnauthorized))
+	}
+	if c, ok := conn.(interface{ Close() error }); ok {
+		_ = c.Close()
+	}
+}
+
+func (h *sqlWireConnHandler) certUserSnapshot() string {
+	h.authMu.RLock()
+	defer h.authMu.RUnlock()
+	return h.certUser
+}
+
+// dispatchAndSendReply writes an already-built reply under sendMu.
+func (h *sqlWireConnHandler) dispatchAndSendReply(conn FrameConn, reply wire.Message) {
+	frame, release, ok := encodeReplyOrError(h.replyCodec(), conn, reply)
+	if !ok {
+		return
+	}
+	h.sendMu.Lock()
+	_ = conn.Send(frame)
+	h.sendMu.Unlock()
+	release()
 }
 
 // dispatchAndSend dispatches one decoded frame and writes its reply under sendMu.
@@ -480,7 +576,11 @@ func (h *sqlWireConnHandler) dispatchRecovering(message wire.Message) (reply wir
 // correlation id so the client can match it to the call it is waiting on - without that, the
 // reply is indistinguishable from an unrelated frame and the caller still hangs.
 func internalErrorReply(message wire.Message) wire.Message {
-	const msg = "internal server error"
+	return requestErrorReply(message, "internal server error", wire.ErrorCodeInternal)
+}
+
+// requestErrorReply answers message with error msg in the reply type its client waits for.
+func requestErrorReply(message wire.Message, msg string, errCode wire.ErrorCode) wire.Message {
 	correlationID := message.Header().CorrelationID
 	if m, ok := message.(wire.TxCommitMultiMessage); ok {
 		// Its client waits for TX_COMMIT_MULTI_RESULT specifically; a SQL_RESULT would arrive as
@@ -502,7 +602,7 @@ func internalErrorReply(message wire.Message) wire.Message {
 		namespace = m.Namespace
 	}
 	errMsg := msg
-	code := wire.ErrorCodeInternal
+	code := errCode
 	return wire.SqlResultMessage{
 		H:         header(correlationID, wire.MsgSqlResult),
 		Namespace: namespace,
@@ -568,6 +668,12 @@ func (h *sqlWireConnHandler) handleHandshake(msg wire.HandshakeMessage) wire.Mes
 	if h.peerCert != nil {
 		cert = h.peerCert.PeerCertificate()
 	}
+	// The map version is taken before authenticating: if a reload lands during the handshake,
+	// the connection's first request finds the version stale and is checked again.
+	var certVersion *auth.CertMapVersion
+	if h.runtime.CertPolicy != nil && cert != nil {
+		certVersion = h.runtime.CertPolicy.Current()
+	}
 	principal, err := auth.AuthenticateWithCert(context.Background(), h.runtime.AuthEngine.Authenticator(), h.runtime.CertPolicy, cert, creds)
 	if err != nil {
 		reason := err.Error()
@@ -604,6 +710,9 @@ func (h *sqlWireConnHandler) handleHandshake(msg wire.HandshakeMessage) wire.Mes
 	h.authMu.Lock()
 	h.principal = principal
 	h.authenticated = true
+	if certVersion != nil {
+		h.certID, h.certUser, h.certVersion = auth.CertIdentityOf(cert), principal.ID, certVersion
+	}
 	h.authMu.Unlock()
 	return ack
 }
