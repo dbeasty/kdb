@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // Client certificate to principal (passwordjar item 4, reduced scope - see
@@ -98,13 +100,48 @@ func VerifiedLeaf(chains [][]*x509.Certificate) *x509.Certificate {
 	return chains[0][0]
 }
 
-// CertPolicy maps verified client certificates to RBAC users and refuses denied ones.
+// CertPolicy maps verified client certificates to RBAC users and refuses denied ones. Its mode
+// is fixed; its map can be replaced while the server runs (Replace, ReloadFile, WatchCertMap), and
+// every holder of the same *CertPolicy sees the new map at once. A connection that authenticated
+// under an older map is re-checked against the new one (Recheck), so denying a certificate cuts
+// off the connections that already hold it.
 type CertPolicy struct {
-	Mode          CertAuthMode
+	Mode CertAuthMode
+	// current is never nil once the policy is built: a reload that fails leaves it as it was.
+	current atomic.Pointer[CertMapVersion]
+	// swapMu serializes replacements, so each superseded version is closed exactly once.
+	swapMu sync.Mutex
+}
+
+// CertMapVersion is one immutable version of a policy's map.
+type CertMapVersion struct {
 	byFingerprint map[string]string
 	bySAN         map[string]string
 	deny          map[string]bool
+	// superseded is closed when a newer version replaces this one.
+	superseded chan struct{}
 }
+
+// Superseded is closed once a newer map has replaced v: a connection that checked its certificate
+// against v must check it again.
+func (v *CertMapVersion) Superseded() <-chan struct{} { return v.superseded }
+
+func (v *CertMapVersion) denied(id CertIdentity) bool { return v.deny[id.SHA256] }
+
+func (v *CertMapVersion) userFor(id CertIdentity) (string, bool) {
+	if u, ok := v.byFingerprint[id.SHA256]; ok {
+		return u, true
+	}
+	for _, san := range id.SANs {
+		if u, ok := v.bySAN[san]; ok {
+			return u, true
+		}
+	}
+	return "", false
+}
+
+// Current is the map in force now.
+func (p *CertPolicy) Current() *CertMapVersion { return p.current.Load() }
 
 // certMapFile is --cert-map's JSON:
 //
@@ -121,7 +158,8 @@ type certMapFile struct {
 
 // NewCertPolicy builds a policy from its parts; fingerprints may carry colons and either case.
 func NewCertPolicy(mode CertAuthMode, byFingerprint, bySAN map[string]string, deny []string) (*CertPolicy, error) {
-	p := &CertPolicy{Mode: mode, byFingerprint: map[string]string{}, bySAN: map[string]string{}, deny: map[string]bool{}}
+	v := &CertMapVersion{byFingerprint: map[string]string{}, bySAN: map[string]string{}, deny: map[string]bool{},
+		superseded: make(chan struct{})}
 	for fp, user := range byFingerprint {
 		n, err := normalizeFingerprint(fp)
 		if err != nil {
@@ -130,21 +168,23 @@ func NewCertPolicy(mode CertAuthMode, byFingerprint, bySAN map[string]string, de
 		if user == "" {
 			return nil, fmt.Errorf("certificate %s maps to no user", fp)
 		}
-		p.byFingerprint[n] = user
+		v.byFingerprint[n] = user
 	}
 	for san, user := range bySAN {
 		if san == "" || user == "" {
 			return nil, fmt.Errorf("certificate SAN mapping %q -> %q is incomplete", san, user)
 		}
-		p.bySAN[san] = user
+		v.bySAN[san] = user
 	}
 	for _, fp := range deny {
 		n, err := normalizeFingerprint(fp)
 		if err != nil {
 			return nil, err
 		}
-		p.deny[n] = true
+		v.deny[n] = true
 	}
+	p := &CertPolicy{Mode: mode}
+	p.current.Store(v)
 	return p, nil
 }
 
@@ -177,7 +217,7 @@ func LoadCertPolicy(mode CertAuthMode, path string) (*CertPolicy, error) {
 	if err != nil {
 		return nil, fmt.Errorf("--cert-map %s: %w", path, err)
 	}
-	if mode != CertAuthOff && len(p.byFingerprint)+len(p.bySAN) == 0 {
+	if v := p.Current(); mode != CertAuthOff && len(v.byFingerprint)+len(v.bySAN) == 0 {
 		return nil, fmt.Errorf("--cert-auth %s maps certificates to users, but --cert-map names none", mode)
 	}
 	return p, nil
@@ -193,7 +233,7 @@ func normalizeFingerprint(fp string) (string, error) {
 
 // Denied reports whether id is on the deny-list.
 func (p *CertPolicy) Denied(id CertIdentity) bool {
-	return p != nil && p.deny[id.SHA256]
+	return p != nil && p.Current().denied(id)
 }
 
 // UserFor is the RBAC user id names: by fingerprint first, then by its SANs in order.
@@ -201,15 +241,102 @@ func (p *CertPolicy) UserFor(id CertIdentity) (string, bool) {
 	if p == nil {
 		return "", false
 	}
-	if u, ok := p.byFingerprint[id.SHA256]; ok {
-		return u, true
+	return p.Current().userFor(id)
+}
+
+// CertMapChange summarizes a replacement for the log: counts only, never the fingerprints
+// themselves, so a reload does not copy the deny-list into every log line.
+type CertMapChange struct {
+	Principals, Denied     int
+	DenyAdded, DenyRemoved int
+	PrincipalsChanged      int
+}
+
+func (c CertMapChange) String() string {
+	return fmt.Sprintf("%d principals (%d changed), %d denied (+%d -%d)",
+		c.Principals, c.PrincipalsChanged, c.Denied, c.DenyAdded, c.DenyRemoved)
+}
+
+// Replace puts next's map in force, keeping p's mode, and closes the old version's Superseded so
+// connections re-check their certificates. next must have been built for p's mode.
+func (p *CertPolicy) Replace(next *CertPolicy) (CertMapChange, error) {
+	if next.Mode != p.Mode {
+		return CertMapChange{}, fmt.Errorf("certificate map built for --cert-auth %s, policy is %s", next.Mode, p.Mode)
 	}
-	for _, san := range id.SANs {
-		if u, ok := p.bySAN[san]; ok {
-			return u, true
+	v := next.Current()
+	p.swapMu.Lock()
+	defer p.swapMu.Unlock()
+	old := p.current.Swap(v)
+	if old != nil && old != v {
+		close(old.superseded)
+	}
+	return diffCertMaps(old, v), nil
+}
+
+// ReloadFile reads path again and, if it is valid for p's mode, puts it in force. An invalid file
+// changes nothing: the map in force stays, never an empty one.
+func (p *CertPolicy) ReloadFile(path string) (CertMapChange, error) {
+	if path == "" {
+		return CertMapChange{}, fmt.Errorf("--cert-map: no file to reload")
+	}
+	next, err := LoadCertPolicy(p.Mode, path)
+	if err != nil {
+		return CertMapChange{}, err
+	}
+	return p.Replace(next)
+}
+
+func diffCertMaps(old, v *CertMapVersion) CertMapChange {
+	c := CertMapChange{Principals: len(v.byFingerprint) + len(v.bySAN), Denied: len(v.deny)}
+	if old == nil {
+		return c
+	}
+	for fp := range v.deny {
+		if !old.deny[fp] {
+			c.DenyAdded++
 		}
 	}
-	return "", false
+	for fp := range old.deny {
+		if !v.deny[fp] {
+			c.DenyRemoved++
+		}
+	}
+	c.PrincipalsChanged = changedEntries(old.byFingerprint, v.byFingerprint) + changedEntries(old.bySAN, v.bySAN)
+	return c
+}
+
+// changedEntries counts keys added, removed or mapped to a different user.
+func changedEntries(old, cur map[string]string) int {
+	n := 0
+	for k, u := range cur {
+		if ou, ok := old[k]; !ok || ou != u {
+			n++
+		}
+	}
+	for k := range old {
+		if _, ok := cur[k]; !ok {
+			n++
+		}
+	}
+	return n
+}
+
+// Recheck is the live-connection half of revocation: whether a connection that authenticated with
+// certificate id as user may go on under the map now in force. It refuses a certificate that is
+// now denied and, when the certificate named the principal (mode principal or require-match), one
+// that no longer maps to that same user. The version it checked against is returned, so the
+// caller can wait on its Superseded for the next change.
+func (p *CertPolicy) Recheck(id CertIdentity, user string) (*CertMapVersion, error) {
+	v := p.Current()
+	if v.denied(id) {
+		return v, fmt.Errorf("client certificate %s is denied", id.SHA256)
+	}
+	if p.Mode != CertAuthOff {
+		if u, ok := v.userFor(id); !ok || u != user {
+			return v, fmt.Errorf("client certificate %s no longer maps to user %s", id.SHA256, user)
+		}
+	}
+	return v, nil
 }
 
 // PrincipalLookup is implemented by authenticators that can produce a user's principal without a
@@ -243,9 +370,13 @@ func (c Credentials) HasCredentials() bool {
 // list first, then the mode. cert is the verified client certificate, nil for none.
 func AuthenticateWithCert(ctx context.Context, a Authenticator, p *CertPolicy, cert *x509.Certificate, creds Credentials) (Principal, error) {
 	var id CertIdentity
+	var v *CertMapVersion
+	if p != nil {
+		v = p.Current() // one version for the whole decision, even if a reload lands meanwhile
+	}
 	if cert != nil {
 		id = CertIdentityOf(cert)
-		if p.Denied(id) {
+		if v != nil && v.denied(id) {
 			return Principal{}, fmt.Errorf("client certificate %s is denied", id.SHA256)
 		}
 	}
@@ -255,7 +386,7 @@ func AuthenticateWithCert(ctx context.Context, a Authenticator, p *CertPolicy, c
 	if cert == nil {
 		return Principal{}, fmt.Errorf("a client certificate is required (--cert-auth %s)", p.Mode)
 	}
-	user, ok := p.UserFor(id)
+	user, ok := v.userFor(id)
 	if !ok {
 		return Principal{}, fmt.Errorf("client certificate %s is not mapped to a user", id.SHA256)
 	}

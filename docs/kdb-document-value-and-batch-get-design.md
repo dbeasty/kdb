@@ -304,8 +304,8 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
   - The gRPC side reads it from the stream's peer.
 - **Configuration.** `--cert-map FILE` holds
   `{"principals":[{"sha256":"<hex>","user":"u"} | {"san":"<name>","user":"u"}],"deny":["<hex>"]}`.
-  The file is read at start, so a change needs a restart. Fingerprints are the SHA-256 of the
-  certificate's DER, with or without colons.
+  Fingerprints are the SHA-256 of the certificate's DER, with or without colons. The file is
+  reloaded while the service runs; see "Reloading and revocation" below.
 - **Modes** (`--cert-auth`):
   - `off` (the default): credentials decide, as before. The deny-list still applies.
   - `principal`: the certificate names the user, and no token is needed. A token that's also sent
@@ -323,8 +323,28 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
 - **Per device.** Each passwordjar device has its own certificate, signed by passwordjar's CA
   (`--tls-ca`). `--cert-map` maps each one, by fingerprint or SAN, to that device's RBAC user.
   Revoking a lost device means adding its fingerprint to `deny`.
-- **Revocation needs a restart.** The map is read at start, so a deny takes effect when the
-  service restarts. Reloading it without a restart is a possible follow-up.
+- **Reloading and revocation.** `kdb-service` reloads `--cert-map` on `SIGHUP` and when the
+  file's modification time or size changes (polled every 2 s, `auth.WatchCertMap`), so a deny
+  takes effect within seconds, without a restart.
+  - The new map replaces the old one atomically (`atomic.Pointer`). Every namespace runtime shares
+    the one `auth.CertPolicy`, so they all switch together.
+  - A file that can't be read or parsed, or that would leave `principal`/`require-match` with no
+    principals, is logged and ignored. The old map stays in force: a bad edit never fails open
+    and never empties the map.
+  - The log line gives counts (principals, denied, added and removed), never the fingerprints.
+  - **Connections already open are checked again.** A connection remembers which certificate
+    it authenticated with and which map version checked it. When the map is replaced, the
+    connection is checked against the new one, both when the reload happens (even if the
+    connection is idle) and before each request it reads afterwards. It is cut off if its
+    certificate is now denied or, under `principal`/`require-match`, no longer maps to the same
+    user. A request that finds this out is answered `UNAUTHORIZED`, and then the connection is
+    closed: on `tcps://` the socket is closed; on `grpcs://` the stream ends with
+    `PermissionDenied`. Requests already running when the reload landed are allowed to finish.
+    Nothing read after the reload runs on the revoked certificate.
+  - Tests: `go/kdb/auth/cert_test.go` (reload, bad files, watcher),
+    `go/kdb/client/cert_auth_test.go` (`tcps://`: a new principal starts working, a bad file
+    changes nothing, a deny closes an idle connection, refuses a busy one's next request and
+    refuses new ones), and `go/grpc/cert_revoke_test.go` (`grpcs://`: the stream ends).
 - **Out of scope:**
   - KDB as a certificate authority: devices get their certificates from passwordjar;
   - device-bound tokens (DPoP);

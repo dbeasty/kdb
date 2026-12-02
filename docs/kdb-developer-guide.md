@@ -1619,6 +1619,8 @@ Settings carry a mutability: *restart*, *live* (changeable through the control p
 | `--tls-cert` `--tls-key` | `KDB_TLS_CERT` `KDB_TLS_KEY` | `tls.certFile` `tls.keyFile` | - | new conns | TLS on SQL/peer/stream (schemes upgrade to `tcps://`) |
 | `--tls-ca` | `KDB_TLS_CA` | `tls.caFile` | - | new conns | CA for client certs |
 | `--tls-client-auth` | `KDB_TLS_CLIENT_AUTH` | `tls.clientAuth` | off | new conns | require client certs (needs `--tls-ca`) |
+| `--cert-auth` | - | - | `off` | restart | `off`, `principal` or `require-match`: whether a verified client cert names the RBAC user (mapping modes need `--rbac`, `--tls-client-auth`) |
+| `--cert-map` | - | - | - | live | client cert -> user map and `deny` list; reloaded on `SIGHUP` and on file change (2 s poll), an invalid file keeps the old map, and connections on a newly denied cert are closed |
 | `--durability` | `KDB_DURABILITY` | `durability` | `sync` | restart | `sync`, `async`, `memory` |
 | `--async-sync-interval-ms` | `KDB_ASYNC_SYNC_INTERVAL_MS` | `asyncSyncIntervalMs` | 5 | restart | background flush under `async` |
 | `--compression` | `KDB_COMPRESSION` | `compression` | `zstd` | restart | `zstd` or `none` for new frames (recorded per frame) |

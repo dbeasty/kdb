@@ -1,7 +1,12 @@
 package service
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/limidus/kdb/go/kdb/auth"
 )
@@ -26,4 +31,40 @@ func certPolicyFromFlags(mode, mapFile string, rbac, clientAuth bool) (*auth.Cer
 		return nil, fmt.Errorf("--cert-auth/--cert-map need --tls-client-auth, so that every client presents a certificate the server verified")
 	}
 	return auth.LoadCertPolicy(m, mapFile)
+}
+
+// watchCertMap keeps policy in step with --cert-map while the service runs: SIGHUP re-reads it,
+// and so does a change to the file's modification time or size. Without a file there is nothing
+// to watch, and SIGHUP keeps its default meaning. The returned function stops watching.
+func watchCertMap(policy *auth.CertPolicy, mapFile string) (stop func()) {
+	if policy == nil || mapFile == "" {
+		return func() {}
+	}
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	reload := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-hup:
+				select {
+				case reload <- struct{}{}:
+				default: // a reload is already pending
+				}
+			}
+		}
+	}()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		auth.WatchCertMap(ctx, policy, mapFile, auth.CertMapPollInterval, reload, slog.Default())
+	}()
+	return func() {
+		signal.Stop(hup)
+		cancel()
+		<-done
+	}
 }
