@@ -120,6 +120,18 @@ internal class GoHost private constructor(private val proc: Process, private val
 
     fun put(ns: String, id: String, json: String): String = cmd("put", "ns" to ns, "id" to id, "json" to json).s("head")
 
+    /** Puts [json] under [id] with [value] as its value (null clears it); returns the new head. */
+    fun putValue(ns: String, id: String, json: String, value: ByteArray?): String =
+        if (value == null) {
+            cmd("put", "ns" to ns, "id" to id, "json" to json, "clearValue" to true).s("head")
+        } else {
+            cmd("put", "ns" to ns, "id" to id, "json" to json, "value" to java.util.Base64.getEncoder().encodeToString(value)).s("head")
+        }
+
+    /** The values of the host's documents that have one, by id. */
+    fun values(ns: String): Map<String, List<Byte>> =
+        cmd("docs", "ns" to ns)["values"]!!.obj.mapValues { java.util.Base64.getDecoder().decode(it.value.jsonPrimitive.content).toList() }
+
     fun head(ns: String): Pair<String, String> = cmd("head", "ns" to ns).let { it.s("head") to it.s("tree") }
 
     fun docs(ns: String): Map<String, String> =
@@ -149,6 +161,10 @@ internal class GoHost private constructor(private val proc: Process, private val
 }
 
 internal suspend fun docsOf(r: Replica, ns: String): Map<String, String> = r.scan(ns).associate { it.id to it.json }
+
+/** The values of the replica's documents that have one, by id. */
+internal suspend fun valuesOf(r: Replica, ns: String): Map<String, List<Byte>> =
+    r.scan(ns).mapNotNull { d -> d.value?.takeIf { it.isNotEmpty() }?.let { d.id to it.toList() } }.toMap()
 
 /** Polls [ok] every 50 ms for up to [timeoutMs]. */
 internal suspend fun until(what: String, timeoutMs: Long = 10_000, ok: suspend () -> Boolean) {

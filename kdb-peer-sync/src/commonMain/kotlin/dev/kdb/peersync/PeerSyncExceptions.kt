@@ -22,13 +22,27 @@ public class RemotePeerException(
 public class BlobIntegrityException(message: String) : PeerSyncException(message)
 
 /**
- * A document with a value (KdbDocument.value) that would leave this node as JSON alone: this peer
- * sync does not carry values (Go's "values" capability, which it never offers), so it refuses the
- * page rather than drop the value. Go's storage.ErrDocumentValueNotSyncable; answered UNSUPPORTED.
+ * A document with a value (KdbDocument.value) that would leave this node as JSON alone: the peer
+ * did not agree the values capability ([SyncV2.CAP_VALUES]: an older build), so the page is refused
+ * rather than sent without the value. Go's storage.ErrDocumentValueNotSyncable; answered UNSUPPORTED.
  */
 public class DocumentValueNotSyncableException(
     public val docId: String,
 ) : PeerSyncException("peer sync: document $docId has a value, which the peer does not take")
+
+/**
+ * A document value arriving - in a snapshot page or a commit - for a namespace that takes none on
+ * this node (Go's peersync.ErrValuesOff): it would be held where nothing records that the namespace
+ * holds values. Turn values on for the namespace (--document-value-max-kb) to replicate it.
+ */
+public class DocumentValuesOffException(
+    public val namespaceId: String,
+    public val docId: String,
+    commitHex: String? = null,
+) : PeerSyncException(
+        "peer sync: $namespaceId: " + (if (commitHex != null) "commit $commitHex writes a value to document $docId" else "document $docId") +
+            ": this namespace takes no document values on this node",
+    )
 
 /** The peer's build cannot decode commits carrying attachments (it did not advertise
  * [SyncV2.CAP_ATTACHMENTS]); Go's AttachmentsUnsupportedError. */

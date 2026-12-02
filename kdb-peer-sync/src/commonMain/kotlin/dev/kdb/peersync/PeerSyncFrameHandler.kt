@@ -34,7 +34,10 @@ internal class PeerSyncFrameHandler(
             val session =
                 v2 ?: SyncV2HostSession(
                     wire,
-                    PeerSyncNamespace(cfg.namespaceId, dag, storage, cfg.blobs, cfg.materializeCommit, cfg.conflictPolicy, cfg.snapshots),
+                    PeerSyncNamespace(
+                        cfg.namespaceId, dag, storage, cfg.blobs, cfg.materializeCommit, cfg.conflictPolicy, cfg.snapshots,
+                        cfg.documentValuesOn,
+                    ),
                     cfg.nodeId,
                     auth,
                     connectionContext,
@@ -116,6 +119,8 @@ internal class PeerSyncFrameHandler(
     private suspend fun handleCommitPush(msg: WireMessage.CommitPush): ByteArray {
         requireNamespace(msg.namespace)
         authorizePeerSync()
+        // A value pushed into a namespace that takes none here is refused before anything is stored.
+        checkCommitValues(cfg.namespaceId, cfg.documentValuesOn, msg.commits)
         // putCommit always stores, regardless of what happens to "main" below (component 39
         // spec §5: history must never be lost, only the branch-pointer decision is gated).
         // Under the divergence lock: materializing stages into the same storage a concurrent

@@ -315,6 +315,9 @@ internal object CliCommands {
                     // A fresh namespace whose peer cannot send its history (a shallow root, a
                     // retention floor) bootstraps from the peer's state, durably.
                     snapshots = session.runtime.embedded.peerSnapshots(session.namespaceId),
+                    // Values arrive only into a namespace that takes them (--document-value-max-kb,
+                    // or a marker that records it): otherwise the pull is refused, not dropped.
+                    documentValuesOn = { session.runtime.embedded.documentValuesOn },
                 ),
             )
         val result = peerSession.syncBidirectional()

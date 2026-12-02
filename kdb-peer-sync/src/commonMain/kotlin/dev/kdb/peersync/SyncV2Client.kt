@@ -169,6 +169,8 @@ internal class V2PeerSession(
             val reply = conn.requestSync(SyncV2Message.FetchRequest(conn.next(), ns.namespaceId, listOf(want), haves, pageBytes))
             val page = reply as? SyncV2Message.PackPage ?: throw PeerSyncException("peer sync: expected PACK_PAGE, got $reply")
             if (page.stubs.isNotEmpty()) throw PeerSyncException("peer sync: the peer sent archived-commit stubs, which this node cannot store")
+            // A value for a namespace that takes none here is refused before anything is stored.
+            checkCommitValues(ns, page.commits)
             // The blobs the page attaches come first: no stored commit names bytes this node lacks.
             if (attachments) fetchBlobs(conn, ns.blobs!!, ns.namespaceId, page.commits)
             stored += storeCommits(ns.dag, page.commits)
@@ -263,7 +265,12 @@ internal class V2PeerSession(
                 throw PeerSyncException("peer sync: snapshot pages of ${page.commit.hash.toHex()}, asked for $at")
             }
             root = page.commit
-            for (d in page.docs) docs += KdbDocument(KdbUuid.fromString(d.docId), d.body)
+            for (d in page.docs) {
+                // The value is part of the document: the install checks every document, value and
+                // all, against the root's tree, and refuses it here if the namespace takes none.
+                checkValueIn(ns, d.docId, d.value)
+                docs += KdbDocument(KdbUuid.fromString(d.docId), d.body, d.value)
+            }
             if (page.done) {
                 tables = page.attachmentTables
                 break
