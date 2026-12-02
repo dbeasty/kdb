@@ -39,6 +39,11 @@ const (
 	SyncCapFilter   = "filter"
 	// SyncCapWriteBack: the host accepts PROJECT_WRITE, a projection's local writes sent back.
 	SyncCapWriteBack = "writeback"
+	// SyncCapValues: the node sends and takes document values (document.Document.Value) in
+	// SNAPSHOT_PAGE, GRAFT_PUSH, OBJECT_FETCH_RESULT, DOC_FETCH_RESULT and PROJECT_PAGE documents
+	// (the optional "value" field). Without it, a host refuses a document with a value
+	// (storage.ErrDocumentValueNotSyncable) and never drops it.
+	SyncCapValues = "values"
 )
 
 // RefKind distinguishes the two kinds of ref a namespace has.
@@ -538,6 +543,11 @@ func (m SnapshotFetchMessage) Header() Header { return m.H }
 type SnapshotDoc struct {
 	DocID string
 	Body  string
+	// Value is the document's value (document.Document.Value), when it has one. It travels only
+	// to a peer that agreed SyncCapValues: a host refuses a page holding one to any other peer
+	// (storage.ErrDocumentValueNotSyncable) rather than send it a body it would store without
+	// its value.
+	Value []byte
 }
 
 // SnapshotPageMessage answers SNAPSHOT_FETCH (SNAPSHOT_PAGE 0x2F).
@@ -571,6 +581,9 @@ type snapshotFetchDto struct {
 type snapshotDocDto struct {
 	DocID string `json:"id"`
 	Body  string `json:"body"`
+	// Value is base64, like the envelope's other byte fields (commitPayload, attachmentTables),
+	// and absent for a document without one, so a page without values is unchanged.
+	Value []byte `json:"value,omitempty"`
 }
 
 type snapshotPageDto struct {
@@ -596,7 +609,7 @@ func encodeSnapshotV2Message(msg Message) (payloadEnvelope, bool, error) {
 		}
 		docs := make([]snapshotDocDto, len(m.Docs))
 		for i, d := range m.Docs {
-			docs[i] = snapshotDocDto{DocID: d.DocID, Body: d.Body}
+			docs[i] = snapshotDocDto(d)
 		}
 		return payloadEnvelope{Kind: "snapshotPage", SnapshotPage: &snapshotPageDto{
 			Namespace: m.Namespace, CommitPayload: payload, Docs: docs, Next: m.Next, Done: m.Done, Total: m.Total,
@@ -628,7 +641,7 @@ func decodeSnapshotV2Message(header Header, env payloadEnvelope) (Message, bool,
 		}
 		docs := make([]SnapshotDoc, len(d.Docs))
 		for i, x := range d.Docs {
-			docs[i] = SnapshotDoc{DocID: x.DocID, Body: x.Body}
+			docs[i] = SnapshotDoc(x)
 		}
 		return SnapshotPageMessage{H: header, Namespace: d.Namespace, Commit: commits[0], Docs: docs, Next: d.Next, Done: d.Done, Total: d.Total,
 			AttachmentTables: d.AttachTables}, true, nil
@@ -809,7 +822,7 @@ func encodeProjectionMessage(msg Message) (payloadEnvelope, bool, error) {
 	case ProjectPageMessage:
 		writes := make([]snapshotDocDto, len(m.Writes))
 		for i, d := range m.Writes {
-			writes[i] = snapshotDocDto{DocID: d.DocID, Body: d.Body}
+			writes[i] = snapshotDocDto(d)
 		}
 		return payloadEnvelope{Kind: "projectPage", ProjectPage: &projectPageDto{
 			Namespace: m.Namespace, AtHex: m.AtHex, Reset: m.Reset, Writes: writes, Deletes: m.Deletes, Next: m.Next, Done: m.Done,
@@ -849,7 +862,7 @@ func decodeProjectionMessage(header Header, env payloadEnvelope) (Message, bool,
 		}
 		writes := make([]SnapshotDoc, len(d.Writes))
 		for i, x := range d.Writes {
-			writes[i] = SnapshotDoc{DocID: x.DocID, Body: x.Body}
+			writes[i] = SnapshotDoc(x)
 		}
 		return ProjectPageMessage{H: header, Namespace: d.Namespace, AtHex: d.AtHex, Reset: d.Reset, Writes: writes, Deletes: d.Deletes, Next: d.Next, Done: d.Done,
 			Attachments: d.Attach}, true, nil

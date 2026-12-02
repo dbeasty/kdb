@@ -77,7 +77,7 @@ func Main() {
 	var peerOpen bool
 	var certAuth, certMap string
 	fs.StringVar(&certAuth, "cert-auth", "off", "what a verified client certificate means at the handshake (needs --rbac and --tls-client-auth): off (credentials decide), principal (the certificate names the user; a token, if sent, must name the same one), require-match (a mapped certificate and credentials naming the same user)")
-	fs.StringVar(&certMap, "cert-map", "", "JSON file mapping client certificates to RBAC users and denying others: {\"principals\":[{\"sha256\":\"<hex>\",\"user\":\"u\"},{\"san\":\"name\",\"user\":\"u\"}],\"deny\":[\"<hex>\"]}. A denied certificate is refused whatever else is presented. Read at start")
+	fs.StringVar(&certMap, "cert-map", "", "JSON file mapping client certificates to RBAC users and denying others: {\"principals\":[{\"sha256\":\"<hex>\",\"user\":\"u\"},{\"san\":\"name\",\"user\":\"u\"}],\"deny\":[\"<hex>\"]}. A denied certificate is refused whatever else is presented. Reloaded on SIGHUP and when the file changes (polled every 2s); a reload that fails to parse is logged and the previous map stays. A connection whose certificate a reload denies, or no longer maps to its user, is closed")
 	fs.BoolVar(&peerOpen, "peer-open", false, "serve --peer-addr/--peer-http on a non-loopback address without --rbac. Without --rbac any caller can pull and push every commit, so by default peer sync refuses to start anywhere but loopback")
 	fs.BoolVar(&controlOpen, "control-open", false, "serve --control-addr on a non-loopback address without --rbac. Without --rbac the control plane cannot tell one caller from another, so by default it refuses to start anywhere but loopback")
 	var expireNamespaces string
@@ -415,6 +415,8 @@ func Main() {
 	}
 
 	srv.CertPolicy = certPolicy
+	stopCertMapWatch := watchCertMap(certPolicy, certMap)
+	defer stopCertMapWatch()
 	rbacStatus := "disabled"
 	if rbac {
 		if dataDir != "" {
@@ -1214,7 +1216,7 @@ func (l lazyReplication) SyncNow(name string) (peersync.V2Result, error) {
 	return peersync.V2Result{}, fmt.Errorf("no replication peers are configured")
 }
 
-func (l lazyReplication) FetchBodies(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]string, error) {
+func (l lazyReplication) FetchBodies(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]document.Document, error) {
 	if r := l.node.Replicator(); r != nil {
 		return r.FetchBodies(ns, wanted, treeHex)
 	}

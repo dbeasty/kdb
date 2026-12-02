@@ -55,10 +55,10 @@ func (s *KdbServerRuntime) ReadDocumentBatch(namespaceID string, ids []codec.UUI
 			if resolved {
 				if found {
 					out[i] = BatchDocument{Present: true, ContentHash: h}
-				} else if body, present, err := s.readThroughBody(id); err != nil {
+				} else if doc, present, err := s.readThroughDoc(id); err != nil {
 					return nil, "", err
 				} else if present {
-					out[i] = batchEntry(document.Document{ID: id, JSON: body}, true)
+					out[i] = batchEntry(doc, true)
 				}
 				continue
 			}
@@ -72,11 +72,9 @@ func (s *KdbServerRuntime) ReadDocumentBatch(namespaceID string, ids []codec.UUI
 		if doc != nil {
 			found, present = *doc, !s.isExpiredAtHead(doc.JSON)
 		} else {
-			var body string
-			if body, present, err = s.readThroughBody(id); err != nil {
+			if found, present, err = s.readThroughDoc(id); err != nil {
 				return nil, "", err
 			}
-			found = document.Document{ID: id, JSON: body}
 		}
 		if !present {
 			continue
@@ -103,16 +101,17 @@ func batchEntry(d document.Document, hashOnly bool) BatchDocument {
 	return e
 }
 
-// readThroughBody is ReadDocument's read-through fallback for one id the projection does not hold.
-func (s *KdbServerRuntime) readThroughBody(id codec.UUID) (string, bool, error) {
+// readThroughDoc is ReadDocument's read-through fallback for one id the projection does not hold:
+// the source's document, value included.
+func (s *KdbServerRuntime) readThroughDoc(id codec.UUID) (document.Document, bool, error) {
 	if s.ReadThrough == nil {
-		return "", false, nil
+		return document.Document{}, false, nil
 	}
 	at, err := s.ProjectionTarget().LastSource()
 	if err != nil || at == "" {
-		return "", false, err
+		return document.Document{}, false, err
 	}
-	return s.ReadThrough.Get(id, at)
+	return s.ReadThrough.GetFull(id, at)
 }
 
 // handleDocumentGetBatch serves DOCUMENT_GET_BATCH: handleDocumentGet for up to

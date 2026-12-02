@@ -1,6 +1,7 @@
 package peersync
 
 import (
+	"bytes"
 	"fmt"
 	"sort"
 
@@ -39,8 +40,26 @@ import (
 // docVal is a document's state at a commit: its body, or nil when absent, and the commit whose
 // write produced it (zero when the document has never been written on that history).
 type docVal struct {
-	body   *string
+	body *string
+	// value is the document's value (document.Document.Value) beside its body; nil without one.
+	// Two states are the same only when both agree (sameDoc).
+	value  []byte
 	writer codec.Hash
+}
+
+// opValue is the value a stored write leaves (nil for a delete or a write without one).
+func opValue(op document.Op) []byte {
+	if w, ok := op.(document.WriteOp); ok && len(w.Value) > 0 {
+		return w.Value
+	}
+	return nil
+}
+
+// sameDoc reports whether two states are one: the same body and the same value. A change to the
+// value alone is a change like any other - it diverges two sides, and it is what an origin is
+// traced back to.
+func sameDoc(a, b docVal) bool {
+	return sameBody(a.body, b.body) && bytes.Equal(a.value, b.value)
 }
 
 func opBody(op document.Op) *string {
@@ -63,6 +82,51 @@ func bodyOp(id codec.UUID, body *string) document.Op {
 		return document.DeleteOp{DocID: id}
 	}
 	return document.WriteOp{DocID: id, Patch: *body}
+}
+
+// docOp is bodyOp with the document's value: the stored write that leaves exactly that state.
+func docOp(id codec.UUID, body *string, value []byte) document.Op {
+	op := bodyOp(id, body)
+	if w, ok := op.(document.WriteOp); ok && len(value) > 0 {
+		w.Value = value
+		return w
+	}
+	return op
+}
+
+// conflictValue is the value a conflicting document is merged to, given the body it settled on.
+// Resolution decides bodies; the value goes with the body that won: the side whose body it is, when
+// only one side's is. When both sides agree on the value, it is that. Otherwise - the bodies are
+// the same and only the values differ, or the settled body is neither side's (a field merge) -
+// the later write wins: the side whose origin commit is newer, ties broken by hash. Every node
+// sees the same two sides, so every node picks the same value.
+func conflictValue(d *dag.InMemoryCommitDag, dd divergedDoc, settled *string) []byte {
+	if settled == nil {
+		return nil
+	}
+	isLocal, isRemote := sameBody(settled, dd.local), sameBody(settled, dd.remote)
+	switch {
+	case isLocal && !isRemote:
+		return dd.localValue
+	case isRemote && !isLocal:
+		return dd.remoteValue
+	case bytes.Equal(dd.localValue, dd.remoteValue):
+		return dd.localValue
+	}
+	if laterOrigin(d, dd.localOrig, dd.remoteOrig) {
+		return dd.localValue
+	}
+	return dd.remoteValue
+}
+
+// laterOrigin reports whether write a is later than write b: by commit timestamp, then by hash.
+func laterOrigin(d *dag.InMemoryCommitDag, a, b codec.Hash) bool {
+	ca, okA := d.GetCommit(a)
+	cb, okB := d.GetCommit(b)
+	if okA && okB && ca.Timestamp.EpochMicros() != cb.Timestamp.EpochMicros() {
+		return ca.Timestamp.EpochMicros() > cb.Timestamp.EpochMicros()
+	}
+	return bytes.Compare(a.Bytes[:], b.Bytes[:]) > 0
 }
 
 // Settlement is how one conflicting document is settled: the value the merge writes for it - nil
@@ -165,7 +229,7 @@ func (vi valueIndex) valuesAt(x codec.Hash, ids []codec.UUID) (map[codec.UUID]do
 		for _, op := range ops {
 			id := opDocID(op)
 			if pending[id] {
-				out[id] = docVal{body: opBody(op), writer: c}
+				out[id] = docVal{body: opBody(op), value: opValue(op), writer: c}
 				settled[id] = true
 			}
 		}
@@ -187,7 +251,7 @@ func (vi valueIndex) valuesAt(x codec.Hash, ids []codec.UUID) (map[codec.UUID]do
 				}
 				if doc != nil {
 					b := doc.JSON
-					out[id] = docVal{body: &b, writer: c}
+					out[id] = docVal{body: &b, value: doc.Value, writer: c}
 				}
 			}
 			return out, nil
@@ -224,7 +288,7 @@ func (vi valueIndex) origin(x codec.Hash, id codec.UUID) (codec.Hash, error) {
 			if err != nil {
 				return codec.Hash{}, err
 			}
-			if sameBody(pv.body, v.body) {
+			if sameDoc(pv, v) {
 				next = p
 				break
 			}
@@ -265,6 +329,8 @@ func forkWritten(vi valueIndex, localHead, incomingHead codec.Hash, id codec.UUI
 type divergedDoc struct {
 	id                    codec.UUID
 	local, remote         *string
+	localValue            []byte
+	remoteValue           []byte
 	localOrig, remoteOrig codec.Hash
 	localChanged          bool
 	remoteChanged         bool
@@ -341,13 +407,15 @@ func resolveDivergedLocked(
 	}
 
 	merged := map[codec.UUID]*string{}
+	// mergedValue is the value each differing document is merged to, beside its body in merged.
+	mergedValue := map[codec.UUID][]byte{}
 	var forks []ForkDoc
 	var provisional []codec.UUID
 	var differing, conflicting []divergedDoc
 	belowIncoming, belowLocal := d.AncestorTest(incomingHead), d.AncestorTest(localHead)
 	for _, id := range ids {
 		l, r := vL[id], vR[id]
-		if sameBody(l.body, r.body) {
+		if sameDoc(l, r) {
 			continue
 		}
 		oL, err := vi.origin(localHead, id)
@@ -359,15 +427,15 @@ func resolveDivergedLocked(
 			return CommitPushOutcome{}, AdvanceStep{}, err
 		}
 		dd := divergedDoc{
-			id: id, local: l.body, remote: r.body, localOrig: oL, remoteOrig: oR,
+			id: id, local: l.body, remote: r.body, localValue: l.value, remoteValue: r.value, localOrig: oL, remoteOrig: oR,
 			localChanged: changed(belowIncoming, oL, incomingHead), remoteChanged: changed(belowLocal, oR, localHead),
 		}
 		differing = append(differing, dd)
 		switch {
 		case dd.localChanged && !dd.remoteChanged:
-			merged[id] = dd.local
+			merged[id], mergedValue[id] = dd.local, dd.localValue
 		case dd.remoteChanged && !dd.localChanged:
-			merged[id] = dd.remote
+			merged[id], mergedValue[id] = dd.remote, dd.remoteValue
 		default:
 			// Both changed it - or neither did and they still differ, which only a criss-cross
 			// of earlier conflicting resolutions produces. Either way it is a real conflict.
@@ -411,6 +479,11 @@ func resolveDivergedLocked(
 		if r.report != nil {
 			return CommitPushOutcome{Kind: OutcomeConflict, Report: r.report, Details: r.details}, AdvanceStep{}, nil
 		}
+		for _, dd := range conflicting {
+			if st, ok := r.out[dd.id]; ok {
+				mergedValue[dd.id] = conflictValue(d, dd, st.Body)
+			}
+		}
 		for id, st := range r.out {
 			merged[id] = st.Body
 			if st.Fork != nil {
@@ -423,10 +496,13 @@ func resolveDivergedLocked(
 	storageWrites := map[codec.UUID]document.Op{}
 	commitOps := map[codec.UUID]document.Op{}
 	for _, dd := range differing {
-		m := merged[dd.id]
-		commitOps[dd.id] = bodyOp(dd.id, m)
-		if !sameBody(m, dd.local) {
-			storageWrites[dd.id] = bodyOp(dd.id, m)
+		m, mv := merged[dd.id], mergedValue[dd.id]
+		if m == nil {
+			mv = nil
+		}
+		commitOps[dd.id] = docOp(dd.id, m, mv)
+		if !sameDoc(docVal{body: m, value: mv}, docVal{body: dd.local, value: dd.localValue}) {
+			storageWrites[dd.id] = docOp(dd.id, m, mv)
 		}
 	}
 	for _, f := range forks {

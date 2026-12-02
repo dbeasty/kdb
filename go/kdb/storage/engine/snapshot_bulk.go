@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"unsafe"
 
 	"github.com/limidus/kdb/go/kdb/codec"
@@ -122,6 +123,8 @@ func (e *ServerEngine) applySnapshotBatchLocked(docs []document.Document) (docum
 		changed = append(changed, TreeChange{DocID: doc.ID, ContentHash: h})
 		// Put copies the value into the memtable's arena, so the body's own bytes can be lent.
 		if len(doc.Value) > 0 {
+			// As PutDocument: a replace staged after the install must read the value it keeps.
+			e.valuesInUse.Store(true)
 			e.memTable.Put(h, document.EncodeBody(doc))
 		} else {
 			e.memTable.Put(h, unsafe.Slice(unsafe.StringData(doc.JSON), len(doc.JSON)))
@@ -194,7 +197,7 @@ func (e *ServerEngine) snapshotBodiesCover(tree document.DocumentTree) bool {
 // read: a location record out of the blob store and a frame out of the log, each a disk read
 // whenever the namespace is larger than the caches, which at a million documents is most of what
 // a bootstrap cost its host. In log order every frame is read once, sequentially.
-func (e *ServerEngine) StreamTreeBodies(namespaceID string, tree document.DocumentTree, fn func(docID codec.UUID, body string) error) error {
+func (e *ServerEngine) StreamTreeBodies(namespaceID string, tree document.DocumentTree, fn func(docID codec.UUID, body string, value []byte) error) error {
 	if e.deltaLoader == nil {
 		return storage.ErrTreeBodiesUnsupported
 	}
@@ -218,11 +221,8 @@ func (e *ServerEngine) StreamTreeBodies(namespaceID string, tree document.Docume
 					if !ok || hasher.HashBytes(id, patch, value) != want {
 						return true
 					}
-					if len(value) > 0 {
-						fnErr = storage.ErrDocumentValueNotSyncable
-						return false
-					}
-					fnErr = fn(id, string(patch))
+					// The payload is the reader's buffer: the value is copied out, like the body.
+					fnErr = fn(id, string(patch), bytes.Clone(value))
 					return fnErr == nil
 				})
 				return fnErr
@@ -248,10 +248,7 @@ func (e *ServerEngine) StreamTreeBodies(namespaceID string, tree document.Docume
 				if !ok || hasher.HashBytes(w.DocID, []byte(w.Patch), w.Value) != want {
 					continue
 				}
-				if len(w.Value) > 0 {
-					return storage.ErrDocumentValueNotSyncable
-				}
-				if err := fn(w.DocID, w.Patch); err != nil {
+				if err := fn(w.DocID, w.Patch, w.Value); err != nil {
 					return err
 				}
 			}

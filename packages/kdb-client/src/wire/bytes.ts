@@ -74,6 +74,31 @@ export function fromHex(hex: string, field = "hash"): Uint8Array {
   return out;
 }
 
+/**
+ * Standard (padded) base64 of `bytes` - what CellKindBytes cells, $bytes parameters and a document
+ * value in a JSON envelope or transaction carry (Go's encoding/json default for []byte).
+ */
+export function bytesToBase64(bytes: Uint8Array): string {
+  let out = "";
+  // btoa takes a binary string; build it in slices so a large value does not blow the stack.
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    out += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(out);
+}
+
+export function base64ToBytes(text: string, field = "a bytes cell"): Uint8Array {
+  let bin: string;
+  try {
+    bin = atob(text);
+  } catch (cause) {
+    throw new KdbProtocolError(`kdb: ${field} is not valid base64`, { cause });
+  }
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
 function describe(value: unknown): string {
   if (value === null) return "null";
   if (value instanceof Uint8Array) return "a Uint8Array (encode it with bytesToWire)";

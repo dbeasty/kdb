@@ -30,7 +30,7 @@ type pageSpool struct {
 	path    string // non-empty while the file still has a name to remove at close
 	size    int64  // bytes written
 	docs    int    // records written
-	bodyLen int64  // body bytes written
+	bodyLen int64  // body and value bytes written
 }
 
 // spoolBufferBytes is the write and read buffer of a spool: large enough that a page of small
@@ -56,11 +56,13 @@ func newPageSpool(dir string) (*pageSpool, error) {
 	return s, nil
 }
 
-// add appends one document.
-func (s *pageSpool) add(docID, body string) error {
-	var hdr [2 * binary.MaxVarintLen64]byte
+// add appends one document: uvarint(len id) uvarint(len body) uvarint(len value) id body value.
+// The file never outlives the process, so its layout is free to change.
+func (s *pageSpool) add(docID, body string, value []byte) error {
+	var hdr [3 * binary.MaxVarintLen64]byte
 	n := binary.PutUvarint(hdr[:], uint64(len(docID)))
 	n += binary.PutUvarint(hdr[n:], uint64(len(body)))
+	n += binary.PutUvarint(hdr[n:], uint64(len(value)))
 	if _, err := s.w.Write(hdr[:n]); err != nil {
 		return s.writeErr(err)
 	}
@@ -70,9 +72,12 @@ func (s *pageSpool) add(docID, body string) error {
 	if _, err := s.w.WriteString(body); err != nil {
 		return s.writeErr(err)
 	}
-	s.size += int64(n + len(docID) + len(body))
+	if _, err := s.w.Write(value); err != nil {
+		return s.writeErr(err)
+	}
+	s.size += int64(n + len(docID) + len(body) + len(value))
 	s.docs++
-	s.bodyLen += int64(len(body))
+	s.bodyLen += int64(len(body) + len(value))
 	return nil
 }
 
@@ -141,7 +146,7 @@ func (s *pageSpool) readerSized(maxBytes, limit, bufBytes int) (func() ([]wire.S
 		defer func() { lastLen = max(lastLen, len(batch)) }()
 		size := 0
 		if held != nil {
-			batch, size, held = append(batch, *held), len(held.Body), nil
+			batch, size, held = append(batch, *held), len(held.Body)+len(held.Value), nil
 		}
 		for limit < 0 || read < limit {
 			idLen, err := binary.ReadUvarint(r)
@@ -155,19 +160,26 @@ func (s *pageSpool) readerSized(maxBytes, limit, bufBytes int) (func() ([]wire.S
 			if err != nil {
 				return nil, s.readErr(err)
 			}
-			buf := make([]byte, idLen+bodyLen)
+			valueLen, err := binary.ReadUvarint(r)
+			if err != nil {
+				return nil, s.readErr(err)
+			}
+			buf := make([]byte, idLen+bodyLen+valueLen)
 			if _, err := io.ReadFull(r, buf); err != nil {
 				return nil, s.readErr(err)
 			}
 			read++
 			// The strings share buf, which nothing writes again: one copy per document, not three.
 			d := wire.SnapshotDoc{DocID: unsafe.String(unsafe.SliceData(buf), idLen), Body: unsafe.String(unsafe.SliceData(buf[idLen:]), bodyLen)}
-			if len(batch) > 0 && size+len(d.Body) > maxBytes {
+			if valueLen > 0 {
+				d.Value = buf[idLen+bodyLen:]
+			}
+			if len(batch) > 0 && size+len(d.Body)+len(d.Value) > maxBytes {
 				held = &d
 				return batch, nil
 			}
 			batch = append(batch, d)
-			size += len(d.Body)
+			size += len(d.Body) + len(d.Value)
 		}
 		return batch, nil
 	}, nil

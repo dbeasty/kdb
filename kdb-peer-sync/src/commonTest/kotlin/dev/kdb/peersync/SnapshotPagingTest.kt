@@ -110,4 +110,16 @@ class SnapshotPagingTest {
             val e = runCatching { snapshotPageDocs(tree, "", 1 shl 20, "abc") { ids -> ids.map { null } } }.exceptionOrNull()
             assertTrue(e is PeerSyncException && e.message!!.contains("of abc has no body here"), "$e")
         }
+
+    @Test
+    fun documentWithAValueIsRefusedNotDropped() =
+        runTest {
+            val bodies = corpus(10, 3)
+            val tree = treeOf(bodies)
+            val e =
+                runCatching {
+                    snapshotPageDocs(tree, "", 1 shl 20, "abc") { ids -> ids.map { KdbDocument(it, "{}", byteArrayOf(1, 2)) } }
+                }.exceptionOrNull()
+            assertTrue(e is DocumentValueNotSyncableException, "$e")
+        }
 }

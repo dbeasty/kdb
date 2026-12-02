@@ -246,17 +246,9 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
     feature they don't know.
   - Builds from before this one can't check the marker: **don't downgrade a namespace that has
     values below this release.** The release notes must say so.
-- **Peer sync doesn't carry values yet.** Commits do carry them, through the stored op. But every
-  path that would hand a document over as JSON alone refuses with
-  `storage.ErrDocumentValueNotSyncable`, never dropping the value:
-  - snapshot pages,
-  - streaming the tree's bodies,
-  - document fetch,
-  - repair,
-  - projection pages.
-
-  passwordjar runs a single node, so that's enough for now. Carrying values through snapshot and
-  fetch is a later item.
+- **Peer sync carries values** (part 3 below). Commits carry them through the stored op, and
+  every path that hands a document over as a body carries its value beside it, to a peer that
+  agreed the `values` capability.
 
 ## Item 1 as built (part 2: wire, server, client)
 
@@ -289,15 +281,87 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
   `storage.documentValueMaxKB`): 0 means off, 256 is the maximum. It marks every namespace the
   process opens.
 - **Not done.**
-  - Peer sync of values (section above).
   - Raw op values inside `TxCommitMulti`. Cross-namespace commits carry values as base64 in the
     transaction JSON.
-  - The TS client.
   - Kotlin merges: a Kotlin merge rebase carries values as Go's does, but Kotlin merges are not
     deterministic, so there is no claim that a Kotlin merge stores what a Go merge would.
   - The Kotlin JDBC client sends no values (it has no API for them).
+- **TS client (`packages/kdb-client`).** Matches the Go client: it offers `doc-values` and
+  `doc-get-batch`, and adds `DocWrite.value`/`clearValue` (`Uint8Array`), `getDocument`,
+  `upsertDocument`, `putDocumentIfAbsent`, `replaceDocumentIf` and `getBatch` (0x58/0x59, which it
+  lacked). Over binary bodies a transaction's set values go through the TX_COMMIT field 4 side
+  channel. `getWithHash` now hashes the value too, so `replaceIf` (which keeps it) still matches.
+  `VALUE_TOO_LARGE` is `KdbValueTooLargeError`. Goldens: `kdb-tsfixtures` writes
+  `doc-values.json` (hashes, value and batch frames, transactions) apart from `hashes.json`, which
+  the Rust, Kotlin and replica tests share and which don't hash values. `interop-values.test.ts`
+  runs it against `kdb-service --document-value-max-kb 64`.
 
-## Item 1 as built (part 3: the Kotlin server)
+## Item 1 as built (part 3: peer sync)
+
+- **Capability.** `values` (`wire.SyncCapValues`), in `HostCapabilities` and so in
+  `ClientCapabilities`; a projection session offers it too. Kotlin's peer sync and replica never
+  offer it.
+- **Frames.** Every document a peer-sync frame carries gets an optional `value` field (base64,
+  like the envelope's other byte fields, and absent without a value, so frames without values are
+  unchanged): `SNAPSHOT_PAGE`, `GRAFT_PUSH`, `OBJECT_FETCH_RESULT` and `PROJECT_PAGE` documents
+  (`wire.SnapshotDoc.Value`) and `DOC_FETCH_RESULT` documents (`wire.FetchedDoc.Value`). Peer
+  sync is a JSON envelope throughout, so the stored-body framing would have gone over as base64
+  too; a separate field keeps `body` the JSON every reader already expects.
+- **The gate.** Pages are always built with values, and the host decides at the point it answers
+  (`peersync/values.go`): a peer that didn't agree `values` is refused the whole frame with
+  `storage.ErrDocumentValueNotSyncable`, answered `UNSUPPORTED`, and never sent a body without
+  its value. A graft push checks the host's capabilities the same way. A namespace with no values
+  never meets the check, so an older peer syncs it as before.
+- **Sending side.**
+  - `StreamTreeBodies` hands over each version's value, and the sorted snapshot copy and the
+    staging spool keep it (`uvarint` value length after the body's; the files never outlive the
+    process).
+  - `findBody` (repair), `docFetch`, the projection pager and `withAttachmentOnlyChanges` carry
+    `doc.Value`.
+- **Receiving side.** Every document is checked against its content hash with its value.
+  - Snapshot install puts the value through `ApplySnapshotBatch`, which stores the framed body and
+    marks the namespace's `ValueTracker`.
+  - Fast-forward ingest (`applyAndVerify`), the merge's storage writes and the from-commit tree
+    fold of a snapshot state now keep the op's value; before, a pulled commit carrying a value
+    built a different tree from the one it declared, so commit replication of values didn't work
+    either.
+  - `RepairSession.Fetch` and `server.BodyFetcher` return `document.Document`. Scrub rewrites
+    with the value spelled out (set, or clear), and a squash installs it and persists the framed
+    body (`document.EncodeBody`) through `PersistSquash`.
+  - `ForeignTreeStore.StoreForeignTree` takes documents, so a graft keeps values.
+  - A projection write spells the value out as set or clear, so a value cleared at the source
+    doesn't survive. A projection namespace without values refuses one (`VALUE_TOO_LARGE`).
+  - Read-through (`ReadThrough.GetFull`, batch gets) answers with the value.
+- **Values off on the receiver.** A namespace whose values are off on this node (no
+  `--document-value-max-kb`, no marker) refuses a commit, snapshot, graft or squash bringing a
+  value (`peersync.ErrValuesOff`, through `IngestEnv.ValuesOff`). Otherwise it would hold values
+  that nothing records, and after a restart a replace that keeps the value wouldn't read it.
+  Every replica of a passwordjar namespace needs values on.
+- **Merges.** A document's state in a merge is its body and its value (`docVal.value`,
+  `sameDoc`). A change to the value alone diverges two sides like any other change, and a
+  one-sided change carries its value. Resolution still decides bodies: the value follows the side
+  whose body won. When both sides' bodies are the same (or the settled body is a field merge) and
+  the values differ, the later write wins (origin commit timestamp, then hash), the same on every
+  node.
+- **Kotlin.** Its host serves only snapshot pages: a document with a value is refused with
+  `DocumentValueNotSyncableException` (`UNSUPPORTED`), where it used to go out as JSON alone. Its
+  frame decoder and the replica's refuse a page document that carries `value`. Kotlin doesn't
+  carry values over peer sync yet.
+- **Tests.** `go/kdb/server/document_value_peersync_test.go` covers:
+  - snapshot bootstrap under `history = full` and `none`, then a pull that clears and sets
+    values, a keeping replace and a restart;
+  - `DOC_FETCH` and `OBJECT_FETCH`;
+  - a scrub repair from a peer;
+  - projection and read-through;
+  - a divergent merge (a value-only change and a value conflict);
+  - refusal to an older peer, and refusal into a namespace with values off.
+- **Not done.**
+  - A fork copy made by a "keep both" settlement holds the losing body without its value.
+  - Write-back from a projection sends JSON and keeps the source's value; a value set on the
+    projection doesn't go back.
+  - Kotlin peer sync of values.
+
+## Item 1 as built (part 4: the Kotlin server)
 
 The Kotlin server (kdb-server, kdb-service) accepts and serves values as the Go server does.
 
@@ -348,8 +412,8 @@ The Kotlin server (kdb-server, kdb-service) accepts and serves values as the Go 
   - The gRPC side reads it from the stream's peer.
 - **Configuration.** `--cert-map FILE` holds
   `{"principals":[{"sha256":"<hex>","user":"u"} | {"san":"<name>","user":"u"}],"deny":["<hex>"]}`.
-  The file is read at start, so a change needs a restart. Fingerprints are the SHA-256 of the
-  certificate's DER, with or without colons.
+  Fingerprints are the SHA-256 of the certificate's DER, with or without colons. The file is
+  reloaded while the service runs; see "Reloading and revocation" below.
 - **Modes** (`--cert-auth`):
   - `off` (the default): credentials decide, as before. The deny-list still applies.
   - `principal`: the certificate names the user, and no token is needed. A token that's also sent
@@ -367,8 +431,28 @@ The Kotlin server (kdb-server, kdb-service) accepts and serves values as the Go 
 - **Per device.** Each passwordjar device has its own certificate, signed by passwordjar's CA
   (`--tls-ca`). `--cert-map` maps each one, by fingerprint or SAN, to that device's RBAC user.
   Revoking a lost device means adding its fingerprint to `deny`.
-- **Revocation needs a restart.** The map is read at start, so a deny takes effect when the
-  service restarts. Reloading it without a restart is a possible follow-up.
+- **Reloading and revocation.** `kdb-service` reloads `--cert-map` on `SIGHUP` and when the
+  file's modification time or size changes (polled every 2 s, `auth.WatchCertMap`), so a deny
+  takes effect within seconds, without a restart.
+  - The new map replaces the old one atomically (`atomic.Pointer`). Every namespace runtime shares
+    the one `auth.CertPolicy`, so they all switch together.
+  - A file that can't be read or parsed, or that would leave `principal`/`require-match` with no
+    principals, is logged and ignored. The old map stays in force: a bad edit never fails open
+    and never empties the map.
+  - The log line gives counts (principals, denied, added and removed), never the fingerprints.
+  - **Connections already open are checked again.** A connection remembers which certificate
+    it authenticated with and which map version checked it. When the map is replaced, the
+    connection is checked against the new one, both when the reload happens (even if the
+    connection is idle) and before each request it reads afterwards. It is cut off if its
+    certificate is now denied or, under `principal`/`require-match`, no longer maps to the same
+    user. A request that finds this out is answered `UNAUTHORIZED`, and then the connection is
+    closed: on `tcps://` the socket is closed; on `grpcs://` the stream ends with
+    `PermissionDenied`. Requests already running when the reload landed are allowed to finish.
+    Nothing read after the reload runs on the revoked certificate.
+  - Tests: `go/kdb/auth/cert_test.go` (reload, bad files, watcher),
+    `go/kdb/client/cert_auth_test.go` (`tcps://`: a new principal starts working, a bad file
+    changes nothing, a deny closes an idle connection, refuses a busy one's next request and
+    refuses new ones), and `go/grpc/cert_revoke_test.go` (`grpcs://`: the stream ends).
 - **Out of scope:**
   - KDB as a certificate authority: devices get their certificates from passwordjar;
   - device-bound tokens (DPoP);

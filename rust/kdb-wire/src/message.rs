@@ -1,5 +1,9 @@
 //! The client's message set, as go/kdb/wire defines it. Field numbers are the protocol: never
 //! renumber one (go/kdb/wire/binary_messages.go, document_batch_ops.go).
+//!
+//! Each struct mirrors the Go message of the same name field for field, and the Go side documents
+//! what each field means; the fields here carry docs only where Rust adds something.
+#![allow(missing_docs)]
 
 use crate::types::{Hash, SecretBytes, SecretString, Uuid};
 
@@ -24,12 +28,16 @@ pub mod code {
 /// codec's business.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
+    /// The message type ([`code`]).
     pub message_type: u16,
+    /// The protocol version ([`crate::PROTOCOL_VERSION`]).
     pub protocol_version: i16,
+    /// Matches a reply to its request.
     pub correlation_id: i32,
 }
 
 impl Header {
+    /// A header for `message_type` at this crate's protocol version.
     pub fn new(message_type: u16, correlation_id: i32) -> Header {
         Header {
             message_type,
@@ -49,6 +57,7 @@ pub struct Handshake {
     pub wire_features: Vec<String>,
 }
 
+/// The server's answer to the handshake: accepted or not, and the wire features agreed.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct HandshakeAck {
     pub accepted: bool,
@@ -59,6 +68,7 @@ pub struct HandshakeAck {
     pub wire_features: Vec<String>,
 }
 
+/// Opens a session on a namespace (SESSION_BEGIN).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SessionBegin {
     pub namespace: String,
@@ -67,6 +77,7 @@ pub struct SessionBegin {
     pub base_version_hex: Option<String>,
 }
 
+/// The opened session's id and the namespace's head; an empty id is a refusal.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SessionBeginAck {
     pub namespace: String,
@@ -83,15 +94,32 @@ pub struct TxOpValue {
     pub value: SecretBytes,
 }
 
-#[derive(Clone, Debug, PartialEq, Default)]
+/// Commits a transaction on a session (TX_COMMIT).
+#[derive(Clone, PartialEq, Default)]
 pub struct TxCommit {
     pub namespace: String,
     pub session_id: String,
-    /// The transaction's JSON (transaction.rs).
+    /// The transaction's JSON (transaction.rs). Over the JSON envelope it carries document values
+    /// inline, so `Debug` shows only its length.
     pub transaction_bytes: Vec<u8>,
     pub op_values: Vec<TxOpValue>,
 }
 
+impl std::fmt::Debug for TxCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TxCommit")
+            .field("namespace", &self.namespace)
+            .field("session_id", &self.session_id)
+            .field(
+                "transaction_bytes",
+                &format_args!("{} bytes", self.transaction_bytes.len()),
+            )
+            .field("op_values", &self.op_values)
+            .finish()
+    }
+}
+
+/// Discards the session's pending transaction (TX_ROLLBACK).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct TxRollback {
     pub namespace: String,
@@ -115,6 +143,7 @@ pub struct SqlResult {
     pub continuation_token: String,
 }
 
+/// A commit refused for a conflict or a failed precondition; the report is JSON.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ConflictReport {
     pub namespace: String,
@@ -124,6 +153,7 @@ pub struct ConflictReport {
     pub retry_after_ms: Option<i64>,
 }
 
+/// Reads one document (DOCUMENT_GET).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct DocumentGet {
     pub namespace: String,
@@ -131,6 +161,7 @@ pub struct DocumentGet {
     pub min_commit: String,
 }
 
+/// One document's JSON and value, or None for no document, or an error.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct DocumentGetResult {
     pub namespace: String,
@@ -144,6 +175,7 @@ pub struct DocumentGetResult {
     pub retry_after_ms: Option<i64>,
 }
 
+/// Writes one document unconditionally, its JSON merged over what is stored (UPSERT).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Upsert {
     pub namespace: String,
@@ -155,6 +187,7 @@ pub struct Upsert {
     pub value_mode: String,
 }
 
+/// The commit an upsert landed in, or an error.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct UpsertResult {
     pub namespace: String,
@@ -164,6 +197,7 @@ pub struct UpsertResult {
     pub retry_after_ms: Option<i64>,
 }
 
+/// Reads up to 256 documents at one commit (DOCUMENT_GET_BATCH, doc-get-batch).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct DocumentGetBatch {
     pub namespace: String,
@@ -172,6 +206,7 @@ pub struct DocumentGetBatch {
     pub hashes_only: bool,
 }
 
+/// One id's answer in a batch read.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct DocumentGetBatchEntry {
     pub id: Uuid,
@@ -181,6 +216,7 @@ pub struct DocumentGetBatchEntry {
     pub value: Option<SecretBytes>,
 }
 
+/// A batch read's entries, in request order, and the commit they were read at.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct DocumentGetBatchResult {
     pub namespace: String,

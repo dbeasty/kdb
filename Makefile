@@ -1,6 +1,6 @@
 .PHONY: test-go test-kotlin test-cross test-physical-golden build-go build-kotlin build-prev-service bench bench-write print-version \
         release release-go release-bundle bundle-verify bundle-check release-binaries release-kotlin \
-        release-checksums release-all release-verify release-clean
+        release-checksums release-all release-verify release-clean release-rust
 
 # Single version source (see go/kdb/version). Release tags override: make build-go VERSION=v1.2.3
 VERSION ?= $(shell cat VERSION)
@@ -188,6 +188,11 @@ release-kotlin:
 release-checksums:
 	cd $(DIST) && find . -type f ! -name SHA256SUMS | sort | sed 's|^\./||' | xargs $(SHA256) > SHA256SUMS
 	@echo "wrote $(DIST)/SHA256SUMS ($$(wc -l < $(DIST)/SHA256SUMS | tr -d ' ') files)"
+
+# The Rust crates (rust/kdb-wire, rust/kdb-client) at VERSION, packaged and verified into
+# $(DIST)/crates. Sets rust/Cargo.toml's version as it goes; publishing is the release workflow's.
+release-rust:
+	./scripts/rust-release.sh "$(VERSION)" "$(DIST)/crates"
 
 release-all: release-go release-kotlin
 	$(MAKE) release-checksums

@@ -19,6 +19,7 @@
  */
 
 import { KdbProtocolError } from "../errors.ts";
+import { base64ToBytes } from "./bytes.ts";
 import { type MessageKind, MSG, TYPE_CODE_BY_KIND as TYPE_CODE } from "./messages.ts";
 
 export const WIRE_FEATURE_BINARY = "binary-frames";
@@ -268,6 +269,9 @@ const str = (v: unknown): string | undefined => (typeof v === "string" ? v : und
 const num = (v: unknown): number | undefined => (typeof v === "number" ? v : undefined);
 const bytesOf = (v: unknown): Uint8Array | readonly number[] | undefined =>
   v instanceof Uint8Array || Array.isArray(v) ? (v as Uint8Array | number[]) : undefined;
+/** A document value: raw bytes, or the base64 a JSON envelope carries it as. */
+export const valueBytes = (v: unknown): Uint8Array | undefined =>
+  v instanceof Uint8Array ? v : typeof v === "string" && v !== "" ? base64ToBytes(v, "a document value") : undefined;
 
 /**
  * Encodes a DTO as a binary body. Returns undefined for a kind with no binary form, which then
@@ -305,6 +309,13 @@ export function encodeBinaryBody(kind: MessageKind, payload: unknown): Uint8Arra
       w.string(1, str(p.namespace));
       w.string(2, str(p.sessionId));
       w.bytes(3, bytesOf(p.transactionBytes));
+      // Field 4, per value: nested {1 opIndex, 2 value}. Go's appendNested always writes it.
+      for (const v of (p.opValues as Array<{ opIndex: number; value: unknown }> | undefined) ?? []) {
+        const sub = new Writer();
+        sub.int(1, v.opIndex);
+        sub.bytes(2, valueBytes(v.value));
+        w.bytesField(4, sub.finish());
+      }
       break;
     case "txRollback":
       w.string(1, str(p.namespace));
@@ -329,12 +340,15 @@ export function encodeBinaryBody(kind: MessageKind, payload: unknown): Uint8Arra
       w.optString(5, str(p.error));
       w.optString(6, str(p.errorCode));
       w.optInt(7, num(p.retryAfterMs));
+      w.bytes(8, valueBytes(p.value));
       break;
     case "upsert":
       w.string(1, str(p.namespace));
       w.string(2, str(p.docId));
       w.string(3, str(p.json));
       w.string(4, str(p.sessionId));
+      w.bytes(5, valueBytes(p.value));
+      w.string(6, str(p.valueMode));
       break;
     case "upsertResult":
       w.string(1, str(p.namespace));
@@ -442,7 +456,8 @@ export function decodeBinaryBody(typeCode: number, body: Uint8Array): { kind: Me
         p[key] = r.int(wireType) !== 0;
         break;
       case "y":
-        p[key] = r.bytes(wireType).slice();
+        // A copy, and a plain Uint8Array: over TCP the frame is a Buffer, whose slice() is a view.
+        p[key] = new Uint8Array(r.bytes(wireType));
         break;
       case "ls":
         (lists[key] ??= []).push(r.string(wireType));
@@ -452,6 +467,9 @@ export function decodeBinaryBody(typeCode: number, body: Uint8Array): { kind: Me
         break;
       case "kinds":
         p[key] = Array.from(r.bytes(wireType), (k) => String.fromCharCode(48 + Math.min(k, 9))).join("");
+        break;
+      case "opv":
+        (lists[key] ??= []).push(decodeOpValue(r.bytes(wireType)));
         break;
     }
   }
@@ -463,6 +481,18 @@ export function decodeBinaryBody(typeCode: number, body: Uint8Array): { kind: Me
   return { kind, payload: p };
 }
 
+function decodeOpValue(b: Uint8Array): { opIndex: number; value: Uint8Array } {
+  const r = new Reader(b);
+  const out = { opIndex: 0, value: new Uint8Array(0) };
+  while (!r.done) {
+    const { field, wireType } = r.next();
+    if (field === 1) out.opIndex = r.int(wireType);
+    else if (field === 2) out.value = new Uint8Array(r.bytes(wireType));
+    else r.skip(wireType);
+  }
+  return out;
+}
+
 function decodeRow(b: Uint8Array): string[] {
   const r = new Reader(b);
   const cells: string[] = [];
@@ -470,7 +500,7 @@ function decodeRow(b: Uint8Array): string[] {
   return cells;
 }
 
-type FieldType = "s" | "i" | "b" | "y" | "ls" | "row" | "kinds";
+type FieldType = "s" | "i" | "b" | "y" | "ls" | "row" | "kinds" | "opv";
 
 const FIELDS: Record<string, Record<number, [string, FieldType]>> = {
   sessionBegin: { 1: ["namespace", "s"], 2: ["sessionId", "s"], 3: ["readConsistency", "s"], 4: ["baseVersionHex", "s"] },
@@ -482,15 +512,18 @@ const FIELDS: Record<string, Record<number, [string, FieldType]>> = {
     9: ["generatedIds", "ls"], 10: ["errorCode", "s"], 11: ["retryAfterMs", "i"], 12: ["continuation", "s"],
     13: ["cellKinds", "kinds"],
   },
-  txCommit: { 1: ["namespace", "s"], 2: ["sessionId", "s"], 3: ["transactionBytes", "y"] },
+  txCommit: { 1: ["namespace", "s"], 2: ["sessionId", "s"], 3: ["transactionBytes", "y"], 4: ["opValues", "opv"] },
   txRollback: { 1: ["namespace", "s"], 2: ["sessionId", "s"] },
   conflictReport: { 1: ["namespace", "s"], 2: ["reportBytes", "y"], 3: ["errorCode", "s"], 4: ["retryAfterMs", "i"] },
   documentGet: { 1: ["namespace", "s"], 2: ["docId", "s"], 3: ["minCommit", "s"] },
   documentGetResult: {
     1: ["namespace", "s"], 2: ["docId", "s"], 3: ["json", "s"], 4: ["commitHex", "s"],
-    5: ["error", "s"], 6: ["errorCode", "s"], 7: ["retryAfterMs", "i"],
+    5: ["error", "s"], 6: ["errorCode", "s"], 7: ["retryAfterMs", "i"], 8: ["value", "y"],
   },
-  upsert: { 1: ["namespace", "s"], 2: ["docId", "s"], 3: ["json", "s"], 4: ["sessionId", "s"] },
+  upsert: {
+    1: ["namespace", "s"], 2: ["docId", "s"], 3: ["json", "s"], 4: ["sessionId", "s"], 5: ["value", "y"],
+    6: ["valueMode", "s"],
+  },
   upsertResult: { 1: ["namespace", "s"], 2: ["commitHex", "s"], 3: ["error", "s"], 4: ["errorCode", "s"], 5: ["retryAfterMs", "i"] },
   lockAcquire: { 1: ["namespace", "s"], 2: ["sessionId", "s"], 3: ["docId", "s"], 4: ["ttlMillis", "i"] },
   lockRenew: { 1: ["namespace", "s"], 2: ["sessionId", "s"], 3: ["docId", "s"], 4: ["ttlMillis", "i"] },

@@ -64,6 +64,7 @@ internal class SyncV2HostSession(
     private fun classify(e: Throwable): String =
         when (e) {
             is AttachmentsUnsupportedException -> PeerErrorCodes.UNSUPPORTED
+            is DocumentValueNotSyncableException -> PeerErrorCodes.UNSUPPORTED
             is UnsupportedFrameException -> PeerErrorCodes.UNSUPPORTED
             is NotGrantedException -> PeerErrorCodes.UNAUTHORIZED
             is KdbAuthorizationException -> PeerErrorCodes.UNAUTHORIZED
@@ -294,6 +295,8 @@ internal suspend fun snapshotPageDocs(
         for ((j, d) in bodies.withIndex()) {
             val id = chunk[j].toString()
             val body = d?.json ?: throw PeerSyncException("peer sync: document $id of $headHex has no body here")
+            // A value cannot go out as JSON alone: refused, never dropped (no peer agreed "values").
+            if (d.value?.isNotEmpty() == true) throw DocumentValueNotSyncableException(id)
             if (docs.isNotEmpty() && size + body.length > budget) return docs to false
             size += body.length + 64
             docs += SnapshotDoc(id, body)

@@ -401,29 +401,8 @@ export function decodeAttachmentBody(
   return { kind, payload: p };
 }
 
-// --- base64 ----------------------------------------------------------------------------------
-
-/** Standard (padded) base64 of `bytes` - what CellKindBytes cells and $bytes parameters carry. */
-export function bytesToBase64(bytes: Uint8Array): string {
-  let out = "";
-  // btoa takes a binary string; build it in slices so a large value does not blow the stack.
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    out += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  }
-  return btoa(out);
-}
-
-export function base64ToBytes(text: string): Uint8Array {
-  let bin: string;
-  try {
-    bin = atob(text);
-  } catch (cause) {
-    throw new KdbProtocolError("kdb: a bytes cell is not valid base64", { cause });
-  }
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
+// Base64 lives in bytes.ts, beside the other byte conventions; re-exported for existing imports.
+export { base64ToBytes, bytesToBase64 } from "./bytes.ts";
 
 // --- content hash (scheme 1) -----------------------------------------------------------------
 

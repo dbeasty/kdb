@@ -53,7 +53,7 @@ func TestStreamTreeBodiesFromTheLog(t *testing.T) {
 			t.Fatalf("%s: head tree: %v", where, err)
 		}
 		got := map[codec.UUID]string{}
-		if err := eng.StreamTreeBodies(boundedNS, tree, func(id codec.UUID, body string) error {
+		if err := eng.StreamTreeBodies(boundedNS, tree, func(id codec.UUID, body string, _ []byte) error {
 			if prev, seen := got[id]; seen && prev != body {
 				t.Fatalf("%s: document %s handed over with two different bodies", where, id)
 			}

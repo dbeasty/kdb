@@ -8,7 +8,6 @@ import (
 	"github.com/limidus/kdb/go/kdb/auth"
 	"github.com/limidus/kdb/go/kdb/codec"
 	"github.com/limidus/kdb/go/kdb/document"
-	"github.com/limidus/kdb/go/kdb/storage"
 	"github.com/limidus/kdb/go/kdb/stream"
 	"github.com/limidus/kdb/go/kdb/wire"
 )
@@ -30,7 +29,7 @@ func (h *V2Host) docFetch(m wire.DocFetchMessage) (wire.Message, error) {
 		return nil, fmt.Errorf("peer sync: DOC_FETCH asks for %d documents, at most %d", len(m.DocIDs), MaxDocFetchIDs)
 	}
 	h.mu.Lock()
-	principal := h.principal
+	principal, peerValues := h.principal, h.peerValues
 	h.mu.Unlock()
 	authz := h.auth.Authorizer()
 	if err := authz.Authorize(context.Background(), principal, auth.StreamSubscribeAction{Namespace: m.Namespace}); err != nil {
@@ -76,10 +75,10 @@ func (h *V2Host) docFetch(m wire.DocFetchMessage) (wire.Message, error) {
 			if doc == nil {
 				return nil, fmt.Errorf("peer sync: document %s of %s is in the tree but unreadable here", s, at.Hex())
 			}
-			if len(doc.Value) > 0 {
-				return nil, fmt.Errorf("peer sync: document %s: %w", s, storage.ErrDocumentValueNotSyncable)
+			if len(doc.Value) > 0 && !peerValues {
+				return nil, valueRefused(s)
 			}
-			fd.Body, fd.Present = doc.JSON, true
+			fd.Body, fd.Value, fd.Present = doc.JSON, doc.Value, true
 		}
 		res.Docs = append(res.Docs, fd)
 	}
@@ -134,9 +133,11 @@ func proofFromWire(id codec.UUID, w wire.DocProofInfo) (document.TreeProof, erro
 
 // ProvenDoc is a document a peer proved the state of at a commit.
 type ProvenDoc struct {
-	// Present and Body: the commit's tree holds the document with exactly this body.
+	// Present, Body and Value: the commit's tree holds the document with exactly this body and
+	// value (nil when it has none).
 	Present bool
 	Body    string
+	Value   []byte
 	// Forbidden: the peer would not let this principal read it; nothing was proved.
 	Forbidden bool
 }
@@ -232,10 +233,10 @@ func verifyDocFetch(res wire.DocFetchResultMessage, at string, asked map[string]
 			out[id] = ProvenDoc{}
 			continue
 		}
-		if h, err := (document.Document{ID: id, JSON: d.Body}).ContentHash(); err != nil || h != content {
+		if h, err := (document.Document{ID: id, JSON: d.Body, Value: d.Value}).ContentHash(); err != nil || h != content {
 			return nil, fmt.Errorf("%w: the body of %s is not the one the tree names", ErrUnproven, d.DocID)
 		}
-		out[id] = ProvenDoc{Present: true, Body: d.Body}
+		out[id] = ProvenDoc{Present: true, Body: d.Body, Value: d.Value}
 	}
 	if len(pending) > 0 {
 		return nil, fmt.Errorf("%w: %d asked-for document(s) were not answered", ErrUnproven, len(pending))

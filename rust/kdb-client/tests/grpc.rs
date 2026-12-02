@@ -10,10 +10,13 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use std::sync::Arc;
+
 use kdb_client::{BatchOptions, Client, ConnectOptions, DocWrite, Error, GrpcTls, Uuid};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
 };
+use tokio_rustls::rustls;
 
 const NS: &str = "vault/items";
 
@@ -76,8 +79,49 @@ fn pki() -> Pki {
 struct Server {
     child: Child,
     port: u16,
+    /// The SQL wire listener: tcps://, since the server has a certificate.
+    sql_port: u16,
     token: String,
     dir: PathBuf,
+    args: Vec<String>,
+}
+
+impl Server {
+    /// Kills the server and starts it again on the same data and ports.
+    async fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.child = Command::new(bin())
+            .args(&self.args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_listening(self.port).await;
+        wait_listening(self.sql_port).await;
+    }
+}
+
+async fn wait_listening(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .is_err()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "kdb-service-grpc did not start on {port}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 impl Drop for Server {
@@ -170,37 +214,39 @@ async fn start(pki: &Pki) -> Server {
         .unwrap()
         .trim()
         .to_owned();
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
+    let sql_port = free_port();
     let grpc = format!("grpcs://127.0.0.1:{port}");
+    let sql = format!("tcp://127.0.0.1:{sql_port}?bind=true");
+    let args: Vec<String> = [
+        "--data-dir",
+        d,
+        "--rbac",
+        "--namespace",
+        NS,
+        "--sql-addr",
+        &sql,
+        "--grpc-addr",
+        &grpc,
+        "--tls-cert",
+        &cert,
+        "--tls-key",
+        &key,
+        "--tls-ca",
+        &ca,
+        "--tls-client-auth",
+        "--document-value-max-kb",
+        "64",
+        "--cert-auth",
+        "require-match",
+        "--cert-map",
+        &cert_map,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     let child = Command::new(&bin)
-        .args([
-            "--data-dir",
-            d,
-            "--rbac",
-            "--namespace",
-            NS,
-            "--sql-addr",
-            "",
-            "--grpc-addr",
-            &grpc,
-            "--tls-cert",
-            &cert,
-            "--tls-key",
-            &key,
-            "--tls-ca",
-            &ca,
-            "--tls-client-auth",
-            "--document-value-max-kb",
-            "64",
-            "--cert-auth",
-            "require-match",
-            "--cert-map",
-            &cert_map,
-        ])
+        .args(&args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -208,20 +254,13 @@ async fn start(pki: &Pki) -> Server {
     let server = Server {
         child,
         port,
+        sql_port,
         token,
         dir,
+        args,
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while tokio::net::TcpStream::connect(("127.0.0.1", port))
-        .await
-        .is_err()
-    {
-        assert!(
-            Instant::now() < deadline,
-            "kdb-service-grpc did not start on {port}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_listening(port).await;
+    wait_listening(sql_port).await;
     server
 }
 
@@ -346,4 +385,104 @@ async fn grpc_over_mutual_tls() {
         refused.is_err(),
         "connected over mTLS without a client certificate"
     );
+}
+
+/// rustls for tcps:// with the client certificate (mTLS), from the same PEM as `tls`.
+fn rustls_config(pki: &Pki) -> Arc<rustls::ClientConfig> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(pki.ca_pem.as_bytes()).unwrap())
+        .unwrap();
+    let chain = vec![CertificateDer::from_pem_slice(pki.client_cert.as_bytes()).unwrap()];
+    let key = PrivateKeyDer::from_pem_slice(pki.client_key.as_bytes()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(chain, key)
+            .unwrap(),
+    )
+}
+
+/// The session pool over both TLS transports - tcps:// and grpcs://, each with a client
+/// certificate - and a server restart under each: the clients redial with the same certificate
+/// and token, and carry on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pool_and_reconnect_over_tcps_and_grpcs() {
+    let pki = pki();
+    let mut s = start(&pki).await;
+    let opts = || ConnectOptions {
+        sessions_per_namespace: Some(4),
+        namespaces: vec![NS.into()],
+        tls: Some(rustls_config(&pki)),
+        tls_server_name: Some("localhost".into()),
+        ..ConnectOptions::with_token(&s.token)
+    };
+    let tcps = Arc::new(
+        Client::connect(&format!("tcps://127.0.0.1:{}", s.sql_port), opts())
+            .await
+            .expect("tcps"),
+    );
+    let grpcs = Arc::new(
+        Client::connect_grpc(
+            &format!("grpcs://127.0.0.1:{}", s.port),
+            Some(GrpcTls {
+                domain: Some("localhost".into()),
+                ..tls(&pki, true)
+            }),
+            opts(),
+        )
+        .await
+        .expect("grpcs"),
+    );
+    let mut written = Vec::new();
+    for c in [&tcps, &grpcs] {
+        written.extend(write_concurrently(c, 24).await);
+        c.health_check().await.unwrap();
+    }
+
+    s.restart().await;
+    for c in [&tcps, &grpcs] {
+        let (batch, _) = c
+            .get_batch(NS, &written, BatchOptions::default())
+            .await
+            .expect("read after the restart");
+        assert!(batch.iter().all(|e| e.document.is_some()));
+        assert_eq!(c.reconnects(), 1);
+        written.extend(write_concurrently(c, 8).await);
+    }
+    s.restart().await;
+    for c in [&tcps, &grpcs] {
+        c.health_check().await.expect("health check redials");
+        assert_eq!(c.reconnects(), 2);
+    }
+}
+
+/// `n` upserts at once, each with a value; returns their ids once all landed.
+async fn write_concurrently(c: &Arc<Client>, n: usize) -> Vec<Uuid> {
+    let ids: Vec<Uuid> = (0..n)
+        .map(|_| Uuid(*uuid::Uuid::new_v4().as_bytes()))
+        .collect();
+    let tasks: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let (c, id) = (c.clone(), *id);
+            tokio::spawn(async move {
+                c.upsert(
+                    NS,
+                    DocWrite::new(id, format!(r#"{{"i":{i}}}"#)).set_value(vec![i as u8; 64]),
+                )
+                .await
+            })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap().expect("pooled write");
+    }
+    ids
 }

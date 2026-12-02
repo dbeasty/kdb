@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"testing"
@@ -11,18 +12,21 @@ import (
 	"github.com/limidus/kdb/go/kdb/storage/io"
 )
 
-func foreignTree(t *testing.T, n int) (document.DocumentTree, map[codec.UUID]string) {
+func foreignTree(t *testing.T, n int) (document.DocumentTree, map[codec.UUID]document.Document) {
 	t.Helper()
 	entries := map[codec.UUID]codec.Hash{}
-	bodies := map[codec.UUID]string{}
+	bodies := map[codec.UUID]document.Document{}
 	for i := 0; i < n; i++ {
 		id, _ := codec.RandomUUID()
-		body := fmt.Sprintf(`{"foreign":%d}`, i)
-		h, err := (document.Document{ID: id, JSON: body}).ContentHash()
+		doc := document.Document{ID: id, JSON: fmt.Sprintf(`{"foreign":%d}`, i)}
+		if i%3 == 0 {
+			doc.Value = []byte(fmt.Sprintf("value %d", i)) // some carry a value, which is stored with them
+		}
+		h, err := doc.ContentHash()
 		if err != nil {
 			t.Fatal(err)
 		}
-		entries[id], bodies[id] = h, body
+		entries[id], bodies[id] = h, doc
 	}
 	tree, err := document.BuildDocumentTree(entries)
 	if err != nil {
@@ -48,9 +52,9 @@ func TestStoreForeignTreeResolvesWithoutTouchingTheLiveTree(t *testing.T) {
 	if e.LiveTree().TreeHash != live {
 		t.Fatal("storing a foreign tree moved the live tree")
 	}
-	for id, body := range bodies {
+	for id, want := range bodies {
 		doc, err := e.GetDocument("ns", id, tree.TreeHash)
-		if err != nil || doc == nil || doc.JSON != body {
+		if err != nil || doc == nil || doc.JSON != want.JSON || !bytes.Equal(doc.Value, want.Value) {
 			t.Fatalf("document %s at the foreign tree: %v %v", id, doc, err)
 		}
 	}
@@ -66,7 +70,7 @@ func TestStoreForeignTreeRejectsATamperedBody(t *testing.T) {
 	e := foreignEngine(storage.HistoryStrategyObjects)
 	tree, bodies := foreignTree(t, 5)
 	for id := range bodies {
-		bodies[id] = `{"tampered":true}`
+		bodies[id] = document.Document{ID: id, JSON: `{"tampered":true}`}
 		break
 	}
 	if err := e.StoreForeignTree("ns", tree, bodies); err == nil {

@@ -6,20 +6,33 @@ use kdb_wire::{Hash, WireError};
 pub enum ErrorCode {
     /// Overloaded: retry after `retry_after_ms`.
     Busy,
+    /// The server is shutting down or cannot take new work: reconnect, then retry.
     Unavailable,
+    /// The caller's deadline passed before the operation ran: retry with a longer one.
     DeadlineExceeded,
     /// Larger than the server will ever admit: resubmit smaller.
     ResourceExhausted,
+    /// An optimistic-concurrency conflict.
     Conflict,
+    /// The transaction is invalid: never retry it unmodified.
     SchemaViolation,
+    /// A unique field's value is already taken by another document.
     UniqueViolation,
+    /// RBAC denied the operation.
     Unauthorized,
+    /// The server has nothing configured to serve the request.
     Unsupported,
+    /// A frame named a namespace this connection does not serve.
     NamespaceMismatch,
+    /// Data does not verify against its hash: this node's copy is damaged.
     Integrity,
+    /// The namespace is single-home and this node is not its home (the message names it).
     NotHome,
+    /// A peer-sync push named a parent behind the receiver's snapshot root.
     ShallowBoundary,
+    /// What the request names does not exist.
     NotFound,
+    /// Unclassified.
     Internal,
     /// A document value over the namespace's cap, or a namespace that takes none.
     ValueTooLarge,
@@ -30,6 +43,7 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// The code a server sent (`"BUSY"`, ...); unknown codes are kept as [`ErrorCode::Other`].
     pub fn parse(s: &str) -> ErrorCode {
         match s {
             "BUSY" => ErrorCode::Busy,
@@ -62,43 +76,62 @@ impl ErrorCode {
     }
 }
 
+/// Everything a [`crate::Client`] call can fail with. No variant carries a document value or a
+/// token: `Debug` and `Display` are safe to log.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The transport failed (dial, TLS handshake, read or write).
     #[error("kdb: connection: {0}")]
     Io(#[from] std::io::Error),
+    /// A frame would not encode or decode.
     #[error(transparent)]
     Wire(#[from] WireError),
+    /// The server refused the handshake: a bad token or certificate, or no grant.
     #[error("kdb: handshake rejected: {0}")]
     Rejected(String),
     /// The server refused the request; `code` says whether and when to retry.
     #[error("kdb: {message} ({code:?})")]
     Server {
+        /// The typed reason; None from a server that sent none.
         code: Option<ErrorCode>,
+        /// The server's message.
         message: String,
+        /// How long to wait before retrying, when the server said.
         retry_after_ms: Option<i64>,
     },
     /// A conditional write's assertion did not hold. `actual_hash` is the stored document's
     /// content hash (None: absent) - read it again before retrying.
     #[error("kdb: precondition failed for {doc_id}")]
     PreconditionFailed {
+        /// The document whose precondition failed.
         doc_id: String,
+        /// Its content hash now; None when it is absent.
         actual_hash: Option<Hash>,
+        /// How long to wait before retrying, when the server said.
         retry_after_ms: Option<i64>,
     },
     /// Another writer committed against the same base first: re-read, recompute, retry.
     #[error("kdb: write conflict")]
     Conflict {
+        /// The documents in conflict.
         doc_ids: Vec<String>,
+        /// How long to wait before retrying, when the server said.
         retry_after_ms: Option<i64>,
     },
+    /// The connection cannot do this: the server did not agree a wire feature it needs.
     #[error("kdb: unsupported: {0}")]
     Unsupported(String),
+    /// No answer within the request timeout. A write may still have committed.
     #[error("kdb: request timed out")]
     Timeout,
+    /// The connection was closed before the request was sent: it never reached the server.
     #[error("kdb: connection closed")]
     Closed,
+    /// The server answered with something this client did not expect, or the connection was lost
+    /// with the request in flight (`connection lost: ...`).
     #[error("kdb: protocol: {0}")]
     Protocol(String),
+    /// The caller's input is not usable (an address, TLS settings).
     #[error("kdb: {0}")]
     Invalid(String),
 }
@@ -123,4 +156,5 @@ impl Error {
     }
 }
 
+/// A [`crate::Client`] call's result.
 pub type Result<T> = std::result::Result<T, Error>;

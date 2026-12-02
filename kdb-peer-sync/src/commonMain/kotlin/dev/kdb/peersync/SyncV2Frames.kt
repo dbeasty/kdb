@@ -482,7 +482,13 @@ public object SyncV2Codec {
                     val commits = CommitPushCodec.decodeCommits(fromBase64(b.strOrNull("commitPayload")))
                     if (commits.size != 1) throw SyncV2DecodeException("peer sync: snapshotPage must carry exactly one commit")
                     SyncV2Message.SnapshotPage(
-                        cid, b.str("namespace"), commits[0], b.objects("docs").map { SnapshotDoc(it.str("id"), it.str("body")) },
+                        cid, b.str("namespace"), commits[0],
+                        b.objects("docs").map {
+                            // Go sends "value" only to a peer that agreed "values", which this one never
+                            // offers: one arriving anyway is refused, never stored without its value.
+                            if (it.strOrNull("value") != null) throw SyncV2DecodeException("snapshotPage: document ${it.str("id")} carries a value")
+                            SnapshotDoc(it.str("id"), it.str("body"))
+                        },
                         b.str("next"), b.bool("done"), b.int("total"), b.strOrNull("attachmentTables")?.let(::fromBase64),
                     )
                 }

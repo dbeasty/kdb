@@ -356,6 +356,14 @@ jobs:
         run: cargo test --workspace --all-features --locked
       - name: kdb-wire builds for WebAssembly
         run: cargo build -p kdb-wire --target wasm32-unknown-unknown --locked
+      - name: Rustdoc (every public item documented, links resolve)
+        run: cargo doc --workspace --all-features --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+      # What the release publishes: both crates packaged and built from their .crate files alone,
+      # kdb-client against the kdb-wire packaged beside it.
+      - name: Package
+        run: cargo package --workspace --all-features --locked
       - if: env.SAVE_GO_CACHE == 'true'
         uses: actions/cache/save@v4
         with:

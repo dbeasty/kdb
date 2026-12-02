@@ -164,3 +164,174 @@ func TestLoadCertPolicy(t *testing.T) {
 		t.Fatal("accepted --cert-auth on")
 	}
 }
+
+// TestCertMapReload: a reload swaps the map in place for every holder of the policy, closes the
+// old version's Superseded, and re-checks a live connection's certificate; a file that does not
+// parse, or leaves a mapping mode with no principals, changes nothing.
+func TestCertMapReload(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "map.json")
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	laptop, phone := testCert(t, "laptop"), testCert(t, "phone")
+	lid, pid := CertIdentityOf(laptop), CertIdentityOf(phone)
+	a := fakeAuth{users: map[string]bool{"vw": true, "pj": true}}
+	ctx := context.Background()
+
+	write(`{"principals":[{"sha256":"` + fingerprint(laptop) + `","user":"vw"}]}`)
+	p, err := LoadCertPolicy(CertAuthPrincipal, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v0 := p.Current()
+	if _, err := AuthenticateWithCert(ctx, a, p, phone, Credentials{}); err == nil {
+		t.Fatal("unmapped phone accepted")
+	}
+
+	// Adding a principal: the phone starts working.
+	write(`{"principals":[{"sha256":"` + fingerprint(laptop) + `","user":"vw"},{"sha256":"` + fingerprint(phone) + `","user":"pj"}]}`)
+	change, err := p.ReloadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if change.Principals != 2 || change.PrincipalsChanged != 1 || change.DenyAdded != 0 {
+		t.Fatalf("change %+v", change)
+	}
+	if strings.Contains(change.String(), fingerprint(phone)) {
+		t.Fatal("the change summary carries a fingerprint")
+	}
+	select {
+	case <-v0.Superseded():
+	default:
+		t.Fatal("the replaced version was not marked superseded")
+	}
+	if pr, err := AuthenticateWithCert(ctx, a, p, phone, Credentials{}); err != nil || pr.ID != "pj" {
+		t.Fatalf("phone after reload: %v %v", pr, err)
+	}
+	if _, err := p.Recheck(lid, "vw"); err != nil {
+		t.Fatalf("laptop rechecked: %v", err)
+	}
+
+	// Invalid files keep the map in force - never fail open, never an empty map.
+	v1 := p.Current()
+	for _, bad := range []string{`{"principals":[`, `{"principals":[]}`, `{"deny":["nothex"]}`} {
+		write(bad)
+		if _, err := p.ReloadFile(path); err == nil {
+			t.Fatalf("reload accepted %s", bad)
+		}
+		if p.Current() != v1 {
+			t.Fatalf("a failed reload of %s replaced the map", bad)
+		}
+	}
+	if _, err := p.ReloadFile(filepath.Join(dir, "missing.json")); err == nil || p.Current() != v1 {
+		t.Fatal("a missing file replaced the map")
+	}
+
+	// Denying the laptop: a live connection's recheck fails, a new handshake is refused.
+	write(`{"principals":[{"sha256":"` + fingerprint(laptop) + `","user":"vw"},{"sha256":"` + fingerprint(phone) + `","user":"pj"}],"deny":["` + fingerprint(laptop) + `"]}`)
+	if change, err = p.ReloadFile(path); err != nil || change.DenyAdded != 1 {
+		t.Fatalf("deny reload: %+v %v", change, err)
+	}
+	if _, err := p.Recheck(lid, "vw"); err == nil {
+		t.Fatal("a denied laptop passed the recheck")
+	}
+	if _, err := AuthenticateWithCert(ctx, a, p, laptop, Credentials{}); err == nil {
+		t.Fatal("a denied laptop authenticated")
+	}
+	// Remapping the phone to another user cuts off the connection that holds the old user.
+	write(`{"principals":[{"sha256":"` + fingerprint(phone) + `","user":"vw"}]}`)
+	if _, err := p.ReloadFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Recheck(pid, "pj"); err == nil {
+		t.Fatal("a remapped certificate kept its old user")
+	}
+
+	// Under off the map does not name users; only the deny-list can revoke.
+	off, err := NewCertPolicy(CertAuthOff, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := off.Recheck(pid, "anyone"); err != nil {
+		t.Fatalf("off: %v", err)
+	}
+	if _, err := p.Replace(off); err == nil {
+		t.Fatal("replaced a principal-mode map with an off-mode one")
+	}
+}
+
+// TestWatchCertMap: the watcher picks up a file change on its own and a forced reload on demand,
+// and a broken file leaves the previous map.
+func TestWatchCertMap(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "map.json")
+	laptop := testCert(t, "laptop")
+	id := CertIdentityOf(laptop)
+	if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := LoadCertPolicy(CertAuthOff, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	reload := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		WatchCertMap(ctx, p, path, 10*time.Millisecond, reload, nil)
+	}()
+	defer func() { cancel(); <-done }()
+	waitFor := func(what string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for !cond() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	// A file change (size differs) is noticed by the poll.
+	if err := os.WriteFile(path, []byte(`{"deny":["`+fingerprint(laptop)+`"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("the deny to take effect", func() bool { return p.Denied(id) })
+
+	// A broken file is ignored: the deny stays.
+	v := p.Current()
+	if err := os.WriteFile(path, []byte(`{"deny":[`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if p.Current() != v || !p.Denied(id) {
+		t.Fatal("a broken file changed the map")
+	}
+
+	// Same size and modification time - only a forced reload (SIGHUP) sees it.
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{       }`) // as long as the broken file it replaces
+	if len(body) != int(st.Size()) {
+		t.Fatalf("test body is %d bytes, want %d", len(body), st.Size())
+	}
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, st.ModTime(), st.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if !p.Denied(id) {
+		t.Fatal("the poll reloaded a file whose stamp did not change")
+	}
+	reload <- struct{}{}
+	waitFor("the forced reload", func() bool { return !p.Denied(id) })
+}

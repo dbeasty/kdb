@@ -2,6 +2,7 @@ package peersync
 
 import (
 	"math/rand"
+	"reflect"
 	"testing"
 
 	"github.com/limidus/kdb/go/kdb/codec"
@@ -18,7 +19,7 @@ type streamingStorage struct {
 	skip func(codec.UUID) bool
 }
 
-func (s *streamingStorage) StreamTreeBodies(ns string, tree document.DocumentTree, fn func(codec.UUID, string) error) error {
+func (s *streamingStorage) StreamTreeBodies(ns string, tree document.DocumentTree, fn func(codec.UUID, string, []byte) error) error {
 	var docs []document.Document
 	var err error
 	tree.Walk(func(id codec.UUID, h codec.Hash) bool {
@@ -37,7 +38,7 @@ func (s *streamingStorage) StreamTreeBodies(ns string, tree document.DocumentTre
 	docs = append(docs, docs[:len(docs)/5]...) // written twice in the log
 	rand.New(rand.NewSource(1)).Shuffle(len(docs), func(i, j int) { docs[i], docs[j] = docs[j], docs[i] })
 	for _, d := range docs {
-		if err := fn(d.ID, d.JSON); err != nil {
+		if err := fn(d.ID, d.JSON, d.Value); err != nil {
 			return err
 		}
 	}
@@ -100,7 +101,7 @@ func TestSnapshotServedFromSortedCopy(t *testing.T) {
 					pages, after, len(got.Docs), got.Done, got.Next, len(want.Docs), want.Done, want.Next)
 			}
 			for i := range got.Docs {
-				if got.Docs[i] != want.Docs[i] {
+				if !reflect.DeepEqual(got.Docs[i], want.Docs[i]) {
 					t.Fatalf("page %d doc %d: %+v, want %+v", pages, i, got.Docs[i], want.Docs[i])
 				}
 			}

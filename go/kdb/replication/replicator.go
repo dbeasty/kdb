@@ -695,8 +695,8 @@ func (l *peerLoop) projectionCycle(st PeerState, transport stream.Transport) err
 // peer need not be trusted. Filtered peers, which hold only part of a namespace, are skipped, as
 // are peers whose patterns do not cover ns. A peer that cannot be reached is skipped too; the
 // error returned is the last such failure, and only when nothing at all could be fetched.
-func (r *Replicator) FetchBodies(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]string, error) {
-	out := map[codec.UUID]string{}
+func (r *Replicator) FetchBodies(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]document.Document, error) {
+	out := map[codec.UUID]document.Document{}
 	var lastErr error
 	for _, name := range r.healthiestFirst() {
 		if len(out) == len(wanted) {
