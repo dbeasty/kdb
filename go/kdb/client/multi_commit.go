@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/limidus/kdb/go/kdb/codec"
 	"github.com/limidus/kdb/go/kdb/document"
@@ -49,44 +50,9 @@ func (e *CrossNamespaceError) Unwrap() error { return e.Err }
 // On a refusal the error is a *CrossNamespaceError naming the namespace that refused. A conflict
 // in any participant satisfies errors.Is(err, ErrConflict).
 func (c *Client) CommitAcross(ctx context.Context, txs []Transaction) (CrossNamespaceResult, error) {
-	if len(txs) == 0 {
-		return CrossNamespaceResult{}, errors.New("kdb: cross-namespace transaction has no participants")
-	}
-	parts := make([]wire.TxCommitMultiPart, len(txs))
-	seen := make(map[string]struct{}, len(txs))
-	for i, tx := range txs {
-		if tx.Namespace == "" {
-			return CrossNamespaceResult{}, errors.New("kdb: cross-namespace transaction names an empty namespace")
-		}
-		if _, dup := seen[tx.Namespace]; dup {
-			return CrossNamespaceResult{}, fmt.Errorf("kdb: namespace %q appears twice; merge its writes into one Transaction", tx.Namespace)
-		}
-		seen[tx.Namespace] = struct{}{}
-		ops, err := tx.operations()
-		if err != nil {
-			return CrossNamespaceResult{}, err
-		}
-		var base codec.Hash
-		if tx.BaseVersion != "" {
-			if base, err = codec.HashFromHex(tx.BaseVersion); err != nil {
-				return CrossNamespaceResult{}, fmt.Errorf("kdb: invalid BaseVersion for namespace %q: %w", tx.Namespace, err)
-			}
-		}
-		txID, err := codec.RandomUUID()
-		if err != nil {
-			return CrossNamespaceResult{}, err
-		}
-		encoded, err := wire.EncodeTransaction(document.Transaction{
-			ID:           txID,
-			BaseVersion:  base,
-			Operations:   ops,
-			Timestamp:    codec.TimestampNow(),
-			AuthorNodeID: c.authorNodeID,
-		})
-		if err != nil {
-			return CrossNamespaceResult{}, err
-		}
-		parts[i] = wire.TxCommitMultiPart{Namespace: tx.Namespace, TransactionBytes: encoded}
+	parts, err := c.multiCommitParts(txs)
+	if err != nil {
+		return CrossNamespaceResult{}, err
 	}
 	reply, err := c.request(ctx, wire.TxCommitMultiMessage{
 		H:     wire.Header{MessageType: wire.MsgTxCommitMulti, ProtocolVersion: wire.KdbWireProtocolVersion, CorrelationID: c.nextCorrelation()},
@@ -133,4 +99,57 @@ func (c *Client) advanceHead(ns, commitHex string) {
 	st.mu.Lock()
 	st.head = h
 	st.mu.Unlock()
+}
+
+// multiCommitParts encodes each of txs as a TX_COMMIT_MULTI part. Values go raw beside their part
+// only to a server that reads TX_COMMIT_MULTI field 3 (wire.WireFeatureMultiOpValues); to any
+// other they stay inside the transaction JSON as base64.
+func (c *Client) multiCommitParts(txs []Transaction) ([]wire.TxCommitMultiPart, error) {
+	if len(txs) == 0 {
+		return nil, errors.New("kdb: cross-namespace transaction has no participants")
+	}
+	parts := make([]wire.TxCommitMultiPart, len(txs))
+	// Values go raw beside each part only to a server that reads TX_COMMIT_MULTI field 3; any
+	// other carries them as base64 inside the transaction JSON.
+	rawValues := c.binaryBodies() && slices.Contains(c.features, wire.WireFeatureMultiOpValues)
+	seen := make(map[string]struct{}, len(txs))
+	for i, tx := range txs {
+		if tx.Namespace == "" {
+			return nil, errors.New("kdb: cross-namespace transaction names an empty namespace")
+		}
+		if _, dup := seen[tx.Namespace]; dup {
+			return nil, fmt.Errorf("kdb: namespace %q appears twice; merge its writes into one Transaction", tx.Namespace)
+		}
+		seen[tx.Namespace] = struct{}{}
+		ops, err := tx.operations()
+		if err != nil {
+			return nil, err
+		}
+		var base codec.Hash
+		if tx.BaseVersion != "" {
+			if base, err = codec.HashFromHex(tx.BaseVersion); err != nil {
+				return nil, fmt.Errorf("kdb: invalid BaseVersion for namespace %q: %w", tx.Namespace, err)
+			}
+		}
+		txID, err := codec.RandomUUID()
+		if err != nil {
+			return nil, err
+		}
+		docTx, opValues, err := c.splitOpValuesIf(document.Transaction{
+			ID:           txID,
+			BaseVersion:  base,
+			Operations:   ops,
+			Timestamp:    codec.TimestampNow(),
+			AuthorNodeID: c.authorNodeID,
+		}, rawValues)
+		if err != nil {
+			return nil, err
+		}
+		encoded, err := wire.EncodeTransaction(docTx)
+		if err != nil {
+			return nil, err
+		}
+		parts[i] = wire.TxCommitMultiPart{Namespace: tx.Namespace, TransactionBytes: encoded, OpValues: opValues}
+	}
+	return parts, nil
 }

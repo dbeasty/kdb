@@ -281,8 +281,17 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
   `storage.documentValueMaxKB`): 0 means off, 256 is the maximum. It marks every namespace the
   process opens.
 - **Not done.**
-  - Raw op values inside `TxCommitMulti`. Cross-namespace commits carry values as base64 in the
-    transaction JSON.
+  - ~~Raw op values inside `TxCommitMulti`.~~ Done: `TxCommitMultiMessage` binary field 3,
+    repeated nested `{1 part index, 2 opIndex, 3 value}`, is TX_COMMIT field 4 with the part named
+    (`TxCommitMultiPart.OpValues` in Go). The same rules hold: the write must be `valueMode: "set"`
+    with an empty `value`, the JSON codec refuses side-channel values, and a value naming a part
+    that does not exist is a decode error. It has its own wire feature, `multi-op-values`
+    (`wire.WireFeatureMultiOpValues`), because Go servers acked `doc-values` before field 3 existed
+    and would skip it, committing the write with its value empty. Without it the Go client
+    `CommitAcross` keeps values inline as base64. The server applies the values per part before
+    `CommitAcross` admits it, so each namespace's cap (`VALUE_TOO_LARGE`) refuses the whole group.
+    Go only: Kotlin, TS and Rust have no `TxCommitMulti`. Go golden frame in
+    `wire/multi_commit_values_test.go`; e2e in `test_cross_namespace_transactions.py`.
   - Kotlin merges: a Kotlin merge rebase carries values as Go's does, but Kotlin merges are not
     deterministic, so there is no claim that a Kotlin merge stores what a Go merge would.
   - The Kotlin JDBC client sends no values (it has no API for them).
@@ -355,6 +364,19 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
   whose body won. When both sides' bodies are the same (or the settled body is a field merge) and
   the values differ, the later write wins (origin commit timestamp, then hash), the same on every
   node.
+- **Keep both.** A fork copy keeps the losing side's whole state: `ForkDoc.Value` is written with
+  the body, and `ForkID` covers the value (`kdb:fork/2:` with the value's hex; a fork without a
+  value keeps its `kdb:fork/1:` id), so a later conflict that loses the same body with another
+  value doesn't land on an id the merge won't write again. A fork settlement spells out the kept
+  side's value too (`Settlement.Value`, `ValueSet`), because two sides whose bodies match can't be
+  told apart by body. This covers every path that forks:
+  - a stored procedure in the merge (`ProcedureConflict.Value0`, `Value1`);
+  - an operator resolving a queued divergence (`Choose` gets each side's write with its value);
+  - an authority overruling a provisional decision. The entry records the displaced side's value
+    (`ConflictDetail.IncomingValue`). Resolving spells each value out as set or clear: the kept
+    side's value is the document's current one. Before, the resolve's delete-then-write left
+    every choice without a value, `take` included.
+  - Tests: `go/kdb/server/document_value_fork_test.go`, two nodes over peer sync, for each path.
 - **Kotlin peer sync (kdb-peer-sync).** Of the document frames it speaks only `SNAPSHOT_PAGE`;
   commits carry values in their writes already (`KdbOp.Write.value`, in the commit codec).
   - `SnapshotDoc.value` is the optional base64 `value`, encoded and decoded as Go writes it. The
@@ -408,7 +430,11 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
   - a divergent merge (a value-only change and a value conflict);
   - refusal to an older peer, and refusal into a namespace with values off.
 - **Not done.**
-  - A fork copy made by a "keep both" settlement holds the losing body without its value.
+  - A field-merge settles a conflict where one side changed only the body and the other only the
+    value by taking the body side's state, so the other side's new value is lost. Field-merge
+    should treat the value as one more field.
+  - A `take` from a procedure or an operator settles a conflict whose two bodies match by the
+    later write's value, not by the side it took. Setting `Settlement.ValueSet` there would fix it.
 
 ## Item 1 as built (part 4: the Kotlin server)
 

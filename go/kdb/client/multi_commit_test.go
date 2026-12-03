@@ -1,9 +1,11 @@
 package client_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/limidus/kdb/go/kdb/embed"
 	"github.com/limidus/kdb/go/kdb/schema"
 	"github.com/limidus/kdb/go/kdb/server"
+	"github.com/limidus/kdb/go/kdb/wire"
 )
 
 // startMultiNamespaceServer serves "bank/accounts" on the wire, with "bank/ledger" reachable
@@ -153,5 +156,93 @@ func TestCommitAcrossRefusesUnknownNamespacesAndBadInput(t *testing.T) {
 		{Namespace: "app/data", Writes: []client.DocWrite{{DocID: doc, JSON: []byte(`{}`)}}},
 	}); err == nil {
 		t.Error("a namespace named twice was accepted")
+	}
+}
+
+// startMultiNamespaceValueServer is startMultiNamespaceServer with document values on in both
+// namespaces, capped at maxBytes.
+func startMultiNamespaceValueServer(t *testing.T, maxBytes int) string {
+	t.Helper()
+	host, err := embed.OpenFileHost(t.TempDir(), embed.FileRuntimeOptions{DocumentValueMaxBytes: maxBytes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { host.Close() })
+	set := server.NewNamespaceSet(host.Transactions())
+	var primary *server.KdbServerRuntime
+	for _, ns := range []string{"vault/items", "vault/audit"} {
+		rt, err := host.Namespace(embed.CatalogFromNamespace(ns), ns, schema.None())
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := server.NewKdbServerRuntime(rt)
+		srv.Namespaces = set
+		if err := set.Add(srv); err != nil {
+			t.Fatal(err)
+		}
+		if primary == nil {
+			primary = srv
+		}
+	}
+	ln, err := server.ListenSqlWire("tcp://127.0.0.1:0?bind=true", primary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	return fmt.Sprintf("tcp://%s", ln.Addr().String())
+}
+
+func TestCommitAcrossCarriesDocumentValues(t *testing.T) {
+	c := connectTestClient(t, startMultiNamespaceValueServer(t, 64))
+	if !slices.Contains(c.WireFeatures(), wire.WireFeatureMultiOpValues) {
+		t.Fatalf("server did not ack %s: %v", wire.WireFeatureMultiOpValues, c.WireFeatures())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	item, audit := newDocID(t), newDocID(t)
+	secret := []byte{0, 1, 0xff, 0, 'p', 'w'}
+
+	// Set in both namespaces, one atomic commit.
+	if _, err := c.CommitAcross(ctx, []client.Transaction{
+		{Namespace: "vault/items", Writes: []client.DocWrite{{DocID: item, JSON: []byte(`{"site":"x"}`), Value: secret}}},
+		{Namespace: "vault/audit", Writes: []client.DocWrite{{DocID: audit, JSON: []byte(`{"op":"add"}`), Value: []byte("sig")}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d, _, err := c.GetDocument(ctx, "vault/items", item)
+	if err != nil || !bytes.Equal(d.Value, secret) || string(d.JSON) != `{"site":"x"}` {
+		t.Fatalf("vault/items: %s / %x, %v", d.JSON, d.Value, err)
+	}
+	if d, _, err := c.GetDocument(ctx, "vault/audit", audit); err != nil || string(d.Value) != "sig" {
+		t.Fatalf("vault/audit: %q, %v", d.Value, err)
+	}
+
+	// Clear one, replace the other.
+	if _, err := c.CommitAcross(ctx, []client.Transaction{
+		{Namespace: "vault/items", Writes: []client.DocWrite{{DocID: item, JSON: []byte(`{}`), ClearValue: true}}},
+		{Namespace: "vault/audit", Writes: []client.DocWrite{{DocID: audit, JSON: []byte(`{}`), Value: []byte("sig2")}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if d, _, _ := c.GetDocument(ctx, "vault/items", item); d.Value != nil {
+		t.Fatalf("vault/items after clear: %x", d.Value)
+	}
+	if d, _, _ := c.GetDocument(ctx, "vault/audit", audit); string(d.Value) != "sig2" {
+		t.Fatalf("vault/audit after replace: %q", d.Value)
+	}
+
+	// One part over the cap refuses the group: VALUE_TOO_LARGE from vault/audit, and the
+	// vault/items half is not written.
+	_, err = c.CommitAcross(ctx, []client.Transaction{
+		{Namespace: "vault/items", Writes: []client.DocWrite{{DocID: item, JSON: []byte(`{}`), Value: []byte("fits")}}},
+		{Namespace: "vault/audit", Writes: []client.DocWrite{{DocID: audit, JSON: []byte(`{}`), Value: make([]byte, 65)}}},
+	})
+	var tooLarge *client.ValueTooLargeError
+	var cne *client.CrossNamespaceError
+	if !errors.As(err, &tooLarge) || !errors.As(err, &cne) || cne.Namespace != "vault/audit" {
+		t.Fatalf("want VALUE_TOO_LARGE from vault/audit, got %v", err)
+	}
+	if d, _, _ := c.GetDocument(ctx, "vault/items", item); d.Value != nil {
+		t.Fatalf("vault/items written by a refused group: %q", d.Value)
 	}
 }

@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/limidus/kdb/go/kdb/client"
@@ -23,6 +25,10 @@ type xnsPart struct {
 	Base      string                     `json:"base"`
 	Writes    map[string]json.RawMessage `json:"writes"`
 	Deletes   []string                   `json:"deletes"`
+	// Values sets a written document's value, hex-encoded by id; ClearValues clears it. Both
+	// name ids in Writes.
+	Values      map[string]string `json:"values"`
+	ClearValues []string          `json:"clearValues"`
 }
 
 // xnsOutcome is what commit-across prints: the commit per namespace, or who refused and why.
@@ -30,7 +36,9 @@ type xnsOutcome struct {
 	Commits  map[string]string `json:"commits,omitempty"`
 	Refused  string            `json:"refused,omitempty"`
 	Conflict bool              `json:"conflict,omitempty"`
-	Error    string            `json:"error,omitempty"`
+	// ValueTooLarge: the refusal was VALUE_TOO_LARGE.
+	ValueTooLarge bool   `json:"valueTooLarge,omitempty"`
+	Error         string `json:"error,omitempty"`
 }
 
 // commitAcross runs one client.CommitAcross over the sessionless TX_COMMIT_MULTI frame and
@@ -48,7 +56,15 @@ func commitAcross(ctx context.Context, cf commonFlags, partsJSON string) error {
 	for i, p := range parts {
 		tx := client.Transaction{Namespace: p.Namespace, BaseVersion: p.Base, Deletes: p.Deletes}
 		for id, body := range p.Writes {
-			tx.Writes = append(tx.Writes, client.DocWrite{DocID: id, JSON: body})
+			w := client.DocWrite{DocID: id, JSON: body, ClearValue: slices.Contains(p.ClearValues, id)}
+			if v, ok := p.Values[id]; ok {
+				raw, err := hex.DecodeString(v)
+				if err != nil {
+					return fmt.Errorf("--parts: value of %s: %w", id, err)
+				}
+				w.Value = raw
+			}
+			tx.Writes = append(tx.Writes, w)
 		}
 		txs[i] = tx
 	}
@@ -69,6 +85,8 @@ func commitAcross(ctx context.Context, cf commonFlags, partsJSON string) error {
 	}
 	out.Refused = refused.Namespace
 	out.Conflict = errors.Is(err, client.ErrConflict)
+	var tooLarge *client.ValueTooLargeError
+	out.ValueTooLarge = errors.As(err, &tooLarge)
 	out.Error = err.Error()
 	_ = json.NewEncoder(os.Stdout).Encode(out)
 	os.Exit(3)

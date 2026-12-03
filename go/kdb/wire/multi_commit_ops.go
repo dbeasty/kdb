@@ -16,6 +16,12 @@ type TxCommitMultiPart struct {
 	// TransactionBytes is wire.EncodeTransaction's encoding. A zero BaseVersion anchors the part
 	// on its namespace's head at commit time.
 	TransactionBytes []byte
+	// OpValues carries this part's write values raw beside TransactionBytes, exactly as
+	// TxCommitMessage.OpValues does for TX_COMMIT: each names a write whose valueMode is "set" and
+	// whose value is empty in TransactionBytes. Binary bodies only, sent only to a server that acked
+	// WireFeatureMultiOpValues; on the wire every part's values travel in one top-level field
+	// (TX_COMMIT_MULTI field 3), each naming its part by index.
+	OpValues []TxOpValue
 }
 
 // TxCommitMultiMessage commits several namespaces' transactions atomically.
@@ -83,6 +89,10 @@ func encodeMultiCommitMessage(msg Message) (payloadEnvelope, bool, error) {
 	case TxCommitMultiMessage:
 		parts := make([]txCommitMultiPartDto, len(m.Parts))
 		for i, p := range m.Parts {
+			if len(p.OpValues) > 0 {
+				// Binary bodies only: in JSON a write's value travels inside its transaction.
+				return payloadEnvelope{}, true, newDecodeError("TX_COMMIT_MULTI op values have no JSON form; put the values in the transactions")
+			}
 			parts[i] = txCommitMultiPartDto{Namespace: p.Namespace, TransactionBytes: p.TransactionBytes}
 		}
 		return payloadEnvelope{Kind: "txCommitMulti", TxCommitMulti: &txCommitMultiDto{

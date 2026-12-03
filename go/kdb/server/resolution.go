@@ -105,6 +105,7 @@ func (s *KdbServerRuntime) runConflictProcedure(name, sourceHash string, c peers
 		return peersync.Settlement{}, false, err
 	}
 	sides := [2]*string{c.Side0, c.Side1}
+	values := [2][]byte{c.Value0, c.Value1}
 	origins := [2]transaction.ConflictOrigin{c.Origin0, c.Origin1}
 	switch dec.Kind {
 	case script.DecideDefer:
@@ -118,15 +119,27 @@ func (s *KdbServerRuntime) runConflictProcedure(name, sourceHash string, c peers
 		return peersync.Settlement{}, true, nil
 	case script.DecideFork:
 		losing := 1 - dec.Side
-		f, ok := peersync.ForkOf(c.DocID, sides[losing], origins[losing].Commit)
+		// Each side keeps its whole state, value included: the kept side's at this id, the
+		// losing side's in the fork. Spelled out rather than left to the merge, which cannot tell
+		// two sides with the same body apart.
+		f, ok := peersync.ForkOf(c.DocID, sides[losing], values[losing], origins[losing].Commit)
 		if !ok {
 			// Nothing to fork: that side deleted the document, or its body is not an object.
 			return peersync.Settlement{}, false, fmt.Errorf("procedure asked to keep both sides of %s, but the other side cannot be forked", c.DocID)
 		}
-		return peersync.Settlement{Body: sides[dec.Side], Fork: f}, true, nil
+		return peersync.Settlement{Body: sides[dec.Side], Value: values[dec.Side], ValueSet: true, Fork: f}, true, nil
 	default:
 		return peersync.Settlement{}, false, fmt.Errorf("procedure returned an unknown decision")
 	}
+}
+
+// valueWrite writes body to id with its document value spelled out: set to value, or cleared when
+// there is none.
+func valueWrite(id codec.UUID, body string, value []byte) document.WriteOp {
+	if len(value) == 0 {
+		return document.WriteOp{DocID: id, Patch: body, ValueMode: document.ValueClear}
+	}
+	return document.WriteOp{DocID: id, Patch: body, Value: value, ValueMode: document.ValueSet}
 }
 
 func procedureOrigin(o transaction.ConflictOrigin) script.Origin {
@@ -175,60 +188,72 @@ func (e *ErrResolutionStale) Error() string {
 func (s *KdbServerRuntime) resolveProvisional(e peersync.ConflictEntry, choices map[codec.UUID]peersync.Choice, principal auth.Principal) (document.Commit, error) {
 	var ops []document.Op
 	var undecided, stale []string
+	// The displaced side's value, recorded with the decision; the kept side's is the document's.
+	lostValues := map[string][]byte{}
+	for _, d := range e.Details {
+		lostValues[d.DocumentID] = d.IncomingValue
+	}
 	for _, it := range e.Items {
 		id, err := codec.ParseUUID(it.DocumentID)
 		if err != nil {
 			return document.Commit{}, err
 		}
 		c, ok := choices[id]
+		cur, _, found, err := s.GetDocumentFull(s.Runtime.DefaultNamespace, id)
+		if err != nil {
+			return document.Commit{}, err
+		}
+		keptValue, lostValue := cur.Value, lostValues[it.DocumentID]
 		var body *string
+		// value is what the written document carries: every choice spells it out, because the
+		// write replaces the document (delete, then write), which would otherwise leave none.
+		var value []byte
 		var fork *peersync.ForkDoc
 		switch {
 		case !ok:
 			undecided = append(undecided, it.DocumentID)
 			continue
 		case c.Body != nil:
-			body = c.Body
+			// A new body keeps the document's value, as any write does.
+			body, value = c.Body, keptValue
 		case c.Delete:
 			body = nil
 		case c.Fork != nil:
 			keep, losing := it.LocalDoc, it.IncomingDoc
+			keepValue, losingValue := keptValue, lostValue
 			if c.Fork.Keep == "remote" {
 				keep, losing = it.IncomingDoc, it.LocalDoc
+				keepValue, losingValue = lostValue, keptValue
 			} else if c.Fork.Keep != "local" {
 				undecided = append(undecided, it.DocumentID)
 				continue
 			}
-			f, ok := peersync.ForkOf(id, losing, codec.Hash{})
+			f, ok := peersync.ForkOf(id, losing, losingValue, codec.Hash{})
 			if !ok {
 				// Nothing to fork: the losing side deleted the document, or is not an object.
 				undecided = append(undecided, it.DocumentID)
 				continue
 			}
-			body, fork = keep, f
+			body, value, fork = keep, keepValue, f
 		case c.Take == "local":
-			body = it.LocalDoc
+			body, value = it.LocalDoc, keptValue
 		case c.Take == "remote":
-			body = it.IncomingDoc
+			body, value = it.IncomingDoc, lostValue
 		default:
 			undecided = append(undecided, it.DocumentID)
 			continue
 		}
-		cur, _, found, err := s.GetDocument(s.Runtime.DefaultNamespace, id)
-		if err != nil {
-			return document.Commit{}, err
-		}
-		if found != (it.LocalDoc != nil) || (found && cur != *it.LocalDoc) {
+		if found != (it.LocalDoc != nil) || (found && cur.JSON != *it.LocalDoc) {
 			stale = append(stale, it.DocumentID)
 			continue
 		}
 		if body == nil {
 			ops = append(ops, document.DeleteOp{DocID: id})
 		} else {
-			ops = append(ops, document.DeleteOp{DocID: id}, document.WriteOp{DocID: id, Patch: *body})
+			ops = append(ops, document.DeleteOp{DocID: id}, valueWrite(id, *body, value))
 		}
 		if fork != nil {
-			ops = append(ops, document.WriteOp{DocID: fork.ID, Patch: fork.Body})
+			ops = append(ops, valueWrite(fork.ID, fork.Body, fork.Value))
 		}
 	}
 	if len(undecided) > 0 {
