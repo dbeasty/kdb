@@ -383,11 +383,13 @@ func ResolveConflict(env IngestEnv, id string, choices map[codec.UUID]Choice) (I
 			// No origin: an operator's choice is made on one node, and the merge it produces is
 			// what the others fast-forward to, so the fork needs no back-reference to a commit
 			// for two nodes to agree on it.
-			f, ok := ForkOf(docID, opBody(losing), codec.Hash{})
+			// Both sides keep their whole state: the kept one its value at this id, the losing one
+			// its value in the fork.
+			f, ok := ForkOf(docID, opBody(losing), opValue(losing), codec.Hash{})
 			if !ok {
 				return Settlement{}, false
 			}
-			return Settlement{Body: opBody(keep), Fork: f}, true
+			return Settlement{Body: opBody(keep), Value: opValue(keep), ValueSet: true, Fork: f}, true
 		case c.Take == "local":
 			return Settlement{Body: opBody(local)}, true
 		case c.Take == "remote":

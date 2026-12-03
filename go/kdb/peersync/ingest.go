@@ -492,9 +492,9 @@ func (env IngestEnv) noteProvisional(m document.Commit, ids []codec.UUID) error 
 			return err
 		}
 	}
-	merged := map[codec.UUID]*string{}
+	merged := map[codec.UUID]docVal{}
 	for _, op := range m.Operations {
-		merged[opDocID(op)] = opBody(op)
+		merged[opDocID(op)] = docVal{body: opBody(op), value: opValue(op)}
 	}
 	e := ConflictEntry{
 		ID: ConflictID(ConflictProvisional, env.NamespaceID, m.Hash.Hex()), Kind: ConflictProvisional,
@@ -505,10 +505,13 @@ func (env IngestEnv) noteProvisional(m document.Commit, ids []codec.UUID) error 
 		e.Authority, e.AuthorityNode = true, a.Node
 	}
 	for _, id := range ids {
-		kept, keptAt, lost, lostAt := v0[id].body, p0, v1[id].body, p1
-		if !sameBody(merged[id], kept) {
-			kept, keptAt, lost, lostAt = lost, lostAt, kept, keptAt
+		// The kept side is the one the merge's state is; by body when neither matches whole (the
+		// two sides' bodies are the same and the value the merge carries is neither's).
+		keptV, keptAt, lostV, lostAt := v0[id], p0, v1[id], p1
+		if !sameDoc(merged[id], keptV) && (sameDoc(merged[id], lostV) || !sameBody(merged[id].body, keptV.body)) {
+			keptV, keptAt, lostV, lostAt = lostV, lostAt, keptV, keptAt
 		}
+		kept, lost := keptV.body, lostV.body
 		oKept, err := vi.origin(keptAt, id)
 		if err != nil {
 			return err
@@ -526,6 +529,7 @@ func (env IngestEnv) noteProvisional(m document.Commit, ids []codec.UUID) error 
 		e.Details = append(e.Details, ConflictDetail{
 			DocumentID: id.String(), Base: base[id].body,
 			LocalOrigin: conflictOrigin(env.DAG, oKept), IncomingOrigin: conflictOrigin(env.DAG, oLost),
+			IncomingValue: lostV.value,
 		})
 	}
 	if prev, ok := env.Conflicts.Get(e.ID); ok && prev.Kind == ConflictProvisional {

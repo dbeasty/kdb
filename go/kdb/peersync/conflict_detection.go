@@ -89,7 +89,7 @@ type ResolutionOptions struct {
 	// ConflictPolicyCustom consults Resolver once per conflicting document.
 	Policy transaction.ConflictPolicy
 	// Choose, when set, decides every same-document conflict before Policy is consulted: given a
-	// document's final operation on each side, it returns how the merge settles it, or false to
+	// document's final operation on each side (a write carries that side's document value), it returns how the merge settles it, or false to
 	// leave the conflict reported. It is how an operator's resolution of a queued conflict is
 	// applied (see ResolveConflict) - an explicit local/remote choice, not a policy, so unlike
 	// Resolver it is told which side is which.
@@ -132,6 +132,9 @@ type ProcedureConflict struct {
 	Base *string
 	// Side0 and Side1 are the two sides' bodies; nil where that side deleted the document.
 	Side0, Side1 *string
+	// Value0 and Value1 are the two sides' document values beside their bodies (nil for none). A
+	// procedure decides by body; a fork keeps the losing side's value with it (ForkOf).
+	Value0, Value1 []byte
 	// Origin0 and Origin1 are the writes that produced each side.
 	Origin0, Origin1 transaction.ConflictOrigin
 }

@@ -228,7 +228,7 @@ func TestProcedureForkKeepsBothSidesOnBothNodes(t *testing.T) {
 	if kept == losing {
 		losing = `{"qty":5}`
 	}
-	forkID := peersync.ForkID(doc, losing)
+	forkID := peersync.ForkID(doc, losing, nil)
 	for name, rt := range map[string]*KdbServerRuntime{"A": a.data, "B": b.data} {
 		got := docBody(t, rt, forkID)
 		if !strings.Contains(got, `"conflictOf"`) || !strings.Contains(got, doc.String()) {

@@ -326,7 +326,10 @@ func (c *ResolutionChain) Hash() string {
 // the merge's first parent's (the lower head hash), so evaluation does not depend on which node
 // is doing it.
 type conflictSides struct {
-	body   [2]*string
+	body [2]*string
+	// value is each side's document value beside its body (nil for none). Empty inside a virtual
+	// merge base, which settles bodies only.
+	value  [2][]byte
 	origin [2]codec.Hash
 	base   *string
 	// heads are the two heads being merged, in the same order. Zero inside a virtual merge base.
@@ -342,6 +345,9 @@ type conflictSides struct {
 // chainOutcome is what a chain made of one document.
 type chainOutcome struct {
 	winner *string
+	// value, when valueSet, is the document value winner carries (Settlement.ValueSet).
+	value    []byte
+	valueSet bool
 	// fork, when set, is the extra document that keeps the side winner displaced.
 	fork *ForkDoc
 	// decided: winner is the merged value. provisional additionally marks it as the authority's
@@ -375,6 +381,7 @@ func (c *ResolutionChain) resolve(d *dag.InMemoryCommitDag, docID codec.UUID, s 
 			st, decided, err := opts.Procedure(r.Name, r.SourceHash, ProcedureConflict{
 				DocID: docID, Base: s.base,
 				Side0: s.body[0], Side1: s.body[1],
+				Value0: s.value[0], Value1: s.value[1],
 				Origin0: conflictOrigin(d, s.origin[0]), Origin1: conflictOrigin(d, s.origin[1]),
 			})
 			switch {
@@ -385,7 +392,7 @@ func (c *ResolutionChain) resolve(d *dag.InMemoryCommitDag, docID codec.UUID, s 
 				// other node may merge; this one fast-forwards to that merge later.
 				return chainOutcome{held: true, reason: "procedure " + r.Name + ": " + err.Error()}
 			case decided:
-				return chainOutcome{winner: st.Body, fork: st.Fork, decided: true}
+				return chainOutcome{winner: st.Body, value: st.Value, valueSet: st.ValueSet, fork: st.Fork, decided: true}
 			}
 		case RuleSourcePriority:
 			if i, ok := sourcePriority(d, r.Nodes, s.origin); ok {

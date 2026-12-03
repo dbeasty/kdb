@@ -2,6 +2,7 @@ package peersync
 
 import (
 	"bytes"
+	"encoding/hex"
 	"fmt"
 	"sort"
 
@@ -129,12 +130,19 @@ func laterOrigin(d *dag.InMemoryCommitDag, a, b codec.Hash) bool {
 	return bytes.Compare(a.Bytes[:], b.Bytes[:]) > 0
 }
 
-// Settlement is how one conflicting document is settled: the value the merge writes for it - nil
+// Settlement is how one conflicting document is settled: the body the merge writes for it - nil
 // deletes it - and, when the settlement keeps both sides rather than choosing between them, the
 // extra document the other side is written to.
+//
+// Value, when ValueSet, is the document value the settled document carries (nil for none). Left
+// unset, the merge picks it (conflictValue): the value follows the side whose body won. A
+// settlement that names a side - a fork does - spells it out, because two sides whose bodies are
+// the same and whose values differ cannot be told apart by body.
 type Settlement struct {
-	Body *string
-	Fork *ForkDoc
+	Body     *string
+	Value    []byte
+	ValueSet bool
+	Fork     *ForkDoc
 }
 
 // ForkDoc keeps a conflict's losing side rather than discarding it: the same content under an id
@@ -144,26 +152,40 @@ type Settlement struct {
 // a paragraph; a rule that keeps one throws the other away, and nothing in the store records that
 // it ever existed. A fork keeps both, and the back-reference is what lets an application find
 // them and put the question to a person.
+//
+// Value is the losing side's document value, nil for none: the fork keeps the whole state it
+// displaced, not just the body. For passwordjar the value is the secret, and a fork holding only
+// the body would lose it without a trace.
 type ForkDoc struct {
-	ID   codec.UUID
-	Body string
+	ID    codec.UUID
+	Body  string
+	Value []byte
 }
 
 // ConflictOfField is the back-reference a forked document carries.
 const ConflictOfField = "conflictOf"
 
-// ForkID derives the id a fork holding body, split from docID, gets. It is a function of what the
-// fork holds, so two nodes settling the same conflict the same way write the same document - and
-// so a conflict that recurs with the same losing content forks to the same id rather than to a
-// new one every merge.
-func ForkID(docID codec.UUID, body string) codec.UUID {
-	return codec.DerivedUUID("kdb:fork/1:" + docID.String() + ":" + body)
+// ForkID derives the id a fork holding body and value, split from docID, gets. It is a function of
+// what the fork holds, so two nodes settling the same conflict the same way write the same
+// document - and so a conflict that recurs with the same losing content forks to the same id
+// rather than to a new one every merge.
+//
+// The value is part of what the fork holds. Without it, a later conflict losing the same body
+// with another value would land on the id of the earlier fork, which a merge writes only once
+// (forkWritten), and that value would be dropped. A fork without a value keeps the id it always
+// had.
+func ForkID(docID codec.UUID, body string, value []byte) codec.UUID {
+	if len(value) == 0 {
+		return codec.DerivedUUID("kdb:fork/1:" + docID.String() + ":" + body)
+	}
+	return codec.DerivedUUID("kdb:fork/2:" + docID.String() + ":" + hex.EncodeToString(value) + ":" + body)
 }
 
-// ForkOf builds the fork that keeps losing, written by origin. It refuses a side that is not
-// there to keep - a delete has no content - and one that is not a JSON object, which could not
-// carry the back-reference. Refusing leaves the document undecided rather than guessing.
-func ForkOf(docID codec.UUID, losing *string, origin codec.Hash) (*ForkDoc, bool) {
+// ForkOf builds the fork that keeps losing (with its document value, nil for none), written by
+// origin. It refuses a side that is not there to keep - a delete has no content - and one that is
+// not a JSON object, which could not carry the back-reference. Refusing leaves the document
+// undecided rather than guessing.
+func ForkOf(docID codec.UUID, losing *string, value []byte, origin codec.Hash) (*ForkDoc, bool) {
 	if losing == nil {
 		return nil, false
 	}
@@ -188,7 +210,10 @@ func ForkOf(docID codec.UUID, losing *string, origin codec.Hash) (*ForkDoc, bool
 		out.Keys = append(out.Keys, ConflictOfField)
 	}
 	out.Fields[ConflictOfField] = ref
-	return &ForkDoc{ID: ForkID(docID, *losing), Body: kdbjson.ToJSONString(out)}, true
+	if len(value) == 0 {
+		value = nil
+	}
+	return &ForkDoc{ID: ForkID(docID, *losing, value), Body: kdbjson.ToJSONString(out), Value: value}, true
 }
 
 // valueIndex answers "what is document id at commit x" under replay semantics: every commit's
@@ -481,7 +506,11 @@ func resolveDivergedLocked(
 		}
 		for _, dd := range conflicting {
 			if st, ok := r.out[dd.id]; ok {
-				mergedValue[dd.id] = conflictValue(d, dd, st.Body)
+				if st.ValueSet {
+					mergedValue[dd.id] = st.Value
+				} else {
+					mergedValue[dd.id] = conflictValue(d, dd, st.Body)
+				}
 			}
 		}
 		for id, st := range r.out {
@@ -517,7 +546,7 @@ func resolveDivergedLocked(
 		if written {
 			continue
 		}
-		op := document.WriteOp{DocID: f.ID, Patch: f.Body}
+		op := docOp(f.ID, &f.Body, f.Value)
 		storageWrites[f.ID], commitOps[f.ID] = op, op
 	}
 	// An unrelated merge has no base commit; the zero hash says so, the same on every node.
@@ -578,6 +607,10 @@ type ConflictDetail struct {
 	Reason         string                     `json:"reason,omitempty"`
 	LocalOrigin    transaction.ConflictOrigin `json:"localOrigin"`
 	IncomingOrigin transaction.ConflictOrigin `json:"incomingOrigin"`
+	// IncomingValue, on a provisional decision, is the document value of the side the merge
+	// displaced (nil for none): taking that side, or forking it, gives it its value back. The kept
+	// side's value is the one the document holds.
+	IncomingValue []byte `json:"incomingValue,omitempty"`
 }
 
 // resolveConflicting decides each genuinely conflicting document per the resolution options,
@@ -591,7 +624,7 @@ func resolveConflicting(d *dag.InMemoryCommitDag, vi valueIndex, localHead, inco
 	if opts.Choose != nil {
 		var rest []divergedDoc
 		for _, dd := range pending {
-			if st, ok := opts.Choose(dd.id, bodyOp(dd.id, dd.local), bodyOp(dd.id, dd.remote)); ok {
+			if st, ok := opts.Choose(dd.id, docOp(dd.id, dd.local, dd.localValue), docOp(dd.id, dd.remote, dd.remoteValue)); ok {
 				out[dd.id] = st
 			} else {
 				rest = append(rest, dd)
@@ -622,7 +655,7 @@ func resolveConflicting(d *dag.InMemoryCommitDag, vi valueIndex, localHead, inco
 			o := opts.Chain.resolve(d, dd.id, s, opts)
 			switch {
 			case o.decided:
-				out[dd.id] = Settlement{Body: o.winner, Fork: o.fork}
+				out[dd.id] = Settlement{Body: o.winner, Value: o.value, ValueSet: o.valueSet, Fork: o.fork}
 				if o.provisional {
 					provisional = append(provisional, dd.id)
 				}
@@ -719,9 +752,10 @@ func resolveConflicting(d *dag.InMemoryCommitDag, vi valueIndex, localHead, inco
 // canonicalSides orders a conflicting document's sides by the merge's parents: side 0 is the
 // first parent's.
 func canonicalSides(dd divergedDoc, localFirst bool) conflictSides {
-	s := conflictSides{body: [2]*string{dd.local, dd.remote}, origin: [2]codec.Hash{dd.localOrig, dd.remoteOrig}, base: dd.base}
+	s := conflictSides{body: [2]*string{dd.local, dd.remote}, value: [2][]byte{dd.localValue, dd.remoteValue}, origin: [2]codec.Hash{dd.localOrig, dd.remoteOrig}, base: dd.base}
 	if !localFirst {
 		s.body[0], s.body[1] = s.body[1], s.body[0]
+		s.value[0], s.value[1] = s.value[1], s.value[0]
 		s.origin[0], s.origin[1] = s.origin[1], s.origin[0]
 	}
 	return s
