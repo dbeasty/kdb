@@ -31,6 +31,25 @@ import kotlinx.coroutines.runBlocking
 
 private const val DEFAULT_MEMORY_BUDGET: Long = 64L * 1024 * 1024
 
+/**
+ * Records that [namespaceId] under [dataRoot] holds document values - the marker's
+ * `features: ["document-values"]`, as [openFileRuntime] writes it when values are turned on - and
+ * turns them on in [runtime], which must be that namespace's file runtime. For a writer that takes
+ * values it did not decide on itself (a replica holding what its host sends): call it before the
+ * first value is written, so no build that knows the marker opens them without understanding them.
+ * A no-op once marked.
+ */
+public fun markDocumentValues(
+    runtime: EmbeddedKdbRuntime,
+    dataRoot: String,
+    namespaceId: String,
+) {
+    if (!NamespaceMarker.hasFeature(dataRoot, namespaceId, FEATURE_DOCUMENT_VALUES)) {
+        NamespaceMarker.addFeature(dataRoot, namespaceId, FEATURE_DOCUMENT_VALUES)
+    }
+    runtime.documentValuesOn = true
+}
+
 public fun openFileRuntime(
     dataRoot: String,
     catalog: String,

@@ -308,8 +308,8 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
 ## Item 1 as built (part 3: peer sync)
 
 - **Capability.** `values` (`wire.SyncCapValues`), in `HostCapabilities` and so in
-  `ClientCapabilities`; a projection session offers it too. Kotlin's peer sync and replica never
-  offer it.
+  `ClientCapabilities`; a projection session offers it too. Kotlin's peer sync (`SyncV2.CAP_VALUES`,
+  host and client) and the Kotlin replica offer it as well.
 - **Frames.** Every document a peer-sync frame carries gets an optional `value` field (base64,
   like the envelope's other byte fields, and absent without a value, so frames without values are
   unchanged): `SNAPSHOT_PAGE`, `GRAFT_PUSH`, `OBJECT_FETCH_RESULT` and `PROJECT_PAGE` documents
@@ -352,10 +352,50 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
   whose body won. When both sides' bodies are the same (or the settled body is a field merge) and
   the values differ, the later write wins (origin commit timestamp, then hash), the same on every
   node.
-- **Kotlin.** Its host serves only snapshot pages: a document with a value is refused with
-  `DocumentValueNotSyncableException` (`UNSUPPORTED`), where it used to go out as JSON alone. Its
-  frame decoder and the replica's refuse a page document that carries `value`. Kotlin doesn't
-  carry values over peer sync yet.
+- **Kotlin peer sync (kdb-peer-sync).** Of the document frames it speaks only `SNAPSHOT_PAGE`;
+  commits carry values in their writes already (`KdbOp.Write.value`, in the commit codec).
+  - `SnapshotDoc.value` is the optional base64 `value`, encoded and decoded as Go writes it. The
+    host sends each document's value to a peer that agreed `values`; to any other it refuses the
+    page (`DocumentValueNotSyncableException`, `UNSUPPORTED`). A value counts toward the page
+    budget.
+  - A snapshot bootstrap builds each `KdbDocument` with its value, so the install's tree check
+    covers it; `installSnapshot` stores the framed body (`KdbDocumentBody`), as the file runtime's
+    `FileSnapshotPersistence` already did.
+  - Values off on the receiver: `PeerSyncNamespace.documentValuesOn` (from
+    `PeerClientConfig`/`PeerHostConfig`, wired to `EmbeddedKdbRuntime.documentValuesOn` in
+    kdb-service and the CLI) refuses a snapshot document, a pulled page or a pushed `REF_UPDATE`
+    whose commits write a value (`DocumentValuesOffException`, Go's `ErrValuesOff`), before
+    anything is stored. A namespace takes values when its marker records them, so a value that is
+    taken always lands where the marker already is.
+  - The CLI takes `--document-value-max-kb` (0 to 256), as kdb-service does.
+- **Kotlin replica (kdb-replica).** It offers `values` and holds them.
+  - `ReplicaDocument.value`; `Replica.document(ns, id)` reads JSON and value, and
+    `Replica.put(ns, id, json, value)` sets (or, with null, clears) one.
+  - Snapshot, `OBJECT_FETCH_RESULT` and `PROJECT_PAGE` documents decode `value`. Every document is
+    checked against its content hash with its value: an object-fetch body one by one, a snapshot
+    or squash by the tree it builds (`contentHash(id, json, value)`).
+  - Stored records are `contentHash ‖ KdbDocumentBody` (store-backed and projection namespaces),
+    so a record without a value is what it was. A fast-forward stages each write's value.
+  - A local commit's writes spell their value out (`resolveLocalValues`): a keep takes the value
+    held now, so a JSON `put` never drops a replicated value.
+  - The file-backed namespace (`FileReplicaNamespace`) records `document-values` in its marker
+    (`markDocumentValues`) before the first value is written, and keeps staged convergence
+    documents with their values.
+  - A projection holds its documents' values. Write-back still carries JSON: a local write keeps
+    the value, its base hash covers it, and a write that sets or clears a value on a projection is
+    refused rather than sent without it.
+- **Go↔Kotlin goldens.** `go/kdb/peersync/kotlin_golden_test.go` adds a hello offering `values`, a
+  `SNAPSHOT_FETCH` and a `SNAPSHOT_PAGE` whose documents carry (or lack) values over a commit whose
+  write carries one; `SyncV2AttachmentsTest` decodes and re-encodes them byte for byte.
+- **Kotlin tests.** `PeerSyncDocumentValuesTest` (kdb-embed: Kotlin↔Kotlin bootstrap and pull of
+  set, clear, value-only and keeping writes, a shallow re-serve, and the values-off refusals),
+  `SnapshotPagingTest`, and `LiveValuesTest` (kdb-replica against go/cmd/kdb-replicahost, which
+  now runs with values on and takes `value`/`clearValue` on `put`): snapshot, replay, squash,
+  local writes, a file replica's reopen and marker, and a projection with write-back.
+  `go/kdb/integration/values_peersync_interop_test.go` runs real processes both ways: the Kotlin
+  CLI bootstraps from a shallow Go node and pulls its commits (Go then opens Kotlin's directory and
+  reads the values), kdb-service serves a snapshot and commits to a fresh Go node and takes a Go
+  push, and each side refuses a peer without values and a namespace with values off.
 - **Tests.** `go/kdb/server/document_value_peersync_test.go` covers:
   - snapshot bootstrap under `history = full` and `none`, then a pull that clears and sets
     values, a keeping replace and a restart;
@@ -368,7 +408,6 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
   - A fork copy made by a "keep both" settlement holds the losing body without its value.
   - Write-back from a projection sends JSON and keeps the source's value; a value set on the
     projection doesn't go back.
-  - Kotlin peer sync of values.
 
 ## Item 1 as built (part 4: the Kotlin server)
 

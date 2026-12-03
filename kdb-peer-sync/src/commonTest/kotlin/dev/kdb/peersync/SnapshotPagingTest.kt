@@ -70,7 +70,7 @@ class SnapshotPagingTest {
                 var seen = 0
                 while (true) {
                     val want = oldPage(tree, cursor, budget, fetch)
-                    val got = snapshotPageDocs(tree, cursor, budget, "head", fetch)
+                    val got = snapshotPageDocs(tree, cursor, budget, "head", false, fetch)
                     assertEquals(want, got, "budget=$budget page=$pages cursor=$cursor")
                     seen += got.first.size
                     pages++
@@ -97,7 +97,7 @@ class SnapshotPagingTest {
                 )
             for (c in cursors) {
                 for (budget in listOf(1, 2048, 1 shl 30)) {
-                    assertEquals(oldPage(tree, c, budget, fetch), snapshotPageDocs(tree, c, budget, "head", fetch), "cursor=\"$c\" budget=$budget")
+                    assertEquals(oldPage(tree, c, budget, fetch), snapshotPageDocs(tree, c, budget, "head", false, fetch), "cursor=\"$c\" budget=$budget")
                 }
             }
         }
@@ -107,19 +107,41 @@ class SnapshotPagingTest {
         runTest {
             val bodies = corpus(10, 3)
             val tree = treeOf(bodies)
-            val e = runCatching { snapshotPageDocs(tree, "", 1 shl 20, "abc") { ids -> ids.map { null } } }.exceptionOrNull()
+            val e = runCatching { snapshotPageDocs(tree, "", 1 shl 20, "abc", false) { ids -> ids.map { null } } }.exceptionOrNull()
             assertTrue(e is PeerSyncException && e.message!!.contains("of abc has no body here"), "$e")
         }
 
     @Test
-    fun documentWithAValueIsRefusedNotDropped() =
+    fun documentWithAValueIsRefusedToAPeerWithoutValues() =
         runTest {
             val bodies = corpus(10, 3)
             val tree = treeOf(bodies)
             val e =
                 runCatching {
-                    snapshotPageDocs(tree, "", 1 shl 20, "abc") { ids -> ids.map { KdbDocument(it, "{}", byteArrayOf(1, 2)) } }
+                    snapshotPageDocs(tree, "", 1 shl 20, "abc", false) { ids -> ids.map { KdbDocument(it, "{}", byteArrayOf(1, 2)) } }
                 }.exceptionOrNull()
             assertTrue(e is DocumentValueNotSyncableException, "$e")
+        }
+
+    @Test
+    fun documentsCarryTheirValuesToAPeerWithValues() =
+        runTest {
+            val bodies = corpus(10, 3)
+            val tree = treeOf(bodies)
+            // Every other document has a value; the rest have none (and send none).
+            val values = bodies.keys.withIndex().associate { (i, id) -> id to if (i % 2 == 0) byteArrayOf(i.toByte(), 0, -1) else null }
+            val (docs, done) =
+                snapshotPageDocs(tree, "", 1 shl 20, "abc", true) { ids -> ids.map { KdbDocument(it, bodies.getValue(it), values[it]) } }
+            assertTrue(done)
+            assertEquals(bodies.size, docs.size)
+            for (d in docs) {
+                val want = values.getValue(KdbUuid.fromString(d.docId))
+                assertEquals(want?.toList(), d.value?.toList(), d.docId)
+            }
+            // A value counts toward the page budget: a 1-byte budget still takes one document, and
+            // one whose value alone exceeds the budget closes the page after it.
+            val big = ByteArray(5000) { 7 }
+            val (first, _) = snapshotPageDocs(tree, "", 1000, "abc", true) { ids -> ids.map { KdbDocument(it, "{}", big) } }
+            assertEquals(1, first.size)
         }
 }

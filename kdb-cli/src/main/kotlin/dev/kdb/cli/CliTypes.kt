@@ -17,6 +17,13 @@ public data class CliConfig(
     val nodeId: String = "local",
     val quiet: Boolean = false,
     val productConfig: KdbProductConfig = KdbProductConfig.DEFAULT,
+    /**
+     * `--document-value-max-kb`: the cap on a document value, 0 (off) to 256 KiB, as kdb-service's
+     * flag. Turning values on marks the namespace (meta.json `features: ["document-values"]`), and a
+     * marked namespace takes values from then on; a peer sync bringing values into a namespace that
+     * takes none is refused.
+     */
+    val documentValueMaxKB: Int = 0,
 )
 
 public class CliRuntime(
@@ -57,7 +64,11 @@ public class CliRuntime(
             )
         }
         val catalog = NamespacePaths.catalogFromNamespace(namespaceId)
-        val next = openFileRuntime(config.dataDir, catalog, namespaceId, acquireDirectoryLock = false)
+        val next =
+            openFileRuntime(
+                config.dataDir, catalog, namespaceId, acquireDirectoryLock = false,
+                documentValueMaxBytes = config.documentValueMaxKB shl 10,
+            )
         try {
             kotlinx.coroutines.runBlocking { embedded.indexManager.registryFor(this@CliRuntime.namespaceId).flushAll() }
         } catch (_: Exception) {
@@ -83,6 +94,7 @@ public fun openCliRuntime(config: CliConfig, namespaceId: String): CliRuntime {
             catalog,
             namespaceId,
             acquireDirectoryLock = false,
+            documentValueMaxBytes = config.documentValueMaxKB shl 10,
         ),
         lockLease,
     )
@@ -131,6 +143,7 @@ private fun parseCoreArgs(args: Array<String>): Pair<CliConfig, CliCommand?> {
     var quiet = false
     var configPath: String? = null
     var peerSyncEnabled: Boolean? = null
+    var documentValueMaxKB = 0
     val rest = mutableListOf<String>()
     var i = 0
     while (i < args.size) {
@@ -155,6 +168,12 @@ private fun parseCoreArgs(args: Array<String>): Pair<CliConfig, CliCommand?> {
                 quiet = true
                 i++
             }
+            "--document-value-max-kb" -> {
+                val raw = args.getOrNull(++i)
+                documentValueMaxKB = raw?.toIntOrNull()?.takeIf { it in 0..256 }
+                    ?: throw IllegalArgumentException("--document-value-max-kb takes 0 (off) to 256, not ${raw ?: "nothing"}")
+                i++
+            }
             else -> {
                 rest += args[i]
                 i++
@@ -173,6 +192,7 @@ private fun parseCoreArgs(args: Array<String>): Pair<CliConfig, CliCommand?> {
             dataDir = resolvedDataDir,
             quiet = quiet,
             productConfig = productConfig,
+            documentValueMaxKB = documentValueMaxKB,
         )
     if (rest.isEmpty()) return config to null
     if (rest[0] == "file") return config to null

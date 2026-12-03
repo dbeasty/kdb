@@ -120,16 +120,19 @@ type opDto struct {
 }
 
 type command struct {
-	Op      string  `json:"op"`
-	NS      string  `json:"ns"`
-	ID      string  `json:"id"`
-	JSON    string  `json:"json"`
-	Ops     []opDto `json:"ops"`
-	Commits int     `json:"commits"`
-	Docs    int     `json:"docs"`
-	Name    string  `json:"name"`
-	Mime    string  `json:"mime"`
-	Text    string  `json:"text"`
+	Op   string `json:"op"`
+	NS   string `json:"ns"`
+	ID   string `json:"id"`
+	JSON string `json:"json"`
+	// Value (base64) sets the put document's value; ClearValue clears it. Neither keeps it.
+	Value      []byte  `json:"value"`
+	ClearValue bool    `json:"clearValue"`
+	Ops        []opDto `json:"ops"`
+	Commits    int     `json:"commits"`
+	Docs       int     `json:"docs"`
+	Name       string  `json:"name"`
+	Mime       string  `json:"mime"`
+	Text       string  `json:"text"`
 }
 
 type host struct {
@@ -170,7 +173,14 @@ func (h *host) handle(c command) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		head, err := h.commit(c.NS, []document.Op{document.WriteOp{DocID: id, Patch: c.JSON}})
+		w := document.WriteOp{DocID: id, Patch: c.JSON}
+		switch {
+		case len(c.Value) > 0:
+			w.Value, w.ValueMode = c.Value, document.ValueSet
+		case c.ClearValue:
+			w.ValueMode = document.ValueClear
+		}
+		head, err := h.commit(c.NS, []document.Op{w})
 		return map[string]string{"head": head.Hex()}, err
 	case "commit":
 		var ops []document.Op
@@ -218,19 +228,23 @@ func (h *host) handle(c command) (any, error) {
 			return nil, err
 		}
 		docs := map[string]string{}
+		values := map[string][]byte{} // the documents that have a value; base64 in JSON
 		var ferr error
 		tree.Walk(func(id codec.UUID, _ codec.Hash) bool {
-			body, _, found, err := rt.GetDocument(c.NS, id)
+			doc, _, found, err := rt.GetDocumentFull(c.NS, id)
 			if err != nil {
 				ferr = err
 				return false
 			}
 			if found {
-				docs[id.String()] = body
+				docs[id.String()] = doc.JSON
+				if len(doc.Value) > 0 {
+					values[id.String()] = doc.Value
+				}
 			}
 			return true
 		})
-		return map[string]any{"docs": docs}, ferr
+		return map[string]any{"docs": docs, "values": values}, ferr
 	case "attach", "detach":
 		rt, err := h.runtime(c.NS)
 		if err != nil {
@@ -319,7 +333,12 @@ func main() {
 	var err error
 	const primaryNS = "replicahost/primary"
 	if *dir != "" {
-		if fileHost, err = embed.OpenFileHost(*dir, embed.FileRuntimeOptionsFromEnv()); err == nil {
+		opts := embed.FileRuntimeOptionsFromEnv()
+		if opts.DocumentValueMaxBytes == 0 {
+			// Values on, as a passwordjar deployment has them: replicas see documents with values.
+			opts.DocumentValueMaxBytes = embed.DefaultDocumentValueMaxBytes
+		}
+		if fileHost, err = embed.OpenFileHost(*dir, opts); err == nil {
 			rt, err = fileHost.Namespace(embed.CatalogFromNamespace(primaryNS), primaryNS, schema.None())
 		}
 	} else {

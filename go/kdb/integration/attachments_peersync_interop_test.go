@@ -196,6 +196,8 @@ func headLine(status string) string {
 type kdbService struct {
 	cmd  *exec.Cmd
 	peer string
+	// sql is the service's SQL wire listener (ws://.../kdb), for a Go client.
+	sql string
 }
 
 func freePort(t *testing.T) int {
@@ -209,15 +211,19 @@ func freePort(t *testing.T) int {
 }
 
 // startKdbService runs kdb-service over dir until it says it listens, in its own process group so
-// stop ends the JVM gradle started, not just gradle.
-func startKdbService(t *testing.T, repo, dir, ns string) *kdbService {
+// stop ends the JVM gradle started, not just gradle. extra are more service flags.
+func startKdbService(t *testing.T, repo, dir, ns string, extra ...string) *kdbService {
 	t.Helper()
 	port := freePort(t)
 	listen := fmt.Sprintf("ws://127.0.0.1:%d/kdb?bind=true", port)
 	// The SQL listener too gets a free port: its default (7444) may be another node's.
-	sql := fmt.Sprintf("ws://127.0.0.1:%d/kdb?bind=true", freePort(t))
-	cmd := exec.Command(filepath.Join(repo, "gradlew"), ":kdb-service:runService", "--quiet",
-		"--args=--data-dir "+dir+" --namespace "+ns+" --peer-sync --listen-ws "+listen+" --listen-sql-ws "+sql)
+	sqlPort := freePort(t)
+	sql := fmt.Sprintf("ws://127.0.0.1:%d/kdb?bind=true", sqlPort)
+	args := "--data-dir " + dir + " --namespace " + ns + " --peer-sync --listen-ws " + listen + " --listen-sql-ws " + sql
+	if len(extra) > 0 {
+		args += " " + strings.Join(extra, " ")
+	}
+	cmd := exec.Command(filepath.Join(repo, "gradlew"), ":kdb-service:runService", "--quiet", "--args="+args)
 	cmd.Dir = repo
 	cmd.Env = append(os.Environ(), "TERM=dumb")
 	inOwnProcessGroup(cmd)
@@ -229,7 +235,7 @@ func startKdbService(t *testing.T, repo, dir, ns string) *kdbService {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	s := &kdbService{cmd: cmd, peer: fmt.Sprintf("ws://127.0.0.1:%d/kdb", port)}
+	s := &kdbService{cmd: cmd, peer: fmt.Sprintf("ws://127.0.0.1:%d/kdb", port), sql: fmt.Sprintf("ws://127.0.0.1:%d/kdb", sqlPort)}
 	ready := make(chan error, 1)
 	var mu sync.Mutex
 	var seen []string

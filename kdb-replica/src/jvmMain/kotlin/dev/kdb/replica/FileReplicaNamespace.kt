@@ -17,6 +17,7 @@ import dev.kdb.embed.installSnapshot
 import dev.kdb.embed.installSquash
 import dev.kdb.jdbc.file.DataDirectoryLockRegistry
 import dev.kdb.jdbc.file.NamespacePaths
+import dev.kdb.jdbc.file.markDocumentValues
 import dev.kdb.jdbc.file.openFileRuntime
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -66,7 +67,7 @@ public class FileReplicaNamespace private constructor(
     @kotlin.concurrent.Volatile private var headHex: String = meta.head!!
 
     /** A convergence's documents (null: deleted) and attachment sets, applied at [finishConverge]. */
-    private val stagedDocs = LinkedHashMap<KdbUuid, String?>()
+    private val stagedDocs = LinkedHashMap<KdbUuid, KdbDocument?>()
     private var stagedAttachments: AttachmentTable? = null
     private var stagedTree: DocumentTree? = null
 
@@ -131,11 +132,29 @@ public class FileReplicaNamespace private constructor(
 
     override suspend fun headCommit(): ReplicaCommit? = commit(headHex)
 
-    override suspend fun get(id: String): String? {
+    override suspend fun get(id: String): String? = held(id)?.json
+
+    override suspend fun document(id: String): ReplicaDocument? =
+        held(id)?.let { ReplicaDocument(id.lowercase(), it.json, it.value?.takeIf { v -> v.isNotEmpty() }) }
+
+    private suspend fun held(id: String): KdbDocument? {
         val u = parseUuid(id)
         if (stagedDocs.containsKey(u)) return stagedDocs[u]
-        return rt.storage.getDocument(this.id, u, mainTree().treeHash)?.json
+        return rt.storage.getDocument(this.id, u, mainTree().treeHash)
     }
+
+    /**
+     * Before [docs] are written: if one has a value, the namespace's marker records that it holds
+     * values (`document-values`, as Go's and Kotlin's runtimes record it when values are turned on),
+     * so the directory is never opened by a build that knows the marker without understanding them.
+     * A replica takes whatever values its host sends; it has no cap of its own.
+     */
+    private fun markIfValues(docs: Iterable<KdbDocument>) {
+        if (!rt.documentValuesOn && docs.any { it.value?.isNotEmpty() == true }) markDocumentValues(rt, dataDir, id)
+    }
+
+    private fun writtenDocs(ops: Iterable<KdbOp>): List<KdbDocument> =
+        ops.filterIsInstance<KdbOp.Write>().map { KdbDocument(it.docId, it.patch, it.value) }
 
     override suspend fun contentHashOf(id: String): String? = currentTree().hashFor(parseUuid(id))?.toHex()
 
@@ -146,7 +165,7 @@ public class FileReplicaNamespace private constructor(
             currentTree().entries.keys.asSequence().map { it.toString() }
                 .filter { (lo == null || it > lo) && (hi == null || it < hi) }
                 .sorted().take(limit).toList()
-        return ids.mapNotNull { i -> get(i)?.let { ReplicaDocument(i, it) } }
+        return ids.mapNotNull { i -> document(i) }
     }
 
     override suspend fun fastForward(commits: List<ReplicaCommit>, target: String): List<String> =
@@ -183,6 +202,7 @@ public class FileReplicaNamespace private constructor(
                 }
             if (attRoot != tip.attachmentRoot) throw AttachmentRootMismatchException(target, tip.attachmentRoot, attRoot)
 
+            markIfValues(writtenDocs(effect.values))
             for (c in ordered) rt.dag.putCommit(c.commit, requireParents = true)
             for ((docId, op) in effect) {
                 when (op) {
@@ -205,9 +225,11 @@ public class FileReplicaNamespace private constructor(
             if (meta.target != null) {
                 throw ReplicaBusyException("kdb replica: $name is being brought up to date; retry once it has synced")
             }
+            // Every write spells out its document's value: a keep takes the one held now.
+            val stored = resolveLocalValues(ops) { id -> document(id)?.value }
             val base = mainTree()
             val entries = HashMap(base.entries)
-            for (op in ops) {
+            for (op in stored) {
                 when (op) {
                     is KdbOp.Write -> entries[op.docId] = KdbDocument(op.docId, op.patch, op.value).contentHash
                     is KdbOp.Delete -> entries.remove(op.docId)
@@ -215,7 +237,7 @@ public class FileReplicaNamespace private constructor(
                 }
             }
             val tree = DocumentTree.build(entries).treeHash.toHex()
-            val attachmentRoot = rt.attachmentTableAt(rt.dag.head()).apply(ops).root?.toHex()
+            val attachmentRoot = rt.attachmentTableAt(rt.dag.head()).apply(stored).root?.toHex()
             val ts = if (nowMicros > meta.lastMicros) nowMicros else meta.lastMicros + 1
             val c =
                 ReplicaCommit.build(
@@ -224,13 +246,14 @@ public class FileReplicaNamespace private constructor(
                     transactionId = transactionId,
                     timestampMicros = ts,
                     authorNodeId = parseUuid(meta.nodeId),
-                    ops = ops,
+                    ops = stored,
                     treeHash = tree,
                     message = message,
                     attachmentRoot = attachmentRoot,
                 )
             writeMeta(meta.copy(pending = meta.pending + c.hash, lastMicros = ts))
-            for (op in ops) {
+            markIfValues(writtenDocs(stored))
+            for (op in stored) {
                 when (op) {
                     is KdbOp.Write -> rt.storage.putDocument(id, KdbDocument(op.docId, op.patch, op.value))
                     is KdbOp.Delete -> rt.storage.deleteDocument(id, op.docId)
@@ -264,14 +287,15 @@ public class FileReplicaNamespace private constructor(
         }
     }
 
-    override suspend fun applyConvergePage(docs: List<Pair<String, String?>>, after: String) {
+    override suspend fun applyConvergePage(docs: List<Pair<String, String?>>, after: String, values: Map<String, ByteArray>) {
         lock.withLock {
             val t = meta.target ?: error("kdb replica: not converging")
             val entries = HashMap(currentTree().entries)
             for ((docId, json) in docs) {
                 val u = parseUuid(docId)
-                stagedDocs[u] = json
-                if (json == null) entries.remove(u) else entries[u] = KdbDocument(u, json).contentHash
+                val doc = json?.let { KdbDocument(u, it, values[docId]?.takeIf { v -> v.isNotEmpty() }) }
+                stagedDocs[u] = doc
+                if (doc == null) entries.remove(u) else entries[u] = doc.contentHash
             }
             stagedTree = DocumentTree.build(entries)
             // The cursor is not durable: the pages are not either.
@@ -306,13 +330,14 @@ public class FileReplicaNamespace private constructor(
             val attRoot = currentAttachments().root?.toHex()
             if (attRoot != tip.attachmentRoot) throw AttachmentRootMismatchException(tip.hash, tip.attachmentRoot, attRoot)
             val table = currentAttachments()
+            val written = stagedDocs.values.filterNotNull()
+            markIfValues(written)
             if (rt.canInstallSnapshot(id)) {
                 // Nothing here yet: the target's documents are all staged.
-                val docs = stagedDocs.mapNotNull { (u, json) -> json?.let { KdbDocument(u, it) } }
                 val packed = if (table.root != null) AttachmentTable.pack(listOf(table)) else null
-                rt.installSnapshot(id, SnapshotState(tip.commit, docs, packed))
+                rt.installSnapshot(id, SnapshotState(tip.commit, written, packed))
             } else {
-                val changed = stagedDocs.mapNotNull { (u, json) -> json?.let { KdbDocument(u, it) } }
+                val changed = written
                 val deleted = stagedDocs.filterValues { it == null }.keys.toList()
                 rt.installSquash(id, SquashState(tip.commit, changed, deleted, table.takeIf { it.root != null }))
             }
