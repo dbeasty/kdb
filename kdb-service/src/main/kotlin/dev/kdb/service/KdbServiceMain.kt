@@ -164,6 +164,8 @@ public fun main(args: Array<String>) {
             // v2 peers fetch the namespace's attachment blobs (BLOB_FETCH) and upload theirs.
             blobs = runtime.peerBlobStore(config.namespace),
             snapshots = runtime.peerSnapshots(config.namespace),
+            // A peer's commit writing a value is refused unless the namespace takes values here.
+            documentValuesOn = { runtime.documentValuesOn },
         )
     val peerHostFactory = peerSyncHostFactory(wire, runtime.dag, runtime.storage, peerHostConfig, auth)
     val sqlHostFactory =

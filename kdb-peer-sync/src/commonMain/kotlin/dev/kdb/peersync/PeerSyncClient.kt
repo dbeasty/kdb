@@ -53,6 +53,7 @@ internal class DefaultPeerSyncClient(
             val ns =
                 PeerSyncNamespace(
                     config.namespaceId, dag, storage, config.blobs, config.materializeCommit, config.conflictPolicy, config.snapshots,
+                    config.documentValuesOn,
                 )
             val session =
                 try {

@@ -71,7 +71,7 @@ class SnapshotPagingBench {
                         var cursor = ""
                         t = System.nanoTime()
                         while (true) {
-                            val (docs, done) = snapshotPageDocs(tree, cursor, budget, "h", fetch)
+                            val (docs, done) = snapshotPageDocs(tree, cursor, budget, "h", false, fetch)
                             pages++
                             if (done) break
                             cursor = docs.last().docId
