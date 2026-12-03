@@ -156,6 +156,12 @@ func (c *Client) conditionalWrite(ctx context.Context, ns string, w DocWrite, pr
 // values, when the connection sends binary bodies; otherwise they stay in the JSON as base64. Any
 // write that sets or clears a value needs the doc-values feature.
 func (c *Client) splitOpValues(tx document.Transaction) (document.Transaction, []wire.TxOpValue, error) {
+	return c.splitOpValuesIf(tx, c.binaryBodies())
+}
+
+// splitOpValuesIf is splitOpValues with whether to move values out decided by the caller: a
+// cross-namespace commit also needs the server to read TX_COMMIT_MULTI's side channel.
+func (c *Client) splitOpValuesIf(tx document.Transaction, raw bool) (document.Transaction, []wire.TxOpValue, error) {
 	var out []wire.TxOpValue
 	var ops []document.Op
 	for i, op := range tx.Operations {
@@ -166,7 +172,7 @@ func (c *Client) splitOpValues(tx document.Transaction) (document.Transaction, [
 		if err := c.requireDocValues(); err != nil {
 			return tx, nil, err
 		}
-		if w.ValueMode != document.ValueSet || len(w.Value) == 0 || !c.binaryBodies() {
+		if w.ValueMode != document.ValueSet || len(w.Value) == 0 || !raw {
 			continue
 		}
 		if ops == nil {

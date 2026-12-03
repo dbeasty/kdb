@@ -30,6 +30,13 @@ const (
 	// not the namespace has values on; a write of one to a namespace without is refused.
 	WireFeatureDocValues = "doc-values"
 
+	// WireFeatureMultiOpValues: the peer reads TX_COMMIT_MULTI's raw op values (field 3). Apart
+	// from WireFeatureDocValues because servers acked that before field 3 existed: one of those
+	// skips the field and commits each named write with its value empty. A client without it puts
+	// cross-namespace values inline in the transaction JSON as base64. Only meaningful with
+	// WireFeatureBinary and WireFeatureDocValues.
+	WireFeatureMultiOpValues = "multi-op-values"
+
 	// MaxDocumentGetBatchIDs bounds one batch. More is refused with RESOURCE_EXHAUSTED rather than
 	// served in part.
 	MaxDocumentGetBatchIDs = 256

@@ -145,3 +145,47 @@ def test_kill9_mid_stream_never_splits_a_transaction():
         assert srv.stop() == 0
     finally:
         srv.cleanup()
+
+
+def test_commit_across_carries_document_values():
+    """Values in two namespaces in one atomic commit, through the Go client's raw TX_COMMIT_MULTI
+    side channel (field 3): set, clear, and a cap refusal in one part that writes nothing."""
+    srv = KdbServer(extra_args=["--document-value-max-kb", "1"]).start()
+    try:
+        def vget(ns: str, doc_id: str) -> dict:
+            r = helper("vget", "--addr", srv.sql_addr, "--namespace", ns, "--doc-id", doc_id)
+            return json.loads(r.stdout)
+
+        secret = bytes([0, 1, 0xFF, 0]) + b"pw"
+        code, out = commit_across(srv, [
+            {"namespace": srv.namespace, "writes": {DOC_A: {"site": "x"}},
+             "values": {DOC_A: secret.hex()}},
+            {"namespace": LEDGER, "writes": {DOC_B: {"op": "add"}}, "values": {DOC_B: b"sig".hex()}},
+        ])
+        assert code == 0, out
+        a, b = vget(srv.namespace, DOC_A), vget(LEDGER, DOC_B)
+        assert bytes.fromhex(a["value_hex"]) == secret and a["json"] == {"site": "x"}, a
+        assert bytes.fromhex(b["value_hex"]) == b"sig", b
+
+        # Clear in one namespace, replace in the other.
+        code, out = commit_across(srv, [
+            {"namespace": srv.namespace, "writes": {DOC_A: {}}, "clearValues": [DOC_A]},
+            {"namespace": LEDGER, "writes": {DOC_B: {}}, "values": {DOC_B: b"sig2".hex()}},
+        ])
+        assert code == 0, out
+        assert vget(srv.namespace, DOC_A)["value_hex"] == ""
+        assert bytes.fromhex(vget(LEDGER, DOC_B)["value_hex"]) == b"sig2"
+
+        # Over the 1 KiB cap in the ledger part: VALUE_TOO_LARGE, and the other half not written.
+        code, out = commit_across(srv, [
+            {"namespace": srv.namespace, "writes": {DOC_A: {}}, "values": {DOC_A: b"fits".hex()}},
+            {"namespace": LEDGER, "writes": {DOC_B: {}}, "values": {DOC_B: (b"\0" * 1025).hex()}},
+        ])
+        assert code == 3, out
+        assert out["refused"] == LEDGER and out["valueTooLarge"], out
+        assert vget(srv.namespace, DOC_A)["value_hex"] == ""
+        assert bytes.fromhex(vget(LEDGER, DOC_B)["value_hex"]) == b"sig2"
+    finally:
+        code = srv.stop()
+        srv.cleanup()
+        assert code == 0, f"unclean exit {code}:\n{srv.logs()}"

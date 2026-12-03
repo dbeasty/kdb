@@ -281,8 +281,17 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
   `storage.documentValueMaxKB`): 0 means off, 256 is the maximum. It marks every namespace the
   process opens.
 - **Not done.**
-  - Raw op values inside `TxCommitMulti`. Cross-namespace commits carry values as base64 in the
-    transaction JSON.
+  - ~~Raw op values inside `TxCommitMulti`.~~ Done: `TxCommitMultiMessage` binary field 3,
+    repeated nested `{1 part index, 2 opIndex, 3 value}`, is TX_COMMIT field 4 with the part named
+    (`TxCommitMultiPart.OpValues` in Go). The same rules hold: the write must be `valueMode: "set"`
+    with an empty `value`, the JSON codec refuses side-channel values, and a value naming a part
+    that does not exist is a decode error. It has its own wire feature, `multi-op-values`
+    (`wire.WireFeatureMultiOpValues`), because Go servers acked `doc-values` before field 3 existed
+    and would skip it, committing the write with its value empty. Without it the Go client
+    `CommitAcross` keeps values inline as base64. The server applies the values per part before
+    `CommitAcross` admits it, so each namespace's cap (`VALUE_TOO_LARGE`) refuses the whole group.
+    Go only: Kotlin, TS and Rust have no `TxCommitMulti`. Go golden frame in
+    `wire/multi_commit_values_test.go`; e2e in `test_cross_namespace_transactions.py`.
   - Kotlin merges: a Kotlin merge rebase carries values as Go's does, but Kotlin merges are not
     deterministic, so there is no claim that a Kotlin merge stores what a Go merge would.
   - The Kotlin JDBC client sends no values (it has no API for them).

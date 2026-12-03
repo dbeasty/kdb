@@ -77,6 +77,11 @@ func (h *sqlWireConnHandler) handleTxCommitMulti(msg wire.TxCommitMultiMessage) 
 		if err != nil {
 			return multiCommitError(msg, p.Namespace, errors.New("invalid transactionBytes: "+err.Error()))
 		}
+		// Raw values go in before anything reads the writes: CommitAcross admits each part
+		// through admitWrite, whose value cap (VALUE_TOO_LARGE) must see the real bytes.
+		if err := applyOpValues(&tx, p.OpValues); err != nil {
+			return multiCommitError(msg, p.Namespace, errors.New("invalid op values: "+err.Error()))
+		}
 		rt, err := set.Resolve(p.Namespace, true)
 		if err != nil {
 			return multiCommitError(msg, p.Namespace, err)
