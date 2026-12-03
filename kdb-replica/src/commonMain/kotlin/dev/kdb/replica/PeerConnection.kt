@@ -177,7 +177,12 @@ public class PeerConnection private constructor(
                         put("protocol", SYNC_PROTOCOL_VERSION)
                         // zstd-pack: kdb-compression decodes zstd, so packs may come compressed.
                         // Pushes go uncompressed; the host accepts both.
-                        put("capabilities", stringArray(listOf("snapshot", "repair", "squash", "filter", "writeback", "watch", "zstd-pack", "attachments")))
+                        // values: documents arrive with their values (KdbDocument.value), which the
+                        // replica holds; a host refuses a page holding one to a peer without it.
+                        put(
+                            "capabilities",
+                            stringArray(listOf("snapshot", "repair", "squash", "filter", "writeback", "watch", "zstd-pack", "attachments", "values")),
+                        )
                         put("namespaces", stringArray(namespaces))
                         if (token != null) put("token", token)
                     }
@@ -624,14 +629,12 @@ internal fun stringArray(xs: List<String>): JsonArray = JsonArray(xs.map { JsonP
 private fun JsonElement?.prim(): JsonPrimitive? = if (this is JsonPrimitive && this !is JsonNull) this else null
 
 /**
- * One document of a snapshot, object-fetch or projection page. A Go host sends a document's value
- * ("value") only to a peer that agreed the "values" capability, which this replica never offers -
- * so one arriving anyway is refused, never stored without its value.
+ * One document of a snapshot, object-fetch or projection page: its body and, when it has one, its
+ * value ("value", base64 - Go's SnapshotDoc.Value), which a host sends because the replica agreed
+ * the "values" capability. The caller checks it against the document's content hash.
  */
-internal fun replicaDocument(o: JsonObject): ReplicaDocument {
-    if (o.strOrNull("value") != null) throw ProtocolException("kdb replica: document ${o.str("id")} carries a value, which this replica does not hold")
-    return ReplicaDocument(o.str("id"), o.str("body"))
-}
+internal fun replicaDocument(o: JsonObject): ReplicaDocument =
+    ReplicaDocument(o.str("id"), o.str("body"), o.strOrNull("value")?.let(::fromBase64)?.takeIf { it.isNotEmpty() })
 
 internal fun JsonObject.strOrNull(k: String): String? = this[k].prim()?.contentOrNull
 

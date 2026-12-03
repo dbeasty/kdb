@@ -28,7 +28,7 @@ private fun printUsage() {
         kdb — KDB command-line interface (v1)
 
         Usage:
-          kdb [--data-dir DIR] [--quiet] <command> ...
+          kdb [--data-dir DIR] [--quiet] [--document-value-max-kb N] <command> ...
 
         Commands:
           init <namespace>

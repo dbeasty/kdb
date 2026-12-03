@@ -38,6 +38,10 @@ internal class SyncV2HostSession(
     private var principal: Principal? = null
     private var zstdPack = false
     private var peerAttachments = false
+
+    /** The peer takes document values ([SyncV2.CAP_VALUES]); one that does not is refused a page
+     * holding a value, never sent the JSON alone. */
+    private var peerValues = false
     private var connectionAuth = ConnectionAuthSupport(auth, connectionContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val blobs = ns.blobs?.let { BlobHostSession(ns.dag, it, scope) }
@@ -130,6 +134,7 @@ internal class SyncV2HostSession(
         val caps = capabilities().filter { it in m.capabilities }
         zstdPack = SyncV2.CAP_ZSTD_PACK in caps
         peerAttachments = SyncV2.CAP_ATTACHMENTS in caps
+        peerValues = SyncV2.CAP_VALUES in caps
         return SyncV2Message.HelloAck(
             m.correlationId, accepted = true, nodeId = nodeId, protocol = SyncV2.PROTOCOL, capabilities = caps,
             refs = if (granted) listOf(localRefs()) else emptyList(),
@@ -228,6 +233,8 @@ internal class SyncV2HostSession(
     private suspend fun refUpdate(m: SyncV2Message.RefUpdate): SyncV2Message.RefUpdateAck {
         authorize(m.namespace)
         if (m.stubs.isNotEmpty()) throw UnsupportedFrameException("REF_UPDATE with archived-commit stubs")
+        // A value pushed into a namespace that takes none here is refused before anything is stored.
+        checkCommitValues(ns, m.commits)
         val stored =
             try {
                 storeCommits(ns.dag, m.commits)
@@ -256,7 +263,7 @@ internal class SyncV2HostSession(
         if (!peerAttachments && commit.attachmentTreeHash != null) throw AttachmentsUnsupportedException(m.namespace, commit.hash.toHex())
         val tree = snapshots.headTree(commit)
         val budget = if (m.maxBytes <= 0) DEFAULT_PAGE_BYTES else m.maxBytes
-        val (docs, done) = snapshotPageDocs(tree, m.after, budget, head.toHex()) { snapshots.documentsAtHead(it) }
+        val (docs, done) = snapshotPageDocs(tree, m.after, budget, head.toHex(), peerValues) { snapshots.documentsAtHead(it) }
         val tables = if (done && commit.attachmentTreeHash != null) ns.dag.packAttachmentTables(listOf(head)) else null
         return SyncV2Message.SnapshotPage(
             m.correlationId, m.namespace, commit, docs, if (done) "" else docs.last().docId, done, tree.size, tables,
@@ -275,13 +282,16 @@ internal class SyncV2HostSession(
 /**
  * The documents of one SNAPSHOT_FETCH page after cursor [after], and whether they finish the
  * snapshot: ids in order, bodies read [fetch] 128 at a time, at least one document per page, then
- * as many as fit [budget] (each counted at its body's length plus 64).
+ * as many as fit [budget] (each counted at its body's length, its value's, plus 64). Each carries
+ * its value; a document with one is refused ([DocumentValueNotSyncableException]) unless the peer
+ * agreed values ([peerValues]), never sent as its JSON alone.
  */
 internal suspend fun snapshotPageDocs(
     tree: DocumentTree,
     after: String,
     budget: Int,
     headHex: String,
+    peerValues: Boolean,
     fetch: suspend (List<KdbUuid>) -> List<KdbDocument?>,
 ): Pair<List<SnapshotDoc>, Boolean> {
     val ids = snapshotIdsAfter(tree, after)
@@ -295,11 +305,13 @@ internal suspend fun snapshotPageDocs(
         for ((j, d) in bodies.withIndex()) {
             val id = chunk[j].toString()
             val body = d?.json ?: throw PeerSyncException("peer sync: document $id of $headHex has no body here")
-            // A value cannot go out as JSON alone: refused, never dropped (no peer agreed "values").
-            if (d.value?.isNotEmpty() == true) throw DocumentValueNotSyncableException(id)
-            if (docs.isNotEmpty() && size + body.length > budget) return docs to false
-            size += body.length + 64
-            docs += SnapshotDoc(id, body)
+            val value = d.value?.takeIf { it.isNotEmpty() }
+            // A value cannot go out as JSON alone: refused, never dropped, to a peer without "values".
+            if (value != null && !peerValues) throw DocumentValueNotSyncableException(id)
+            val bytes = body.length + (value?.size ?: 0)
+            if (docs.isNotEmpty() && size + bytes > budget) return docs to false
+            size += bytes + 64
+            docs += SnapshotDoc(id, body, value)
         }
     }
 }

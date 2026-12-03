@@ -2,7 +2,10 @@ package dev.kdb.replica
 
 import dev.kdb.codec.KdbUuid
 import dev.kdb.document.AttachmentException
+import dev.kdb.document.KdbDocument
+import dev.kdb.document.KdbDocumentBody
 import dev.kdb.document.KdbOp
+import dev.kdb.document.KdbValueMode
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -18,8 +21,64 @@ public class NotFastForwardException(message: String) : RuntimeException(message
 
 public class ReplicaBusyException(message: String) : RuntimeException(message)
 
-/** A document as the replica holds it. */
-public data class ReplicaDocument(val id: String, val json: String)
+/**
+ * A document as the replica holds it: its JSON and, when it has one, its value (KdbDocument.value;
+ * docs/kdb-document-value-and-batch-get-design.md) - opaque bytes covered by the content hash, which
+ * peer sync carries beside the body to a replica (it offers the "values" capability). Null and
+ * empty are the same: no value.
+ */
+public data class ReplicaDocument(val id: String, val json: String, val value: ByteArray? = null) {
+    override fun equals(other: Any?): Boolean =
+        other is ReplicaDocument && id == other.id && json == other.json &&
+            (value ?: ByteArray(0)).contentEquals(other.value ?: ByteArray(0))
+
+    override fun hashCode(): Int = 31 * (31 * id.hashCode() + json.hashCode()) + (value?.takeIf { it.isNotEmpty() }?.contentHashCode() ?: 0)
+
+    override fun toString(): String = "ReplicaDocument(id=$id, json=$json, value=${value?.let { "${it.size} bytes" } ?: "none"})"
+}
+
+/** A held document's stored record: its JSON alone, or framed with its value (KdbDocumentBody). */
+internal fun encodeDocRecord(id: String, json: String, value: ByteArray?): ByteArray =
+    KdbDocumentBody.encode(KdbDocument(parseUuid(id), json, value?.takeIf { it.isNotEmpty() }))
+
+/** The JSON and value (null: none) of a record [encodeDocRecord] wrote, from [offset]. */
+internal fun decodeDocRecord(raw: ByteArray, offset: Int = 0): Pair<String, ByteArray?> {
+    val body = if (offset == 0) raw else raw.copyOfRange(offset, raw.size)
+    return KdbDocumentBody.split(body) ?: throw IllegalStateException("kdb replica: a stored document is malformed")
+}
+
+/**
+ * The ops a local commit stores (Go's staging of WriteOp.ValueMode): every write spells out the
+ * value its document has after it. A keep takes the value the document has now - here, or as an
+ * earlier write of the same [ops] left it - so a local JSON write never drops a replicated value;
+ * a set stores its value, a clear none. A stored op carries no mode.
+ */
+internal suspend fun resolveLocalValues(
+    ops: List<KdbOp>,
+    current: suspend (id: String) -> ByteArray?,
+): List<KdbOp> {
+    val staged = HashMap<String, ByteArray?>()
+    return ops.map { op ->
+        when (op) {
+            is KdbOp.Write -> {
+                val id = op.docId.toString()
+                val v =
+                    when (op.effectiveValueMode) {
+                        KdbValueMode.SET -> op.value?.takeIf { it.isNotEmpty() }
+                        KdbValueMode.CLEAR -> null
+                        KdbValueMode.KEEP -> if (staged.containsKey(id)) staged[id] else current(id)?.takeIf { it.isNotEmpty() }
+                    }
+                staged[id] = v
+                KdbOp.Write(op.docId, op.patch, replace = op.replace, value = v)
+            }
+            is KdbOp.Delete -> {
+                staged[op.docId.toString()] = null
+                op
+            }
+            else -> op
+        }
+    }
+}
 
 /**
  * A head this namespace is converging to by snapshot or tree diff, set while documents are being
@@ -154,6 +213,9 @@ public interface ReplicaNamespace {
     /** The document's JSON, or null. */
     public suspend fun get(id: String): String?
 
+    /** The document - JSON and value - or null. */
+    public suspend fun document(id: String): ReplicaDocument?
+
     /** The document's content hash, or null. */
     public suspend fun contentHashOf(id: String): String?
 
@@ -188,9 +250,14 @@ public interface ReplicaNamespace {
      */
     public suspend fun beginConverge(target: ReplicaCommit, via: String)
 
-    /** Applies one page of a convergence: final states for some documents (null deletes), and the
-     * cursor to resume after. Unverified until [finishConverge]. */
-    public suspend fun applyConvergePage(docs: List<Pair<String, String?>>, after: String)
+    /** Applies one page of a convergence: final states for some documents (null deletes), with
+     * the values of those that have one, and the cursor to resume after. Unverified until
+     * [finishConverge]. */
+    public suspend fun applyConvergePage(
+        docs: List<Pair<String, String?>>,
+        after: String,
+        values: Map<String, ByteArray> = emptyMap(),
+    )
 
     /** Sets attachment sets during a convergence: a whole replacement or per document. */
     public suspend fun applyConvergeAttachments(sets: Map<String, List<ReplicaAttachment>>, whole: Boolean)
@@ -280,7 +347,11 @@ internal class StoreReplicaNamespace(
     override suspend fun headCommit(): ReplicaCommit? = meta.head?.let { commit(it) }
 
     /** The document's JSON, or null. */
-    override suspend fun get(id: String): String? = store.get(docKey(id))?.let { it.decodeToString(32, it.size) }
+    override suspend fun get(id: String): String? = store.get(docKey(id))?.let { decodeDocRecord(it, 32).first }
+
+    /** The document - JSON and value - or null. */
+    override suspend fun document(id: String): ReplicaDocument? =
+        store.get(docKey(id))?.let { decodeDocRecord(it, 32) }?.let { (json, value) -> ReplicaDocument(id.lowercase(), json, value) }
 
     /** The document's content hash, or null. */
     override suspend fun contentHashOf(id: String): String? = store.get(docKey(id))?.copyOfRange(0, 32)?.toHex()
@@ -290,7 +361,10 @@ internal class StoreReplicaNamespace(
         val base = "d/$key/"
         val start = if (after != null) base + after.lowercase() + "\u0000" else base
         val end = if (before != null) base + before.lowercase() else prefixEnd(base)
-        return store.scan(start, end, limit).map { (k, v) -> ReplicaDocument(k.substring(base.length), v.decodeToString(32, v.size)) }
+        return store.scan(start, end, limit).map { (k, v) ->
+            val (json, value) = decodeDocRecord(v, 32)
+            ReplicaDocument(k.substring(base.length), json, value)
+        }
     }
 
     /** Stages ops into [batch] and a trie edit; returns the edit (not yet finished). */
@@ -299,10 +373,11 @@ internal class StoreReplicaNamespace(
         for (op in ops) {
             when (op) {
                 is KdbOp.Write -> {
+                    // A stored op carries the value its document has: it is in the content hash.
                     val id = op.docId.toString()
-                    val ch = contentHash(id, op.patch)
+                    val ch = contentHash(id, op.patch, op.value)
                     edit.set(id, ch)
-                    batch[docKey(id)] = hexToBytes(ch) + op.patch.encodeToByteArray()
+                    batch[docKey(id)] = hexToBytes(ch) + encodeDocRecord(id, op.patch, op.value)
                 }
                 is KdbOp.Delete -> {
                     val id = op.docId.toString()
@@ -379,12 +454,13 @@ internal class StoreReplicaNamespace(
             if (meta.target != null) {
                 throw ReplicaBusyException("kdb replica: $name is being brought up to date; retry once it has synced")
             }
+            val stored = resolveLocalValues(ops) { id -> document(id)?.value }
             val batch = Batch()
-            val edit = stage(ops, batch)
+            val edit = stage(stored, batch)
             val tree = edit.finish()
             edit.writeTo(batch)
             val att = AttachmentEdit(store, key)
-            att.apply(ops)
+            att.apply(stored)
             val attachmentRoot = att.finish()
             att.writeTo(batch)
             val ts = if (nowMicros > meta.lastMicros) nowMicros else meta.lastMicros + 1
@@ -395,7 +471,7 @@ internal class StoreReplicaNamespace(
                     transactionId = transactionId,
                     timestampMicros = ts,
                     authorNodeId = parseUuid(meta.nodeId),
-                    ops = ops,
+                    ops = stored,
                     treeHash = tree,
                     message = message,
                     attachmentRoot = attachmentRoot,
@@ -431,12 +507,12 @@ internal class StoreReplicaNamespace(
      * cursor to resume after. Unverified until [finishConverge], but durable, so an interrupted
      * convergence resumes rather than restarts.
      */
-    override suspend fun applyConvergePage(docs: List<Pair<String, String?>>, after: String) {
+    override suspend fun applyConvergePage(docs: List<Pair<String, String?>>, after: String, values: Map<String, ByteArray>) {
         lock.withLock {
             val t = meta.target ?: error("kdb replica: not converging")
             val ops =
                 docs.map { (id, json) ->
-                    if (json == null) KdbOp.Delete(parseUuid(id)) else KdbOp.Write(parseUuid(id), json)
+                    if (json == null) KdbOp.Delete(parseUuid(id)) else KdbOp.Write(parseUuid(id), json, value = values[id])
                 }
             val batch = Batch()
             val edit = stage(ops, batch)

@@ -26,6 +26,9 @@ public data class PeerHostConfig(
     /** Serves this node's state at its head to a peer bootstrapping from a snapshot, and
      * advertises the roots of snapshots this node was bootstrapped from. */
     val snapshots: PeerSnapshots? = null,
+    /** Whether the namespace takes document values here (EmbeddedKdbRuntime.documentValuesOn): a
+     * pushed commit writing a value is refused when it returns false. Null: not checked. */
+    val documentValuesOn: (() -> Boolean)? = null,
 )
 
 public data class PeerClientConfig(
@@ -49,6 +52,9 @@ public data class PeerClientConfig(
     val snapshots: PeerSnapshots? = null,
     /** Bootstrap a fresh namespace from a snapshot even when the peer could send all its history. */
     val preferSnapshot: Boolean = false,
+    /** Whether the namespace takes document values here (EmbeddedKdbRuntime.documentValuesOn): a
+     * pulled snapshot or commit bringing a value is refused when it returns false. Null: not checked. */
+    val documentValuesOn: (() -> Boolean)? = null,
 )
 
 public data class DagSyncPlan(
