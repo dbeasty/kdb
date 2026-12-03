@@ -53,6 +53,34 @@ func checkFetchedValues(peerValues bool, docs []wire.FetchedDoc) error {
 	return nil
 }
 
+// checkWriteBackValues refuses a projection write that sets or clears a value when the other side
+// does not take values: it would apply the JSON and leave the value as it was. A write that keeps
+// the value needs nothing from it.
+func checkWriteBackValues(peerValues bool, docs []wire.WriteBackDoc) error {
+	if peerValues {
+		return nil
+	}
+	for _, d := range docs {
+		if d.ValueMode != "" || len(d.Value) > 0 {
+			return valueRefused(d.DocID)
+		}
+	}
+	return nil
+}
+
+// checkWriteBackCurrent is checkDocValues for the source state a write-back result puts back.
+func checkWriteBackCurrent(peerValues bool, current []wire.WriteBackCurrent) error {
+	if peerValues {
+		return nil
+	}
+	for _, c := range current {
+		if len(c.Value) > 0 {
+			return valueRefused(c.DocID)
+		}
+	}
+	return nil
+}
+
 // projectedWrite is the write that makes a received document exactly what the page says, value
 // included: the value is spelled out as set, or as clear when the document has none, so a value
 // the source cleared does not survive on the receiving side.

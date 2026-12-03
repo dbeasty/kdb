@@ -30,6 +30,9 @@ import (
 const (
 	localWritePrefix = "kdb:writeback-local/1 "
 	resolvedPrefix   = "kdb:writeback/1 "
+	// valueMark ends a local write's base for a document whose value the write set or cleared.
+	// A message from before values has none: every write in it keeps the source's value.
+	valueMark = "!v"
 )
 
 // ErrProjectionWriteOp refuses an operation a write-back projection cannot send to its source.
@@ -66,7 +69,9 @@ func (s *KdbServerRuntime) admitProjectionWrite(tx document.Transaction) error {
 // hash each document had before it ("-" for absent), read under the write gate from the tree the
 // commit lands on - and, for a document whose attachments it changes, "@" and the hash of the
 // attachment set it had ("-" for none). Those are what the source must still hold for the write
-// to apply.
+// to apply. A document whose value a write sets or clears ends in valueMark: the stored op holds
+// only the resulting value, so this is where the request's ValueMode is kept - without it, the
+// write keeps the source's value.
 func (s *KdbServerRuntime) localWriteMessage(tx document.Transaction) string {
 	_, head, ok, err := s.dag.HeadCommit()
 	var table document.AttachmentTable
@@ -74,12 +79,17 @@ func (s *KdbServerRuntime) localWriteMessage(tx document.Transaction) string {
 		table, _ = s.dag.AttachmentTableAt(head.Hash)
 	}
 	attaches := map[codec.UUID]bool{}
+	values := map[codec.UUID]bool{}
 	for _, op := range tx.Operations {
 		switch o := op.(type) {
 		case document.AttachmentPutOp:
 			attaches[o.DocID] = true
 		case document.AttachmentDeleteOp:
 			attaches[o.DocID] = true
+		case document.WriteOp:
+			if o.ValueMode != document.ValueKeep {
+				values[o.DocID] = true
+			}
 		}
 	}
 	var b strings.Builder
@@ -107,6 +117,9 @@ func (s *KdbServerRuntime) localWriteMessage(tx document.Transaction) string {
 			}
 			base += "@" + set
 		}
+		if values[id] {
+			base += valueMark
+		}
 		fmt.Fprintf(&b, "%s=%s ", id, base)
 	}
 	return strings.TrimSpace(b.String())
@@ -117,42 +130,46 @@ func opDocID(op document.Op) codec.UUID {
 	return id
 }
 
-// parseLocalWrite reads a local write's bases, in the order the message lists them.
-func parseLocalWrite(msg string) (ids []codec.UUID, bases map[codec.UUID]string, ok bool) {
+// parseLocalWrite reads a local write's bases, in the order the message lists them, and which
+// documents' values it set or cleared.
+func parseLocalWrite(msg string) (ids []codec.UUID, bases map[codec.UUID]string, values map[codec.UUID]bool, ok bool) {
 	if !strings.HasPrefix(msg, localWritePrefix) {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
-	bases = map[codec.UUID]string{}
+	bases, values = map[codec.UUID]string{}, map[codec.UUID]bool{}
 	for _, f := range strings.Fields(strings.TrimPrefix(msg, localWritePrefix)) {
 		k, v, _ := strings.Cut(f, "=")
 		id, err := codec.ParseUUID(k)
 		if err != nil {
 			continue
 		}
+		v, values[id] = strings.CutSuffix(v, valueMark)
 		if v == "-" {
 			v = ""
 		}
 		ids = append(ids, id)
 		bases[id] = v
 	}
-	return ids, bases, true
+	return ids, bases, values, true
 }
 
 // pendingWrite turns a local write commit into what is sent: each document's final state, from
 // the commit's ops (which hold full bodies) and, for one whose attachments it changed, its
 // attachment set after the commit - and its bases.
 func (s *KdbServerRuntime) pendingWrite(c document.Commit) (peersync.PendingWrite, bool, error) {
-	ids, bases, ok := parseLocalWrite(c.Message)
+	ids, bases, values, ok := parseLocalWrite(c.Message)
 	if !ok {
 		return peersync.PendingWrite{}, false, nil
 	}
 	final := map[codec.UUID]*string{}
+	finalValue := map[codec.UUID][]byte{}
 	touched := map[codec.UUID]bool{}
 	for _, op := range c.Operations {
 		switch o := op.(type) {
 		case document.WriteOp:
 			body := o.Patch
 			final[o.DocID] = &body
+			finalValue[o.DocID] = o.Value // a stored op holds the value the document ended with
 			touched[o.DocID] = true
 		case document.DeleteOp:
 			final[o.DocID] = nil
@@ -170,6 +187,12 @@ func (s *KdbServerRuntime) pendingWrite(c document.Commit) (peersync.PendingWrit
 			d.KeepBody = true
 		case final[id] != nil:
 			d.Body = *final[id]
+			if values[id] {
+				d.ValueMode = wire.ValueModeName(document.ValueClear)
+				if v := finalValue[id]; len(v) > 0 {
+					d.ValueMode, d.Value = wire.ValueModeName(document.ValueSet), v
+				}
+			}
 		default:
 			d.Deleted = true
 		}
@@ -316,7 +339,11 @@ func (p projectionTarget) ResolveWrite(w peersync.PendingWrite, res wire.Project
 			if filter != nil && !sql.EvalPredicate(filter, document.Document{ID: id, JSON: c.Body}, schema.None(), nil) {
 				continue
 			}
-			ops = append(ops, document.WriteOp{DocID: id, Patch: c.Body})
+			put := document.WriteOp{DocID: id, Patch: c.Body}
+			if len(c.Value) > 0 {
+				put.Value, put.ValueMode = c.Value, document.ValueSet
+			}
+			ops = append(ops, put)
 			// The delete above took the local attachments; the source's go back (their bytes
 			// were fetched before this was called - see peersync.pushWrites).
 			if want, err := parseCurrentAttachments(c.Attachments); err == nil {
@@ -435,7 +462,20 @@ func (s *KdbServerRuntime) ApplyWriteBack(principal auth.Principal, m wire.Proje
 				return refusedWrite("a write that keeps the body needs the body it keeps (baseHash)"), nil
 			}
 		default:
-			guard(document.WriteOp{DocID: id, Patch: d.Body, Replace: true})
+			// The value as the projection asked: set or clear, or kept - and BaseHash, which
+			// covers the value, guards all three.
+			mode, err := wire.ParseValueMode(d.ValueMode)
+			if err != nil {
+				return refusedWrite("document " + d.DocID + ": " + err.Error()), nil
+			}
+			value := document.NormalizeValue(d.Value)
+			if mode == document.ValueSet && value == nil {
+				mode = document.ValueClear
+			}
+			if mode != document.ValueSet {
+				value = nil
+			}
+			guard(document.WriteOp{DocID: id, Patch: d.Body, Replace: true, Value: value, ValueMode: mode})
 		}
 		if !d.AttachmentsChanged || d.Deleted {
 			continue
@@ -505,8 +545,8 @@ func (s *KdbServerRuntime) notApplied(principal auth.Principal, ids []codec.UUID
 		cur := wire.WriteBackCurrent{DocID: id.String(), Absent: true}
 		if s.AuthEngine.Authorizer().Authorize(context.Background(), principal,
 			auth.DocumentReadAction{Namespace: s.Runtime.DefaultNamespace, DocID: id.String()}) == nil {
-			if body, at, found, err := s.GetDocument(s.Runtime.DefaultNamespace, id); err == nil && found {
-				cur = wire.WriteBackCurrent{DocID: id.String(), Body: body}
+			if doc, at, found, err := s.GetDocumentFull(s.Runtime.DefaultNamespace, id); err == nil && found {
+				cur = wire.WriteBackCurrent{DocID: id.String(), Body: doc.JSON, Value: doc.Value}
 				// With the attachments at the same commit, so the projection is put back whole.
 				if h, err := codec.HashFromHex(at); err == nil {
 					if table, err := s.dag.AttachmentTableAt(h); err == nil {

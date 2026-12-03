@@ -567,6 +567,10 @@ type ProjectionResult struct {
 	Written, Rejected int
 }
 
+// ProjectionCapabilities are what a projection session of this build offers, before attachments
+// and write-back, which it offers only when its target takes them.
+var ProjectionCapabilities = []string{wire.SyncCapFilter, wire.SyncCapValues}
+
 // SyncProjection brings a projection up to its source's current head.
 func SyncProjection(w wire.Codec, transport stream.Transport, cfg ProjectionConfig) (ProjectionResult, error) {
 	if _, err := sql.ParseFilter(cfg.Filter); err != nil {
@@ -578,7 +582,7 @@ func SyncProjection(w wire.Codec, transport stream.Transport, cfg ProjectionConf
 	}
 	defer conn.Close()
 	var wb WriteBackTarget
-	caps := []string{wire.SyncCapFilter, wire.SyncCapValues}
+	caps := slices.Clone(ProjectionCapabilities)
 	at0, holdsAttachments := cfg.Target.(AttachmentProjectionTarget)
 	if holdsAttachments {
 		caps = append(caps, wire.SyncCapAttachments)
@@ -701,7 +705,13 @@ func pushWrites(c *v2Conn, wb WriteBackTarget, ns string, attachEnv IngestEnv, r
 	if err != nil {
 		return err
 	}
+	sourceValues := containsString(c.caps, wire.SyncCapValues)
 	for _, w := range pending {
+		// A source that does not take values would keep its old value under the new JSON: the
+		// write is not sent, and it stays pending until the source takes values.
+		if err := checkWriteBackValues(sourceValues, w.Docs); err != nil {
+			return fmt.Errorf("peer sync: write-back of %s: %w", w.Commit.Hex(), err)
+		}
 		// The blobs a write attaches go up first; the source checks they are there.
 		if err := c.uploadBlobs(attachEnv, ns, []document.Commit{writeBlobs(w)}); err != nil {
 			return err

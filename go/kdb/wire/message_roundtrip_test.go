@@ -790,7 +790,8 @@ func TestRoundTripProjectWrite(t *testing.T) {
 		H: wire.Header{MessageType: wire.MsgProjectWrite, CorrelationID: 9}, Namespace: "app/data", TxID: "tx-1",
 		Docs: []wire.WriteBackDoc{{DocID: "a", Body: `{"x":1}`, BaseHash: "ab"}, {DocID: "b", Deleted: true},
 			{DocID: "c", KeepBody: true, BaseHash: "cd", AttachmentsChanged: true, AttachmentsBase: "ef",
-				Attachments: []wire.TreeAttachment{{ID: "i", Name: "n", Hash: "h", Size: 3, Mime: "m"}}}},
+				Attachments: []wire.TreeAttachment{{ID: "i", Name: "n", Hash: "h", Size: 3, Mime: "m"}}},
+			{DocID: "d", Body: `{}`, ValueMode: "set", Value: []byte{0, '"', 0xff}}, {DocID: "e", Body: `{}`, ValueMode: "clear"}},
 	}
 	back := roundTrip(t, msg).(wire.ProjectWriteMessage)
 	if back.TxID != "tx-1" || !reflect.DeepEqual(back.Docs, msg.Docs) {
@@ -798,7 +799,7 @@ func TestRoundTripProjectWrite(t *testing.T) {
 	}
 	res := wire.ProjectWriteResultMessage{
 		H: wire.Header{MessageType: wire.MsgProjectWriteResult, CorrelationID: 9}, Namespace: "app/data",
-		Outcome: wire.WriteBackConflict, Reason: "changed", Current: []wire.WriteBackCurrent{{DocID: "a", Body: `{"x":2}`, Attachments: []wire.TreeAttachment{{ID: "i", Name: "n", Hash: "h"}}}, {DocID: "b", Absent: true}},
+		Outcome: wire.WriteBackConflict, Reason: "changed", Current: []wire.WriteBackCurrent{{DocID: "a", Body: `{"x":2}`, Value: []byte("v\x00"), Attachments: []wire.TreeAttachment{{ID: "i", Name: "n", Hash: "h"}}}, {DocID: "b", Absent: true}},
 	}
 	rb := roundTrip(t, res).(wire.ProjectWriteResultMessage)
 	if rb.Outcome != wire.WriteBackConflict || !reflect.DeepEqual(rb.Current, res.Current) {

@@ -711,6 +711,14 @@ type WriteBackDoc struct {
 	AttachmentsChanged bool
 	Attachments        []TreeAttachment
 	AttachmentsBase    string
+	// ValueMode and Value are what the write does to the document's value (document.WriteOp's
+	// ValueMode, spelled as wire.ValueModeName): "set" makes Value the value, "clear" removes it,
+	// "" keeps the source's - a JSON-only edit, a delete, or a KeepBody write. Set or clear goes
+	// only to a source that agreed SyncCapValues; a source that did not is never sent one, since it
+	// would drop the field and keep its old value. BaseHash covers the value too (it is in the
+	// content hash), so a write applies only over the value the projection saw.
+	ValueMode string
+	Value     []byte
 }
 
 // ProjectWriteMessage sends one local transaction of a projection back to its source
@@ -743,6 +751,8 @@ type WriteBackCurrent struct {
 	Absent bool
 	// Attachments are the document's attachments at the source (at CommitHex).
 	Attachments []TreeAttachment
+	// Value is the document's value at the source, nil for none: the projection is put back whole.
+	Value []byte
 }
 
 // ProjectWriteResultMessage answers PROJECT_WRITE (PROJECT_WRITE_RESULT 0x33). A failure that
@@ -770,6 +780,10 @@ type writeBackDocDto struct {
 	AttChg   bool             `json:"attachmentsChanged,omitempty"`
 	Att      []TreeAttachment `json:"attachments,omitempty"`
 	AttBase  string           `json:"attachmentsBase,omitempty"`
+	// ValueMode/Value are omitted for keep, so a write that leaves the value alone is unchanged
+	// on the wire. Value is base64, like SNAPSHOT_PAGE's.
+	ValueMode string `json:"valueMode,omitempty"`
+	Value     []byte `json:"value,omitempty"`
 }
 
 type projectWriteDto struct {
@@ -783,6 +797,7 @@ type writeBackCurrentDto struct {
 	Body   string           `json:"body,omitempty"`
 	Absent bool             `json:"absent,omitempty"`
 	Att    []TreeAttachment `json:"attachments,omitempty"`
+	Value  []byte           `json:"value,omitempty"`
 }
 
 type projectWriteResultDto struct {
@@ -832,13 +847,14 @@ func encodeProjectionMessage(msg Message) (payloadEnvelope, bool, error) {
 		docs := make([]writeBackDocDto, len(m.Docs))
 		for i, d := range m.Docs {
 			docs[i] = writeBackDocDto{DocID: d.DocID, Body: d.Body, Deleted: d.Deleted, BaseHash: d.BaseHash,
-				KeepBody: d.KeepBody, AttChg: d.AttachmentsChanged, Att: d.Attachments, AttBase: d.AttachmentsBase}
+				KeepBody: d.KeepBody, AttChg: d.AttachmentsChanged, Att: d.Attachments, AttBase: d.AttachmentsBase,
+				ValueMode: d.ValueMode, Value: d.Value}
 		}
 		return payloadEnvelope{Kind: "projectWrite", ProjectWrite: &projectWriteDto{Namespace: m.Namespace, TxID: m.TxID, Docs: docs}}, true, nil
 	case ProjectWriteResultMessage:
 		current := make([]writeBackCurrentDto, len(m.Current))
 		for i, c := range m.Current {
-			current[i] = writeBackCurrentDto{DocID: c.DocID, Body: c.Body, Absent: c.Absent, Att: c.Attachments}
+			current[i] = writeBackCurrentDto{DocID: c.DocID, Body: c.Body, Absent: c.Absent, Att: c.Attachments, Value: c.Value}
 		}
 		return payloadEnvelope{Kind: "projectWriteResult", ProjectWriteResult: &projectWriteResultDto{
 			Namespace: m.Namespace, Outcome: m.Outcome, CommitHex: m.CommitHex, Reason: m.Reason, Current: current,
@@ -874,7 +890,8 @@ func decodeProjectionMessage(header Header, env payloadEnvelope) (Message, bool,
 		docs := make([]WriteBackDoc, len(d.Docs))
 		for i, x := range d.Docs {
 			docs[i] = WriteBackDoc{DocID: x.DocID, Body: x.Body, Deleted: x.Deleted, BaseHash: x.BaseHash,
-				KeepBody: x.KeepBody, AttachmentsChanged: x.AttChg, Attachments: x.Att, AttachmentsBase: x.AttBase}
+				KeepBody: x.KeepBody, AttachmentsChanged: x.AttChg, Attachments: x.Att, AttachmentsBase: x.AttBase,
+				ValueMode: x.ValueMode, Value: x.Value}
 		}
 		return ProjectWriteMessage{H: header, Namespace: d.Namespace, TxID: d.TxID, Docs: docs}, true, nil
 	case "projectWriteResult":
@@ -884,7 +901,7 @@ func decodeProjectionMessage(header Header, env payloadEnvelope) (Message, bool,
 		}
 		var current []WriteBackCurrent
 		for _, x := range d.Current {
-			current = append(current, WriteBackCurrent{DocID: x.DocID, Body: x.Body, Absent: x.Absent, Attachments: x.Att})
+			current = append(current, WriteBackCurrent{DocID: x.DocID, Body: x.Body, Absent: x.Absent, Attachments: x.Att, Value: x.Value})
 		}
 		return ProjectWriteResultMessage{H: header, Namespace: d.Namespace, Outcome: d.Outcome, CommitHex: d.CommitHex, Reason: d.Reason, Current: current}, true, nil
 	}

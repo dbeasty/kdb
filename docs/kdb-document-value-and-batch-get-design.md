@@ -341,6 +341,18 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
   - A projection write spells the value out as set or clear, so a value cleared at the source
     doesn't survive. A projection namespace without values refuses one (`VALUE_TOO_LARGE`).
   - Read-through (`ReadThrough.GetFull`, batch gets) answers with the value.
+  - Write-back from a projection carries the value as the local write asked: each
+    `WriteBackDoc` in `PROJECT_WRITE` has `valueMode` ("set" with `value`, "clear", or omitted
+    for keep), and the source applies it as `WriteOp.ValueMode`. The stored op holds only the
+    resulting value, so the local commit's message marks (`!v`) each document whose value the
+    write set or cleared; a JSON-only edit, a delete and an attachment-only write keep the
+    source's value. `baseHash` covers the value, so a value changed at the source since the
+    projection's copy is a conflict, and the conflict answer (`WriteBackCurrent.value`) puts the
+    projection back with the source's value. A set or clear never goes to a session without
+    `values` (the client holds it back, the host refuses it, both `UNSUPPORTED`), and a source
+    namespace with values off answers `VALUE_TOO_LARGE`; either way the write stays pending, not
+    applied without its value. Tests: `go/kdb/server/writeback_values_test.go`,
+    `go/kdb/peersync/writeback_values_test.go`.
 - **Values off on the receiver.** A namespace whose values are off on this node (no
   `--document-value-max-kb`, no marker) refuses a commit, snapshot, graft or squash bringing a
   value (`peersync.ErrValuesOff`, through `IngestEnv.ValuesOff`). Otherwise it would hold values
@@ -423,8 +435,6 @@ Revised order: item 5 (done), items 2+3, item 1, item 7 spike, item 8 Rust clien
     should treat the value as one more field.
   - A `take` from a procedure or an operator settles a conflict whose two bodies match by the
     later write's value, not by the side it took. Setting `Settlement.ValueSet` there would fix it.
-  - Write-back from a projection sends JSON and keeps the source's value; a value set on the
-    projection doesn't go back.
 
 ## Item 1 as built (part 4: the Kotlin server)
 

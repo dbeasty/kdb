@@ -517,13 +517,22 @@ func (h *V2Host) projectWrite(m wire.ProjectWriteMessage) (wire.Message, error) 
 		return nil, &UnsupportedFrameError{Type: m.H.MessageType}
 	}
 	h.mu.Lock()
-	principal := h.principal
+	principal, peerValues := h.principal, h.peerValues
 	h.mu.Unlock()
 	if err := h.auth.Authorizer().Authorize(context.Background(), principal, auth.StreamSubscribeAction{Namespace: m.Namespace}); err != nil {
 		return nil, err
 	}
+	// A value from a peer that did not agree values is refused, not applied without it: the
+	// session's terms say the peer neither sends nor reads them.
+	if err := checkWriteBackValues(peerValues, m.Docs); err != nil {
+		return nil, err
+	}
 	res, err := h.cfg.WriteBack(principal, m)
 	if err != nil {
+		return nil, err
+	}
+	// Nor is it answered with the source's value, which it would put back without.
+	if err := checkWriteBackCurrent(peerValues, res.Current); err != nil {
 		return nil, err
 	}
 	res.H, res.Namespace = header(wire.MsgProjectWriteResult, m.H.CorrelationID), m.Namespace
