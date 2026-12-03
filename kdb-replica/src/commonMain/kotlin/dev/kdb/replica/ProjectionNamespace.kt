@@ -155,13 +155,24 @@ public class ProjectionNamespace private constructor(
         meta = m
     }
 
-    public suspend fun get(id: String): String? = store.get(docKey(id))?.decodeToString()
+    public suspend fun get(id: String): String? = store.get(docKey(id))?.let { decodeDocRecord(it).first }
+
+    /**
+     * The document - JSON and value - or null. A value comes from the source with the document's
+     * pages (PROJECT_PAGE carries it to a replica that agreed "values"). Write-back sends JSON and
+     * the source keeps the document's value, so a local write keeps it here too.
+     */
+    public suspend fun document(id: String): ReplicaDocument? =
+        store.get(docKey(id))?.let { decodeDocRecord(it) }?.let { (json, value) -> ReplicaDocument(id.lowercase(), json, value) }
 
     public suspend fun scan(after: String? = null, before: String? = null, limit: Int = Int.MAX_VALUE): List<ReplicaDocument> {
         val base = "d/$key/"
         val start = if (after != null) base + after.lowercase() + "\u0000" else base
         val end = if (before != null) base + before.lowercase() else prefixEnd(base)
-        return store.scan(start, end, limit).map { (k, v) -> ReplicaDocument(k.substring(base.length), v.decodeToString()) }
+        return store.scan(start, end, limit).map { (k, v) ->
+            val (json, value) = decodeDocRecord(v)
+            ReplicaDocument(k.substring(base.length), json, value)
+        }
     }
 
     private suspend fun pendingCount(id: String): Int = store.get(pendingKey(id))?.decodeToString()?.toInt() ?: 0
@@ -180,12 +191,16 @@ public class ProjectionNamespace private constructor(
             val counts = LinkedHashMap<String, Int>()
             val out = ArrayList<WriteBackDoc>()
             // A document written twice in one call: its second base is the first write's result.
-            val staged = HashMap<String, String?>()
+            val staged = HashMap<String, ReplicaDocument?>()
             val stagedSets = HashMap<String, List<ReplicaAttachment>>()
             for (d in docs) {
                 val id = d.docId.lowercase()
-                val before = if (staged.containsKey(id)) staged[id] else get(id)
-                val baseHash = before?.let { contentHash(id, it) }
+                val beforeDoc = if (staged.containsKey(id)) staged[id] else document(id)
+                val before = beforeDoc?.json
+                // The source's content hash covers the value, so the base must too.
+                val baseHash = beforeDoc?.let { contentHash(id, it.json, it.value) }
+                // Write-back carries JSON: the source keeps the document's value, and so does this copy.
+                val value = beforeDoc?.value
                 val json = if (d.keepBody) before else d.json
                 var wb: WriteBackDoc
                 if (d.keepBody) {
@@ -198,7 +213,7 @@ public class ProjectionNamespace private constructor(
                     stagedSets[id] = emptyList()
                 } else {
                     wb = WriteBackDoc(docId = id, body = json, baseHash = baseHash)
-                    batch[docKey(id)] = json.encodeToByteArray()
+                    batch[docKey(id)] = encodeDocRecord(id, json, value)
                 }
                 if (d.attachments != null && json != null) {
                     val prev = stagedSets[id] ?: attachments(id)
@@ -213,7 +228,7 @@ public class ProjectionNamespace private constructor(
                     batch[attachKey(id)] = if (next.isEmpty()) null else encodeAttachmentSet(next)
                 }
                 out += wb
-                staged[id] = json
+                staged[id] = json?.let { ReplicaDocument(id, it, value) }
                 counts[id] = (counts[id] ?: pendingCount(id)) + 1
             }
             val entry = OutboxEntry(meta.nextSeq, txId, out)
@@ -245,7 +260,10 @@ public class ProjectionNamespace private constructor(
             for ((id, n) in counts) batch[pendingKey(id)] = if (n > 0) n.toString().encodeToByteArray() else null
             for (c in current.orEmpty()) {
                 val gone = c.absent || c.body == null
-                batch[docKey(c.docId)] = if (gone) null else c.body!!.encodeToByteArray()
+                // The source's state carries no value; the write-back did not change it, so the
+                // document keeps the one held here.
+                val value = if (gone) null else document(c.docId)?.value
+                batch[docKey(c.docId)] = if (gone) null else encodeDocRecord(c.docId, c.body!!, value)
                 // The source's attachments go back with its body (bytes fetched on read).
                 val set = if (gone) emptyList() else c.attachments.toReplicaSet()
                 batch[attachKey(c.docId)] = if (set.isEmpty()) null else encodeAttachmentSet(set)
@@ -270,8 +288,9 @@ public class ProjectionNamespace private constructor(
                 if (pendingCount(id) > 0) continue
                 // Every written document comes with its whole attachment set; absent means none.
                 val set = listed[id].toReplicaSet()
-                if (get(id) != w.json || attachments(id) != set) changed.add(id)
-                batch[docKey(id)] = w.json.encodeToByteArray()
+                val doc = ReplicaDocument(id, w.json, w.value?.takeIf { it.isNotEmpty() })
+                if (document(id) != doc || attachments(id) != set) changed.add(id)
+                batch[docKey(id)] = encodeDocRecord(id, w.json, doc.value)
                 batch[attachKey(id)] = if (set.isEmpty()) null else encodeAttachmentSet(set)
             }
             for (raw in page.deletes) {

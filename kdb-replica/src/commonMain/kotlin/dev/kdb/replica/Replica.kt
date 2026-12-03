@@ -233,6 +233,12 @@ public class Replica private constructor(
         return ns[namespace]?.get(id) ?: proj[namespace]?.get(id)
     }
 
+    /** The document - JSON and value (KdbDocument.value) - or null. */
+    public suspend fun document(namespace: String, id: String): ReplicaDocument? {
+        requireHeld(namespace)
+        return ns[namespace]?.document(id) ?: proj[namespace]?.document(id)
+    }
+
     public suspend fun scan(namespace: String, after: String? = null, before: String? = null, limit: Int = Int.MAX_VALUE): List<ReplicaDocument> {
         requireHeld(namespace)
         return ns[namespace]?.scan(after, before, limit) ?: proj.getValue(namespace).scan(after, before, limit)
@@ -242,6 +248,10 @@ public class Replica private constructor(
      * Writes documents locally, durable before it returns, and schedules a sync. Full mode: one
      * local commit, pushed as is. Filtered with write-back: one write-back transaction. Returns the
      * commit hash or the write-back transaction id.
+     *
+     * A write's [KdbOp.Write.valueMode] says what it does to the document's value: keep (the
+     * default: a JSON write never drops the value), set or clear. A filtered namespace takes keep
+     * only - write-back carries JSON, and the source keeps the value.
      */
     public suspend fun write(namespace: String, ops: List<KdbOp>, message: String = ""): String {
         val p = proj[namespace]
@@ -269,9 +279,21 @@ public class Replica private constructor(
         return c.hash
     }
 
-    /** Writes the whole document [json] under [id]. */
+    /** Writes the whole document [json] under [id]; its value, if it has one, is kept. */
     public suspend fun put(namespace: String, id: String, json: String): String =
         write(namespace, listOf(KdbOp.Write(parseUuid(id), json)))
+
+    /** Writes the whole document [json] under [id] with [value] as its value (null clears it). */
+    public suspend fun put(namespace: String, id: String, json: String, value: ByteArray?): String =
+        write(
+            namespace,
+            listOf(
+                KdbOp.Write(
+                    parseUuid(id), json, value = value?.takeIf { it.isNotEmpty() },
+                    valueMode = if (value?.isNotEmpty() == true) dev.kdb.document.KdbValueMode.SET else dev.kdb.document.KdbValueMode.CLEAR,
+                ),
+            ),
+        )
 
     public suspend fun delete(namespace: String, id: String): String = write(namespace, listOf(KdbOp.Delete(parseUuid(id))))
 
@@ -595,6 +617,9 @@ private suspend fun projectionWrites(p: ProjectionNamespace, ops: List<KdbOp>): 
     for (o in ops) {
         when (o) {
             is KdbOp.Write -> {
+                if (o.effectiveValueMode != dev.kdb.document.KdbValueMode.KEEP) {
+                    throw IllegalArgumentException("kdb replica: ${p.name} is filtered; its write-back does not carry document values")
+                }
                 val w = doc(o.docId.toString())
                 out[w.docId] = w.copy(json = o.patch, keepBody = false)
             }

@@ -155,7 +155,7 @@ private suspend fun resumeConverge(
                 throw ProtocolException("kdb replica: snapshot page is of ${p.commit.hash}, not ${t.hash}")
             }
             if (!p.done) after = p.next
-            ns.applyConvergePage(p.docs.map { it.id to it.json }, after)
+            ns.applyConvergePage(p.docs.map { it.id to it.json }, after, valuesOf(p.docs))
             p.docs.mapTo(changed) { it.id }
             if (p.done) {
                 // The last page carries the commit's whole attachment table: the replica has no
@@ -238,6 +238,10 @@ private suspend fun replay(conn: PeerConnection, ns: ReplicaNamespace, want: Str
     return changed.toList()
 }
 
+/** The values of [docs] that have one, by id. */
+internal fun valuesOf(docs: List<ReplicaDocument>): Map<String, ByteArray> =
+    docs.mapNotNull { d -> d.value?.takeIf { it.isNotEmpty() }?.let { d.id to it } }.toMap()
+
 /** Commits no other commit in the set names as a parent. */
 private fun tipsOf(commits: List<ReplicaCommit>): List<String> {
     val parents = HashSet<String>()
@@ -308,27 +312,30 @@ private suspend fun converge(conn: PeerConnection, ns: ReplicaNamespace, treeHex
     val diff = known ?: diffTrees(conn, ns, treeHex)
     for (chunk in diff.changes.chunked(MAX_OBJECT_FETCH_ITEMS)) {
         val wanted = chunk.filter { it.second.isNotEmpty() }
-        val bodies = HashMap<String, String>()
+        val bodies = HashMap<String, ReplicaDocument>()
         if (wanted.isNotEmpty()) {
             val (docs, missing) = conn.objectFetch(ns.name, wanted, treeHex)
-            for (d in docs) bodies[d.id.lowercase()] = d.json
+            for (d in docs) bodies[d.id.lowercase()] = d
             if (missing.isNotEmpty()) {
                 throw ProtocolException("kdb replica: the host could not supply ${missing.size} changed documents of ${ns.name}")
             }
         }
         val page = ArrayList<Pair<String, String?>>()
+        val values = HashMap<String, ByteArray>()
         for ((id, h) in chunk) {
             if (h.isEmpty()) {
                 page += id to null
                 continue
             }
+            // The value is part of the document: the hash checked covers it.
             val body = bodies[id]
-            if (body == null || contentHash(id, body) != h) {
+            if (body == null || contentHash(id, body.json, body.value) != h) {
                 throw ProtocolException("kdb replica: the host's body for $id does not match its content hash")
             }
-            page += id to body
+            page += id to body.json
+            body.value?.takeIf { it.isNotEmpty() }?.let { values[id] = it }
         }
-        ns.applyConvergePage(page, chunk.last().first)
+        ns.applyConvergePage(page, chunk.last().first, values)
     }
     return diff.changes.map { it.first }
 }

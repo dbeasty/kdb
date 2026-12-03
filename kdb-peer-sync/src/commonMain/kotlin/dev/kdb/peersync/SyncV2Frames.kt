@@ -63,9 +63,14 @@ public object SyncV2 {
      * history - which a peer holding a shallow root or a retention floor cannot send. */
     public const val CAP_SNAPSHOT: String = "snapshot"
 
+    /** Document values (KdbDocument.value) travel beside their documents' bodies, in a page
+     * document's optional "value" field (Go's wire.SyncCapValues). A peer that did not agree it is
+     * refused a page holding a value rather than sent the JSON alone. */
+    public const val CAP_VALUES: String = "values"
+
     /** What this build's v2 host and client do. Not "stubs": neither side stores an archived
      * parent sent in place of its commit, and a page carrying one is refused. */
-    public val CAPABILITIES: List<String> = listOf(CAP_BRANCHES, CAP_TAGS, CAP_SNAPSHOT, CAP_ZSTD_PACK, CAP_ATTACHMENTS)
+    public val CAPABILITIES: List<String> = listOf(CAP_BRANCHES, CAP_TAGS, CAP_SNAPSHOT, CAP_ZSTD_PACK, CAP_ATTACHMENTS, CAP_VALUES)
 
     public const val ACCESS_PULL: String = "pull"
     public const val ACCESS_PUSH: String = "push"
@@ -239,11 +244,22 @@ public sealed class SyncV2Message {
     }
 }
 
-/** One document of a snapshot page. */
+/** One document of a snapshot page: its JSON body and, when it has one, its value (Go's
+ * wire.SnapshotDoc; the optional base64 "value" field, sent only to a peer that agreed
+ * [SyncV2.CAP_VALUES]). Null and empty are the same: no value. */
 public data class SnapshotDoc(
     val docId: String,
     val body: String,
-)
+    val value: ByteArray? = null,
+) {
+    override fun equals(other: Any?): Boolean =
+        other is SnapshotDoc && docId == other.docId && body == other.body &&
+            (value ?: ByteArray(0)).contentEquals(other.value ?: ByteArray(0))
+
+    override fun hashCode(): Int = 31 * (31 * docId.hashCode() + body.hashCode()) + (value?.takeIf { it.isNotEmpty() }?.contentHashCode() ?: 0)
+
+    override fun toString(): String = "SnapshotDoc(docId=$docId, body=$body, value=${value?.let { "${it.size} bytes" } ?: "none"})"
+}
 
 /** A frame this module could not read: the connection is dropped, as Go does. */
 public class SyncV2DecodeException(message: String) : PeerSyncException(message)
@@ -373,6 +389,7 @@ public object SyncV2Codec {
                                         buildJsonObject {
                                             put("id", it.docId)
                                             put("body", it.body)
+                                            it.value?.takeIf { v -> v.isNotEmpty() }?.let { v -> put("value", toBase64(v)) }
                                         }
                                     },
                                 ),
@@ -484,10 +501,7 @@ public object SyncV2Codec {
                     SyncV2Message.SnapshotPage(
                         cid, b.str("namespace"), commits[0],
                         b.objects("docs").map {
-                            // Go sends "value" only to a peer that agreed "values", which this one never
-                            // offers: one arriving anyway is refused, never stored without its value.
-                            if (it.strOrNull("value") != null) throw SyncV2DecodeException("snapshotPage: document ${it.str("id")} carries a value")
-                            SnapshotDoc(it.str("id"), it.str("body"))
+                            SnapshotDoc(it.str("id"), it.str("body"), it.strOrNull("value")?.let(::fromBase64)?.takeIf { v -> v.isNotEmpty() })
                         },
                         b.str("next"), b.bool("done"), b.int("total"), b.strOrNull("attachmentTables")?.let(::fromBase64),
                     )

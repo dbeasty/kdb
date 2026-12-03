@@ -27,7 +27,41 @@ public class PeerSyncNamespace(
     public val conflictPolicy: ConflictPolicy = ConflictPolicy.STRICT,
     /** Snapshot bootstrap and serving; null: neither (the capability is not advertised). */
     public val snapshots: PeerSnapshots? = null,
+    /** Whether the namespace takes document values on this node (EmbeddedKdbRuntime.documentValuesOn).
+     * False refuses a snapshot or commit bringing a value ([DocumentValuesOffException], Go's
+     * ErrValuesOff); null does not check. */
+    public val documentValuesOn: (() -> Boolean)? = null,
 )
+
+/** Refuses [commits] when one writes a value and [ns] takes none (Go's IngestEnv.checkCommitValues). */
+internal fun checkCommitValues(
+    ns: PeerSyncNamespace,
+    commits: List<KdbCommit>,
+) = checkCommitValues(ns.namespaceId, ns.documentValuesOn, commits)
+
+internal fun checkCommitValues(
+    namespaceId: String,
+    documentValuesOn: (() -> Boolean)?,
+    commits: List<KdbCommit>,
+) {
+    if (documentValuesOn?.invoke() != false) return
+    for (c in commits) {
+        for (op in c.operations) {
+            if (op is dev.kdb.document.KdbOp.Write && op.value?.isNotEmpty() == true) {
+                throw DocumentValuesOffException(namespaceId, op.docId.toString(), c.hash.toHex())
+            }
+        }
+    }
+}
+
+/** Refuses a document with a value when [ns] takes none (Go's IngestEnv.checkValueIn). */
+internal fun checkValueIn(
+    ns: PeerSyncNamespace,
+    docId: String,
+    value: ByteArray?,
+) {
+    if (value?.isNotEmpty() == true && ns.documentValuesOn?.invoke() == false) throw DocumentValuesOffException(ns.namespaceId, docId)
+}
 
 /** One ref, as v2 names it. */
 internal data class NamedRef(

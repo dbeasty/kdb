@@ -145,6 +145,7 @@ public fun genesisCommit(namespace: String): ReplicaCommit =
         message = "genesis",
     )
 
-/** Content hash of a document: SHA-256 of `DocumentBody{1: uuid id, 2: string json}` (kdb-document). */
-public fun contentHash(docId: String, json: String): String =
-    computeContentHash(KdbDocument(parseUuid(docId), json)).toHex()
+/** Content hash of a document: SHA-256 of `DocumentBody{1: uuid id, 2: string json, 3: value}`
+ * (kdb-document); field 3 is omitted without a value, so such a hash is what it always was. */
+public fun contentHash(docId: String, json: String, value: ByteArray? = null): String =
+    computeContentHash(KdbDocument(parseUuid(docId), json, value?.takeIf { it.isNotEmpty() })).toHex()
