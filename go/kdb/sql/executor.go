@@ -549,7 +549,9 @@ func exactConjunctOf(conj Expr, env *evalEnv) (exactConjunct, bool) {
 }
 
 // countByIndex counts the documents an AND of exactConjuncts selects, from indexes alone: a single
-// equality by its index count, anything else by intersecting the conjuncts' id sets.
+// equality by its index count, anything else by intersecting the conjuncts' id sets. Conjuncts
+// `p IS [NOT] MISSING` filter the intersection by the index on p, when it is exact about presence;
+// at least one equality or IN is needed to start from.
 func (e *Executor) countByIndex(where Expr, env *evalEnv, ctx QueryContext) (int, bool) {
 	counter, ok := e.IndexProvider.(ExactCounter)
 	if !ok || e.IndexProvider == nil {
@@ -557,14 +559,32 @@ func (e *Executor) countByIndex(where Expr, env *evalEnv, ctx QueryContext) (int
 	}
 	conjs := conjuncts(where)
 	parts := make([]exactConjunct, 0, len(conjs))
+	type presenceTest struct {
+		field string
+		want  bool
+	}
+	var presence []presenceTest
 	for _, c := range conjs {
+		if field, want, ok := presenceConjunctOf(c, env); ok {
+			presence = append(presence, presenceTest{field: field, want: want})
+			continue
+		}
 		p, ok := exactConjunctOf(c, env)
 		if !ok {
 			return 0, false
 		}
 		parts = append(parts, p)
 	}
-	if len(parts) == 1 && len(parts[0].values) == 1 {
+	if len(parts) == 0 {
+		return 0, false
+	}
+	var pi PresenceIndex
+	if len(presence) > 0 {
+		if pi, ok = e.IndexProvider.(PresenceIndex); !ok {
+			return 0, false
+		}
+	}
+	if len(parts) == 1 && len(parts[0].values) == 1 && len(presence) == 0 {
 		n, ok, err := counter.ExactCount(ctx, parts[0].field, parts[0].values[0])
 		if err != nil || !ok {
 			return 0, false
@@ -609,7 +629,29 @@ func (e *Executor) countByIndex(where Expr, env *evalEnv, ctx QueryContext) (int
 			return 0, true
 		}
 	}
-	return len(acc), true
+	if len(presence) == 0 {
+		return len(acc), true
+	}
+	// IS [NOT] MISSING from the index (#326): counted only when the index is exact about which
+	// documents lack the path, since nothing re-checks a count.
+	ids := make([]codec.UUID, 0, len(acc))
+	for id := range acc {
+		ids = append(ids, id)
+	}
+	for _, t := range presence {
+		present, exact, ok, err := pi.PathPresence(ctx, t.field, ids)
+		if err != nil || !ok || !exact {
+			return 0, false
+		}
+		kept := ids[:0]
+		for i, id := range ids {
+			if present[i] == t.want {
+				kept = append(kept, id)
+			}
+		}
+		ids = kept
+	}
+	return len(ids), true
 }
 
 // plainRows sorts and projects a non-grouped result. Sort keys are computed once per row, not
@@ -892,10 +934,11 @@ func (e *Executor) conjunctPath(where Expr, env *evalEnv, ctx QueryContext, allo
 	)
 	type candidate struct {
 		conj Expr
+		pos  int // its position among conjuncts(where)
 		est  int // -1 when unknown
 	}
 	var cands []candidate
-	for _, conj := range conjuncts(where) {
+	for pos, conj := range conjuncts(where) {
 		if isSearchExpr(conj) {
 			if !allowSearch {
 				continue
@@ -914,7 +957,7 @@ func (e *Executor) conjunctPath(where Expr, env *evalEnv, ctx QueryContext, allo
 		if e.IndexProvider == nil && !isOr(conj) {
 			continue
 		}
-		cands = append(cands, candidate{conj: conj, est: e.estimateConjunct(conj, env, ctx)})
+		cands = append(cands, candidate{conj: conj, pos: pos, est: e.estimateConjunct(conj, env, ctx)})
 	}
 	// Cheapest first, unknown costs last: with a good first pick the rest are skipped unless
 	// they might beat it. Every servable conjunct is a correct choice (the residual WHERE
@@ -928,6 +971,7 @@ func (e *Executor) conjunctPath(where Expr, env *evalEnv, ctx QueryContext, allo
 		}
 		return a < b
 	})
+	bestPos := -1
 	for _, c := range cands {
 		if found && c.est >= len(best) {
 			continue
@@ -937,12 +981,156 @@ func (e *Executor) conjunctPath(where Expr, env *evalEnv, ctx QueryContext, allo
 			return nil, "", false, err
 		}
 		if ok && (!found || len(ids) < len(best)) {
-			best, bestLabel, found = ids, label, true
+			best, bestLabel, found, bestPos = ids, label, true, c.pos
+		}
+	}
+	if found {
+		var err error
+		if best, bestLabel, err = e.narrowByConjuncts(where, bestPos, best, bestLabel, env, ctx); err != nil {
+			return nil, "", false, err
 		}
 	}
 	// Not truncated: the residual WHERE still runs over these, so cutting the list here would
 	// drop matches. The result bound is enforced on the rows actually returned.
 	return best, bestLabel, found, nil
+}
+
+// intersectRatio bounds which further equalities narrowByConjuncts intersects: one whose index
+// lists at most intersectRatio ids per candidate held. Listing an id from an index costs a
+// map probe; reading the document it would rule out costs a body read (16 KiB with an embedding,
+// #325), so a conjunct is worth listing even when it is many times larger than the candidates -
+// but not a collection tag of 500,000 to trim a handful.
+const intersectRatio = 64
+
+// intersectFloor: candidate lists this short are read as they are. Reading a few dozen documents
+// costs less than the lookups that would trim them, and a 1-row conjunct must not pay for listing
+// an OR's disjuncts (TestOrUnionIsCostedAgainstOtherConjuncts).
+const intersectFloor = 64
+
+// narrowByConjuncts trims the ids serving one conjunct (served) by the other top-level AND
+// conjuncts an index can answer, before any document is read (#325, #326):
+//
+//   - an equality or IN on an indexed path, or an OR of them, when its exact count is known and
+//     within intersectRatio of the candidates, and there are more than intersectFloor of them: the
+//     candidates not in its id set are dropped;
+//   - `p IS MISSING` on an indexed path: the candidates the index files under any key carry p,
+//     so they are dropped. `p IS NOT MISSING` drops the others, when the index is exact about
+//     presence (PresenceIndex).
+//
+// Every conjunct is still part of the residual WHERE, which re-checks each candidate read, so
+// trimming only ever removes documents that cannot match. served is the position, among
+// conjuncts(where), of the conjunct ids came from. The order of ids is kept (callers rely
+// on the index order). The label names each step, in the order applied:
+// `index:and(eq(userId),eq(_c),missing(staging))`. With nothing to narrow by, ids and label come
+// back as they were.
+func (e *Executor) narrowByConjuncts(where Expr, served int, ids []codec.UUID, label string, env *evalEnv, ctx QueryContext) ([]codec.UUID, string, error) {
+	if e.IndexProvider == nil || len(ids) == 0 || !strings.HasPrefix(label, "index:") {
+		return ids, label, nil
+	}
+	type step struct {
+		conj  Expr
+		est   int
+		field string
+		want  bool // presence step: true for IS NOT MISSING
+	}
+	var eqs, presence []step
+	for pos, c := range conjuncts(where) {
+		if pos == served {
+			continue
+		}
+		if field, want, ok := presenceConjunctOf(c, env); ok {
+			presence = append(presence, step{conj: c, field: field, want: want})
+			continue
+		}
+		if isSearchExpr(c) {
+			continue
+		}
+		// An equality, IN or OR of them whose size the indexes know.
+		if est := e.estimateConjunct(c, env, ctx); est >= 0 {
+			eqs = append(eqs, step{conj: c, est: est})
+		}
+	}
+	if len(eqs) == 0 && len(presence) == 0 {
+		return ids, label, nil
+	}
+	sort.SliceStable(eqs, func(i, j int) bool { return eqs[i].est < eqs[j].est })
+	steps := []string{strings.TrimPrefix(label, "index:")}
+	for _, st := range eqs {
+		if len(ids) <= intersectFloor || st.est > intersectRatio*len(ids) {
+			continue
+		}
+		other, otherLabel, ok, err := e.indexLookup(st.conj, env, ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		if !ok {
+			continue
+		}
+		in := make(map[codec.UUID]struct{}, len(other))
+		for _, id := range other {
+			in[id] = struct{}{}
+		}
+		kept := ids[:0:0]
+		for _, id := range ids {
+			if _, ok := in[id]; ok {
+				kept = append(kept, id)
+			}
+		}
+		ids = kept
+		steps = append(steps, strings.TrimPrefix(otherLabel, "index:"))
+	}
+	if pi, ok := e.IndexProvider.(PresenceIndex); ok {
+		for _, st := range presence {
+			if len(ids) == 0 {
+				break
+			}
+			present, exact, ok, err := pi.PathPresence(ctx, st.field, ids)
+			if err != nil {
+				return nil, "", err
+			}
+			if !ok || (st.want && !exact) {
+				continue
+			}
+			kept := ids[:0:0]
+			for i, id := range ids {
+				if present[i] == st.want {
+					kept = append(kept, id)
+				}
+			}
+			ids = kept
+			if st.want {
+				steps = append(steps, "present("+st.field+")")
+			} else {
+				steps = append(steps, "missing("+st.field+")")
+			}
+		}
+	}
+	if len(steps) == 1 {
+		return ids, label, nil
+	}
+	return ids, "index:and(" + strings.Join(steps, ",") + ")", nil
+}
+
+// presenceConjunctOf recognises `p IS MISSING` (want=false) and `p IS NOT MISSING` (want=true) on
+// a document path - what the parser turns into NOT EXISTS(p) and EXISTS(p).
+func presenceConjunctOf(conj Expr, env *evalEnv) (field string, want, ok bool) {
+	want = true
+	if u, isNot := conj.(ExprUnary); isNot && u.Op == UnaryOpNot {
+		conj, want = u.Expr, false
+	}
+	call, isCall := conj.(ExprFunctionCall)
+	if !isCall || !strings.EqualFold(call.Name, "exists") || len(call.Args) != 1 {
+		return "", false, false
+	}
+	ref, isRef := call.Args[0].(ExprColumnRef)
+	if !isRef {
+		return "", false, false
+	}
+	name := env.columnName(ref.Name)
+	if isReservedColumn(name) {
+		return "", false, false
+	}
+	return name, want, true
 }
 
 // isOr reports whether x is an OR.

@@ -40,6 +40,17 @@ type ExactCounter interface {
 	ExactCount(ctx QueryContext, field string, value Cell) (n int, ok bool, err error)
 }
 
+// PresenceIndex is an optional IndexProvider capability: whether documents carry a path, answered
+// from the single-field HASH or BTREE index on it rather than from their bodies (`IS MISSING`,
+// `IS NOT MISSING`). present[i] is about ids[i]. present[i]=true always means the document has
+// the path. exact says whether present[i]=false means it lacks it, which holds only for an index
+// that recorded every document carrying the path (one built or rebuilt since it learned to);
+// without exact a false proves nothing. ok=false when no index qualifies or the read cannot be
+// served at ctx.AtCommit.
+type PresenceIndex interface {
+	PathPresence(ctx QueryContext, field string, ids []codec.UUID) (present []bool, exact, ok bool, err error)
+}
+
 // searchHits is one resolved search expression: the ranked hit list and a score lookup.
 type searchHits struct {
 	label  string

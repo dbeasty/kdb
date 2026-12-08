@@ -227,7 +227,8 @@ func TestCountWithOrMatchesTheScan(t *testing.T) {
 		if got.ids[0] != want[q].ids[0] {
 			t.Errorf("%s: %s indexed, %s scanned", q, got.ids[0], want[q].ids[0])
 		}
-		if i < 2 && !strings.HasPrefix(got.plan, "index:or(") {
+		// The second is the union narrowed by the collection tag before any read (#325).
+		if i < 2 && !strings.HasPrefix(got.plan, "index:or(") && !strings.HasPrefix(got.plan, "index:and(or(") {
 			t.Errorf("%s: plan %q", q, got.plan)
 		}
 	}

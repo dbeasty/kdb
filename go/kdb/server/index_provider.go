@@ -75,6 +75,7 @@ func (p *RegistryIndexProvider) Registry() *index.Registry { return p.registry }
 var (
 	_ sql.IndexProvider         = (*RegistryIndexProvider)(nil)
 	_ sql.ExactCounter          = (*RegistryIndexProvider)(nil)
+	_ sql.PresenceIndex         = (*RegistryIndexProvider)(nil)
 	_ sql.OrderedKeyIndex       = (*RegistryIndexProvider)(nil)
 	_ sql.CompositeOrderedIndex = (*RegistryIndexProvider)(nil)
 	_ sql.IndexDDLExecutor      = (*RegistryIndexProvider)(nil)
@@ -158,6 +159,29 @@ func (p *RegistryIndexProvider) ExactCount(ctx sql.QueryContext, field string, v
 		return 0, true, err
 	}
 	return n, true, nil
+}
+
+// PathPresence answers IS [NOT] MISSING on field from its single-field HASH or BTREE index
+// (sql.PresenceIndex).
+func (p *RegistryIndexProvider) PathPresence(ctx sql.QueryContext, field string, ids []codec.UUID) ([]bool, bool, bool, error) {
+	store, ok := p.keyedStore(field)
+	if !ok || len(store.Descriptor().FieldPaths()) != 1 {
+		return nil, false, false, nil
+	}
+	ps, ok := store.(interface {
+		Presence(ids []codec.UUID, atCommit *codec.Hash) ([]bool, bool, error)
+	})
+	if !ok {
+		return nil, false, false, nil
+	}
+	present, exact, err := ps.Presence(ids, ctx.AtCommit)
+	if errors.Is(err, index.ErrKeyGroupsUnsupported) || errors.Is(err, index.ErrHistoryUnavailable) {
+		return nil, false, false, nil
+	}
+	if err != nil {
+		return nil, false, true, err
+	}
+	return present, exact, true, nil
 }
 
 // RangeLookup answers an ordering or BETWEEN conjunct from a BTREE index. Stores scan the
