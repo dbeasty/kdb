@@ -475,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "kdb-client"
-version = "0.9.7"
+version = "0.9.8"
 dependencies = [
  "hex",
  "kdb-wire",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "kdb-wire"
-version = "0.9.7"
+version = "0.9.8"
 dependencies = [
  "base64 0.22.1",
  "hex",
