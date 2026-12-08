@@ -109,11 +109,60 @@ func (l *eventLog) unfiled(ids []codec.UUID, at *codec.Hash) ([]codec.UUID, erro
 	}
 	var out []codec.UUID
 	for _, id := range ids {
-		if len(v.st.docKeys(id)) == 0 {
+		if !l.filedUnderValueLocked(v.st, id) {
 			out = append(out, id)
 		}
 	}
 	return out, nil
+}
+
+// filedUnderValueLocked reports whether id is filed under a key other than PresentOnlyKey.
+func (l *eventLog) filedUnderValueLocked(st *postingState, id codec.UUID) bool {
+	for _, ord := range st.docKeys(id) {
+		if !l.isPresentOnlyLocked(ord) {
+			return true
+		}
+	}
+	return false
+}
+
+// isPresentOnlyLocked reports whether key ord is a single-field store's PresentOnlyKey.
+func (l *eventLog) isPresentOnlyLocked(ord uint32) bool {
+	if !l.presenceMarker {
+		return false
+	}
+	b := l.keys.bytes(ord)
+	return len(b) == 2 && b[0] == encTagComposite && b[1] == 0
+}
+
+// Presence reports, for each of ids, whether the document carries the index's path at atCommit
+// (index.PresentOnlyKey): filed under any key means it does. exact says whether the converse
+// holds too - a document under no key lacks the path - which is so only when every document was
+// filed by PrepareDocument since the store was last emptied (see eventLog.presenceComplete).
+// Without exact, present[i]=false proves nothing. Only a single-field HASH or BTREE answers;
+// like the key-group reads, a commit behind the head reports ErrKeyGroupsUnsupported.
+func (s *MemoryStore) Presence(ids []codec.UUID, atCommit *codec.Hash) (present []bool, exact bool, err error) {
+	if err := s.requireKeyedType(); err != nil {
+		return nil, false, err
+	}
+	if len(s.descriptor.FieldPaths()) != 1 {
+		return nil, false, ErrKeyGroupsUnsupported
+	}
+	return s.log.presence(ids, atCommit)
+}
+
+func (l *eventLog) presence(ids []codec.UUID, at *codec.Hash) ([]bool, bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	v, err := l.exactViewLocked(at)
+	if err != nil {
+		return nil, false, err
+	}
+	out := make([]bool, len(ids))
+	for i, id := range ids {
+		out[i] = len(v.st.docKeys(id)) > 0
+	}
+	return out, l.presenceComplete, nil
 }
 
 func (l *eventLog) keysOnlyOfTypes(kinds []Key, at *codec.Hash) (bool, error) {
@@ -142,6 +191,9 @@ func (l *eventLog) keysOnlyOfTypes(kinds []Key, at *codec.Hash) (bool, error) {
 		}
 		if !allowed[tag] {
 			for j := i; j < end; j++ {
+				if l.isPresentOnlyLocked(order[j]) {
+					continue
+				}
 				if v.st.count(order[j]) > 0 {
 					return false, nil
 				}

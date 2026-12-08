@@ -122,6 +122,16 @@ type eventLog struct {
 	// longer complete); every read then reports ErrHistoryUnavailable until a Clear or rebuild.
 	broken bool
 
+	// presenceMarker says the log belongs to a single-field store, which files a document that
+	// carries its path but no value it can key under PresentOnlyKey (MemoryStore.Presence). Range
+	// and the ordered key-group reads leave that key out, so it changes nothing they return.
+	presenceMarker bool
+	// presenceComplete says every document the log holds was filed by PrepareDocument since the
+	// log was last empty, so a document under no key at all does not carry the path. A raw Put or
+	// BulkLoad (replicated hints, a peer's entries), a text-format snapshot or a snapshot written
+	// without the flag clears it: their entries may come from a writer that filed no marker.
+	presenceComplete bool
+
 	replays     map[replayKey]*postingState
 	replayOrder []replayKey
 	scratch     []byte
@@ -170,6 +180,7 @@ func (l *eventLog) clearLocked() {
 	l.broken = false
 	l.replays = nil
 	l.replayOrder = nil
+	l.presenceComplete = true
 }
 
 func (l *eventLog) put(entry Entry) {
@@ -191,6 +202,12 @@ func (l *eventLog) bulkLoad(entries []Entry) {
 	for _, e := range entries {
 		l.appendPutLocked(e)
 	}
+}
+
+func (l *eventLog) setPresenceComplete(v bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.presenceComplete = v
 }
 
 func (l *eventLog) clear() {
@@ -731,6 +748,10 @@ func (l *eventLog) rangeScan(from, to Key, at *codec.Hash, limit int, ascending 
 	}
 	if to != nil {
 		hi = l.keys.upperBound(order, appendKeyEnc(nil, to))
+	} else if l.presenceMarker {
+		// PresentOnlyKey is the only composite a single-field index holds, and it sorts after
+		// every scalar: an open upper bound stops short of it.
+		hi = l.keys.lowerBound(order, []byte{encTagComposite})
 	}
 	if lo >= hi {
 		return nil, nil

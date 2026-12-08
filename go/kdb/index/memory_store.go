@@ -21,13 +21,18 @@ func NewMemoryStore(descriptor Descriptor, d *dag.InMemoryCommitDag) *MemoryStor
 
 // NewMemoryStoreWithOptions creates an in-memory index bound to a DAG.
 func NewMemoryStoreWithOptions(descriptor Descriptor, d *dag.InMemoryCommitDag, opts MemoryOptions) *MemoryStore {
-	return &MemoryStore{descriptor: descriptor, log: newEventLog(d, opts)}
+	log := newEventLog(d, opts)
+	log.presenceMarker = len(descriptor.FieldPaths()) == 1
+	return &MemoryStore{descriptor: descriptor, log: log}
 }
 
 func (s *MemoryStore) Descriptor() Descriptor { return s.descriptor }
 
+// Put files a raw entry (a replicated hint). Its writer may not file PresentOnlyKey, so the
+// store stops vouching for presence (Presence reports exact=false) until it is next emptied.
 func (s *MemoryStore) Put(entry Entry) error {
 	s.log.put(entry)
+	s.log.setPresenceComplete(false)
 	return nil
 }
 
@@ -36,8 +41,10 @@ func (s *MemoryStore) Delete(docID codec.UUID, atCommit codec.Hash) error {
 	return nil
 }
 
+// BulkLoad replaces the content with raw entries; like Put, it leaves presence unvouched for.
 func (s *MemoryStore) BulkLoad(entries []Entry) error {
 	s.log.bulkLoad(entries)
+	s.log.setPresenceComplete(false)
 	return nil
 }
 
@@ -109,8 +116,9 @@ func (s *MemoryStore) RestoreSnapshot(data []byte) error {
 
 // PrepareDocument extracts the document's keys for this index. A single-field index files the
 // document under every scalar candidate at the path (an array field is multikey, so
-// `tags = 'x'` is membership); a multi-field index files it under one CompositeKey built from
-// the first candidate of each field. A document with no candidate (or, for a composite, any
+// `tags = 'x'` is membership), and one that carries the path with no scalar there (an object,
+// an empty array) under PresentOnlyKey; a multi-field index files it under one CompositeKey built
+// from the first candidate of each field. A document without the path (or, for a composite, any
 // field absent) applies as a delete, so a document that stops carrying the field leaves the
 // index.
 func (s *MemoryStore) PrepareDocument(docID codec.UUID, jsonText string) (PreparedPut, error) {
@@ -146,6 +154,9 @@ func (s *MemoryStore) PrepareParsedDocument(docID codec.UUID, _ string, root jso
 			seen[ks] = struct{}{}
 			prepared.keys = append(prepared.keys, k)
 		}
+		if len(prepared.keys) == 0 && len(PathValuesRaw(root, paths[0])) > 0 {
+			prepared.keys = []Key{PresentOnlyKey}
+		}
 		return prepared, nil
 	}
 	if s.descriptor.Type == IndexTypeBTree {
@@ -167,6 +178,13 @@ func (s *MemoryStore) PrepareParsedDocument(docID codec.UUID, _ string, root jso
 	prepared.keys = []Key{CompositeKey{Parts: parts}}
 	return prepared, nil
 }
+
+// PresentOnlyKey is what a single-field index files a document under when the document carries
+// the path but no value there can be a key: an object, an empty array, an array of objects. It
+// is how the index knows the path is present (MemoryStore.Presence) without reading the
+// document. It is the empty composite, which no scalar lookup can match; Range and the ordered
+// key-group reads leave it out, and Unfiled counts a document filed only under it as unfiled.
+var PresentOnlyKey = CompositeKey{}
 
 // IrregularCompositeKey is the key a composite BTREE files a document under when it cannot place
 // it by value: an array or object in any of its fields. It is the empty composite, which sorts

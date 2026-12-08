@@ -191,9 +191,10 @@ func (e *defaultEngine) ExecuteDML(sqlText string, ctx QueryContext) (DMLResult,
 }
 
 // explainResult is EXPLAIN's answer: one row naming the access path the query took (the Plan
-// label - "fullscan", "index:eq(status)", "index:eq(status)+order(createdAt)" for an ordered BTREE
-// walk, "...+topk(order(updatedAt) abandoned)" for one given up for the bounded top-k) and what
-// it cost: rows returned, rows examined, documents read.
+// label - "fullscan", "index:eq(status)", "index:and(eq(userId),eq(_c),missing(staging))" for one
+// index's ids narrowed by other conjuncts' indexes before any read, "index:eq(status)+order(createdAt)"
+// for an ordered BTREE walk, "...+topk(order(updatedAt) abandoned)" for one given up for the
+// bounded top-k) and what it cost: rows returned, rows examined, documents read.
 func explainResult(res QueryResult, st *ExecStats) QueryResult {
 	plan := res.Plan
 	if plan == "" {

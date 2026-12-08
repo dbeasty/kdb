@@ -34,6 +34,9 @@ var keyedSnapshotMagic = []byte{0x00, 'K', 'I', 'X'}
 const (
 	keyedSnapshotVersion = 2
 	snapFlagComplete     = 1
+	// snapFlagPresence: the log's presenceComplete held when it was written. A reader that does
+	// not know the bit ignores it (it tests snapFlagComplete alone).
+	snapFlagPresence = 2
 )
 
 func (l *eventLog) snapshotBytes() ([]byte, error) {
@@ -56,8 +59,12 @@ func (l *eventLog) snapshotBytes() ([]byte, error) {
 		binary.BigEndian.PutUint64(u[8:], uint64(id.LSB))
 		b.Write(u[:])
 	}
+	var presence byte
+	if l.presenceComplete {
+		presence = snapFlagPresence
+	}
 	if !l.dropped {
-		b.WriteByte(snapFlagComplete)
+		b.WriteByte(snapFlagComplete | presence)
 		uvarint(uint64(len(l.events)))
 		for i := range l.events {
 			e := &l.events[i]
@@ -76,7 +83,7 @@ func (l *eventLog) snapshotBytes() ([]byte, error) {
 		}
 		return b.Bytes(), nil
 	}
-	b.WriteByte(0)
+	b.WriteByte(presence)
 	st := l.head.st
 	uvarint(uint64(st.live))
 	for ord := 0; ord < l.keys.len(); ord++ {
@@ -106,6 +113,7 @@ func (l *eventLog) restoreSnapshotBytes(data []byte) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.clearLocked()
+	l.presenceComplete = false
 	if !bytes.HasPrefix(data, keyedSnapshotMagic) {
 		return restoreSnapshotLines(strings.Split(string(data), "\n"), l.appendPutLocked, l.appendDeleteLocked)
 	}
@@ -118,6 +126,7 @@ func (l *eventLog) restoreSnapshotBytes(data []byte) error {
 	}
 	flags := r[1]
 	r = r[2:]
+	l.presenceComplete = flags&snapFlagPresence != 0
 	uvarint := func() (uint64, error) {
 		v, n := binary.Uvarint(r)
 		if n <= 0 {
