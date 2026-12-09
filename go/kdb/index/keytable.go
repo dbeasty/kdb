@@ -223,3 +223,25 @@ func (t *keyTable) compact(keep func(ord uint32) bool) []uint32 {
 func (t *keyTable) approxBytes() int {
 	return cap(t.arena) + 4*(cap(t.off)+cap(t.next)+cap(t.sorted)+cap(t.unsorted)) + 24*len(t.byHash)
 }
+
+// shrink replaces the table's slices with ones of the length they hold, giving back the capacity
+// that interning grew them to. Ordinals do not change.
+func (t *keyTable) shrink() {
+	t.arena = fit(t.arena)
+	t.off = fit(t.off)
+	t.next = fit(t.next)
+	t.sorted = fit(t.sorted)
+	t.unsorted = fit(t.unsorted)
+}
+
+// fit returns s in an allocation of its own length when its capacity is more than a quarter
+// larger, and s itself otherwise: a copy is only worth making for real slack.
+func fit[S ~[]E, E any](s S) S {
+	if cap(s)-len(s) <= len(s)/4 {
+		return s
+	}
+	if len(s) == 0 {
+		return nil
+	}
+	return slices.Clip(slices.Clone(s))
+}

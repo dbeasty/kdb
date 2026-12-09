@@ -279,3 +279,12 @@ func (s *MemoryStore) requireKeyedType() error {
 	}
 	return nil
 }
+
+// ResidentBytes estimates the store's memory: head is what a fresh open of the same documents
+// also holds (keys and postings), history the as-of window kept for reads behind the head.
+func (s *MemoryStore) ResidentBytes() (head, history int64) { return s.log.residentBytes() }
+
+// ReleaseIdle trims the as-of window to the newest keep events and gives back the capacity a
+// burst of writes left in the store's structures; for a namespace that has gone quiet. It returns
+// the estimated bytes released.
+func (s *MemoryStore) ReleaseIdle(keep int) int64 { return s.log.releaseIdle(keep) }

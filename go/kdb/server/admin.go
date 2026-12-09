@@ -272,6 +272,16 @@ func (a *AdminServer) writeNamespaceMemoryMetrics(b *strings.Builder) {
 				[2]any{"commit_operations", rt.dag.OperationsResidentBytes()},
 			)
 		}
+		if p, ok := rt.SQLIndexProvider().(*RegistryIndexProvider); ok && p != nil {
+			// The keyed and composite indexes: their keys and postings at head, and the as-of
+			// history kept for reads behind it. Not reported before #380, so a load's index
+			// memory showed up in the admission floor and in no metric.
+			m := p.Registry().ResidentBytes()
+			rows = append(rows,
+				[2]any{"secondary_indexes", m.Head},
+				[2]any{"secondary_index_history", m.History},
+			)
+		}
 		if len(rows) == 0 {
 			continue
 		}

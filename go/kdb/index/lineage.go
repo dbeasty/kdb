@@ -291,3 +291,19 @@ func (p Placement) Visible(commit codec.Hash, step, cstep uint32, exact bool) in
 		return Unknown
 	}
 }
+
+// Shrink replaces the step list and the maps with ones sized to what they hold: Go maps never
+// give back the room they grew to, so a lineage that once held a long run of steps would keep it.
+func (l *Lineage) Shrink() {
+	l.steps = fit(l.steps)
+	idx := make(map[codec.Hash]uint32, len(l.stepIdx))
+	for c, n := range l.stepIdx {
+		idx[c] = n
+	}
+	l.stepIdx = idx
+	pending := make(map[codec.Hash]struct{}, len(l.pending))
+	for c := range l.pending {
+		pending[c] = struct{}{}
+	}
+	l.pending = pending
+}
