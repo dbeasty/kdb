@@ -3,7 +3,7 @@ resolver = "2"
 members = ["kdb-wire", "kdb-client"]
 
 [workspace.package]
-version = "0.9.8"
+version = "0.9.9"
 edition = "2021"
 license = "AGPL-3.0-only"
 repository = "https://github.com/dbeasty/kdb"
@@ -13,7 +13,7 @@ rust-version = "1.80"
 [workspace.dependencies]
 # The client depends on the codec by version (crates.io) and by path (this workspace). The release
 # workflow sets both versions from VERSION.
-kdb-wire = { version = "=0.9.8", path = "kdb-wire" }
+kdb-wire = { version = "=0.9.9", path = "kdb-wire" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = { version = "0.10", default-features = false }
