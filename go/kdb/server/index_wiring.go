@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -91,11 +92,13 @@ func (s *KdbServerRuntime) OpenIndexes(opts stores.Options) (*RegistryIndexProvi
 	// by the first flush.
 	gens := reg.Generations()
 	provider.saved = make(map[codec.UUID]uint64, len(report.Fresh))
+	provider.savedAt = make(map[codec.UUID]codec.Hash, len(report.Fresh))
+	freshHead, hasFreshHead := reg.Head()
 	for _, d := range report.Fresh {
 		provider.saved[d.IndexID] = gens[d.IndexID]
-	}
-	if len(report.Stale) == 0 && len(report.Behind) == 0 {
-		provider.savedHead, provider.hasSavedHead = reg.Head()
+		if hasFreshHead {
+			provider.savedAt[d.IndexID] = freshHead
+		}
 	}
 
 	stale := report.StaleIDs()
@@ -244,39 +247,60 @@ func (p *RegistryIndexProvider) saveCatalogLocked() error {
 // flushLocked writes the snapshots of every store that changed since it was last written, and
 // moves the manifests of the rest to the current head; persistMu must be held.
 //
-// The capture is the only part that excludes commits (applyMu), and it is in-memory
-// serialization of the changed stores; the disk writes run with commits flowing.
+// Capturing a store is the only part that excludes commits (applyMu), and it is in-memory
+// serialization of that one store; its disk write runs with commits flowing. The stores are
+// captured one at a time, so a commit landing during a flush can leave them naming different
+// heads: the commit kicks another flush, and an open in the meantime catches up the ones behind.
 func (p *RegistryIndexProvider) flushLocked() error {
+	_, err := p.flushStoresLocked()
+	return err
+}
+
+// flushStoresLocked writes every store whose snapshot or manifest on disk is not at the head it
+// is at now, and returns how many snapshot bytes it wrote. Each store is captured under applyMu
+// and written with it released, one store at a time: holding every store's snapshot at once,
+// as a single capture did, cost the sum of them all (214 MB after qtask's backfill, #380).
+func (p *RegistryIndexProvider) flushStoresLocked() (int64, error) {
 	if p.dir == "" || p.closed {
-		return nil
+		return 0, nil
 	}
-	p.applyMu.Lock()
-	if p.inconsistent {
-		// A commit failed part-way through: the stores describe no single commit until a full
-		// rebuild, so there is nothing true to write. The next open rebuilds them.
-		p.applyMu.Unlock()
-		return nil
-	}
-	capture, ok, err := p.registry.CaptureSnapshots(p.saved)
-	p.applyMu.Unlock()
-	if err != nil || !ok {
-		return err
-	}
-	if p.hasSavedHead && capture.Head == p.savedHead && !capture.Changed() {
-		return nil
-	}
-	written, err := index.WriteSnapshots(p.dir, capture)
 	if p.saved == nil {
-		p.saved = make(map[codec.UUID]uint64, len(written))
+		p.saved = make(map[codec.UUID]uint64)
 	}
-	for id, gen := range written {
-		p.saved[id] = gen
+	if p.savedAt == nil {
+		p.savedAt = make(map[codec.UUID]codec.Hash)
 	}
-	if err != nil {
-		return err
+	var wrote int64
+	for _, d := range p.registry.Descriptors() {
+		id := d.IndexID
+		gen, haveGen := p.saved[id]
+		at, haveAt := p.savedAt[id]
+		p.applyMu.Lock()
+		if p.inconsistent {
+			// A commit failed part-way through: the stores describe no single commit until a full
+			// rebuild, so there is nothing true to write. The next open rebuilds them.
+			p.applyMu.Unlock()
+			return wrote, nil
+		}
+		if head, ok := p.registry.Head(); ok && haveAt && haveGen && head == at && p.registry.Generations()[id] == gen {
+			p.applyMu.Unlock()
+			continue // disk already holds this store at this head
+		}
+		cs, head, found, err := p.registry.CaptureStore(id, gen, haveGen)
+		p.applyMu.Unlock()
+		if err != nil {
+			return wrote, err
+		}
+		if !found {
+			continue // dropped meanwhile, or nothing applied yet
+		}
+		if err := index.WriteStoreSnapshot(p.dir, cs, head); err != nil {
+			return wrote, fmt.Errorf("index %s: %w", id, err)
+		}
+		wrote += int64(len(cs.Data))
+		p.saved[id], p.savedAt[id] = cs.Gen, head
 	}
-	p.savedHead, p.hasSavedHead = capture.Head, true
-	return nil
+	return wrote, nil
 }
 
 // Flush writes the index snapshots now, synchronously. The write path never needs it; it is for
@@ -365,8 +389,9 @@ func (p *RegistryIndexProvider) flushLoop(f *indexFlusher) {
 		}
 		start := time.Now()
 		p.persistMu.Lock()
-		err := p.flushLocked()
+		wrote, err := p.flushStoresLocked()
 		p.persistMu.Unlock()
+		p.releaseIdle(wrote)
 		took := time.Since(start)
 		if err != nil {
 			slog.Warn("writing index snapshots failed; retried at the next quiet spell, and a "+
@@ -377,6 +402,24 @@ func (p *RegistryIndexProvider) flushLoop(f *indexFlusher) {
 			gap = b
 		}
 		notBefore = start.Add(gap)
+	}
+}
+
+// indexReleaseOSMin is how much a quiet spell's flush and release must have freed before the
+// freed pages are handed back to the OS at once rather than whenever the runtime gets to them.
+var indexReleaseOSMin int64 = 32 << 20
+
+// releaseIdle is the flusher's housekeeping once the namespace has gone quiet and the snapshots
+// are on disk: every store trims its as-of history to a few recent events and gives back the
+// capacity the last burst of writes grew its structures to (index.Registry.ReleaseIdle). A bulk
+// load otherwise left its index history, and its snapshot buffers until the next collection,
+// resident in a process whose admission floor is its whole footprint, and an idle server
+// refused scans until it was restarted (#380). When that freed a lot, the pages go back to the
+// OS now: the memory guard measures what the process holds, not the live heap.
+func (p *RegistryIndexProvider) releaseIdle(snapshotBytes int64) {
+	freed := p.registry.ReleaseIdle()
+	if freed+snapshotBytes >= indexReleaseOSMin {
+		debug.FreeOSMemory()
 	}
 }
 

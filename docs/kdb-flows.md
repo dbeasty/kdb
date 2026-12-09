@@ -1342,9 +1342,10 @@ flowchart TD
     end
     subgraph FLUSH["Background flusher (per namespace)"]
         F1["flushLoop: wait 1s quiet, min gap 5s or 10x last flush"]
-        F2["flushLocked: CaptureSnapshots of changed stores (applyMu)"]
-        F3["WriteSnapshots: drop manifest, snapshot.bin, dir fsync, manifest.json"]
-        F1 --> F2 --> F3
+        F2["flushStoresLocked: per store, CaptureStore under applyMu"]
+        F3["WriteStoreSnapshot: drop manifest, snapshot.bin, dir fsync, manifest.json"]
+        F4["releaseIdle: trim history to 1024 events, shrink slices, FreeOSMemory"]
+        F1 --> F2 --> F3 --> F4
     end
     subgraph OPEN["Namespace open"]
         O1["service.go OpenIndexes"]
@@ -1414,8 +1415,9 @@ flowchart TD
 | # | Function (pkg.Type.Method) | File:line | What it does |
 |---|---|---|---|
 | 29 | `server.RegistryIndexProvider.flushLoop` / `indexFlusher.waitQuiet` | `server/index_wiring.go:354`, `:385` | Woken by `kickFlush`; waits for `indexFlushIdle` (1 s) with no kick and at least `max(indexFlushMinGap 5 s, 10 x last flush duration)` since the previous start (`:40-50`). |
-| 30 | `server.RegistryIndexProvider.flushLocked` | `server/index_wiring.go:249` | Under `persistMu`; holds `applyMu` only for `Registry.CaptureSnapshots(p.saved)` (`index/registry.go:756`: serializes stores whose generation changed, records the head). Skips when `inconsistent`. Disk writes run with commits flowing. |
-| 31 | `index.WriteSnapshots` / `writeStoreSnapshot` | `index/registry.go:782`, `index/persist.go:108` | Per store: changed data -> `InvalidateStoreSnapshot` (remove manifest + dir fsync), `WriteFileAtomic(snapshot.bin)` (`persist.go:44`: temp, fsync, rename), dir fsync; then `WriteFileAtomic(manifest.json)` naming the head. Unchanged store: manifest only. |
+| 30 | `server.RegistryIndexProvider.flushLocked` -> `flushStoresLocked` | `server/index_wiring.go` | Under `persistMu`, one store at a time: holds `applyMu` only for `Registry.CaptureStore` (serializes the store if its generation changed, records the head), then writes it with commits flowing. Only one store's snapshot is in memory at once (#380: a single capture of every store held 214 MB after qtask's backfill). A store already on disk at the current head and generation (`p.saved`, `p.savedAt`) is skipped. Stores may end up naming different heads when a commit lands mid-flush; that commit kicks another flush, and an open catches up the ones behind. Skips when `inconsistent`. |
+| 31 | `index.WriteStoreSnapshot` / `writeStoreSnapshot` | `index/registry.go`, `index/persist.go:108` | Changed data -> `InvalidateStoreSnapshot` (remove manifest + dir fsync), `WriteFileAtomic(snapshot.bin)` (`persist.go:44`: temp, fsync, rename), dir fsync; then `WriteFileAtomic(manifest.json)` naming the head. Unchanged store: manifest only. |
+| 31a | `server.RegistryIndexProvider.releaseIdle` -> `index.Registry.ReleaseIdle` | `server/index_wiring.go`, `index/registry.go` | After each quiet-time flush: every keyed store trims its as-of window to the newest `IdleHistoryEvents` (1024) events and replaces the slices a burst of writes grew (events, key table, posting arrays, lineage maps) with ones of the size they need (`eventLog.releaseIdle`). When the flush and the release freed 32 MB or more, `debug.FreeOSMemory`: the memory guard measures the process footprint, not the live heap. Before #380 a bulk load kept a full window per index (about 3.5 MB each) and its grown capacity for the life of the process. |
 | 32 | `server.RegistryIndexProvider.Close` | `server/index_wiring.go:293` | Close hook (`AddCloseHook`, `index_wiring.go:117`): stop flusher, write catalog and a final flush. |
 
 **D. Schema validation and change**
@@ -1457,7 +1459,8 @@ flowchart TD
 | Commit: prepare | `index.PreparedWrite` (with epoch) | In-memory extraction; nothing mutated. |
 | Commit: apply | each store's event log / head state; `Registry.head`; store generation; shared history window (`recent`, `recentSeq`) | Under `applyMu` and the write gate. |
 | Commit: maintain | stores' head states and history windows | After the gate is released: history trimmed to the shared window, broken head states rebuilt. |
-| Background flush | `<indexDir>/<id>/snapshot.bin`, `manifest.json` | Only changed stores rewrite data; others move their manifest to the new head. Manifest removed (dir fsync) before new snapshot bytes. |
+| Background flush | `<indexDir>/<id>/snapshot.bin`, `manifest.json` | Store by store: only changed stores rewrite data; others move their manifest to the new head. Manifest removed (dir fsync) before new snapshot bytes. |
+| Quiet-time release | stores' history windows and slice capacity | After the flush: history trimmed to 1024 events per store, grown slices replaced; reads behind that window fall back to the documents. |
 | Commit: uniques | `UniqueKeyRegistry.owners` | Retract + claim after DAG append (multikey claims for arrays). Not persisted. |
 | CREATE TABLE / schema set | `Runtime.Schema`, `UniqueKeyRegistry`, `_kdb/meta` | Schema replaced; registry rebuilt from head scan; schema recorded. |
 | SchemaMigrationOp commit (local) | commit ops; `Commit.SchemaHash` | Recorded and validated; `Runtime.Schema` **not** updated (only `peersync_ingest.go:204` calls `SetSchema` for migrations). |
@@ -1474,7 +1477,7 @@ flowchart TD
 **Ordering hazards and errors on the commit path.**
 - Extraction errors reject the commit before the DAG append (`server_runtime.go:893-896`). If `preparedForStored`/`commitToIndexes` fails after the append (`:909-916`), the client gets an error although the commit is in the in-memory DAG and **not yet queued** for persistence (`PersistAsync` is at `:928`); `p.inconsistent` then suppresses snapshot writes until a full rebuild. Unchanged hazard, not compensated.
 - The patch-vs-stored-document defect is fixed: `preparedForStored` indexes what the commit stored (`index_wiring.go:425-458`).
-- **`applyMu` is taken by `commitToIndexes` under the write gate**, and also held for the whole of `rebuildLocked` (CREATE INDEX backfill, `ensureExpiryIndex`, `repairHeads`, peer-ingest fallback rebuild) and `catchUp`. So a CREATE INDEX on a large namespace now **stalls every commit on that namespace** for the duration of the scan (commits block at `applyCommit` while holding the gate). That is the price of the `d2207c37` race fix; `flushLocked` holds it only for the in-memory capture.
+- **`applyMu` is taken by `commitToIndexes` under the write gate**, and also held for the whole of `rebuildLocked` (CREATE INDEX backfill, `ensureExpiryIndex`, `repairHeads`, peer-ingest fallback rebuild) and `catchUp`. So a CREATE INDEX on a large namespace now **stalls every commit on that namespace** for the duration of the scan (commits block at `applyCommit` while holding the gate). That is the price of the `d2207c37` race fix; `flushLocked` holds it only for each store's in-memory capture.
 - A read whose commit is outside the shared history window falls back: keyed lookups -> full scan; FULLTEXT/VECTOR -> throwaway store built from a scan at that commit (`storeAt`). Correct but potentially very slow for paged reads far behind head under a tight memory budget.
 - Cross-namespace commits prepare indexes for every participant before any apply, so one bad vector rejects the group; their `maintain` runs inside `Apply`, while the participants' gates are still held.
 - Peer-ingested commits: index failure triggers `p.rebuild(nil)` rather than refusing history.

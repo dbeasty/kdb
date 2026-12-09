@@ -875,3 +875,90 @@ func (l *eventLog) stats() eventLogStats {
 	}
 	return s
 }
+
+// Approximate bytes of one entry in the Go maps the head state keeps, slot and control overhead
+// included (a Swiss table runs at most 7/8 full).
+const (
+	mapEntryOverhead = 8
+	docOneEntryBytes = 16 + 4 + mapEntryOverhead
+)
+
+// residentBytes estimates what the log holds: head is the key table and the head state's
+// postings, what a fresh open of the same documents also builds; history is the event window
+// and its effects, kept for reads at commits behind the head. Both count capacity, not length:
+// a slice grown during a load holds its capacity until it is replaced.
+func (l *eventLog) residentBytes() (head, history int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	history = int64(cap(l.events))*historyEventBytes + int64(cap(l.eff))*4 + int64(l.lin.Steps())*historyStepBytes
+	head = int64(l.keys.approxBytes())
+	if l.head != nil {
+		head += l.head.st.residentBytes()
+	}
+	for _, st := range l.replays {
+		head += st.residentBytes()
+	}
+	return head, history
+}
+
+// residentBytes estimates the postings: the per-key arrays, the shared buckets and the
+// per-document maps.
+func (p *postingState) residentBytes() int64 {
+	n := int64(cap(p.cnt))*4 + int64(cap(p.one))*16
+	for _, b := range p.many {
+		// The map slot, the bucket itself, and its documents: a sorted list, or a set with its
+		// memoized order.
+		n += 8 + mapEntryOverhead + 80 + int64(cap(b.list))*16 + int64(cap(b.sorted))*16 + int64(len(b.set))*(16+mapEntryOverhead)
+	}
+	n += int64(len(p.docOne)) * docOneEntryBytes
+	for _, ks := range p.docMany {
+		n += 16 + 24 + mapEntryOverhead + int64(cap(ks))*4
+	}
+	return n
+}
+
+// IdleHistoryEvents is how many recent events a keyed index keeps once its namespace is idle
+// (releaseIdle): enough for a reader a few commits behind the head, against the full window a
+// busy namespace keeps.
+const IdleHistoryEvents = 1024
+
+// releaseIdle gives back what a burst of writes left behind, for a namespace that has gone
+// quiet: it trims the as-of window to the newest keep events, and replaces every slice the burst
+// grew with one of the size it needs now. A fresh open of the same documents holds no history at
+// all and builds every structure at its final size; without this a bulk load kept its full
+// window per index, and the capacity its slices had doubled to, for as long as the process ran
+// (#380). It returns the estimated bytes released.
+//
+// A read at a commit older than the trimmed window is answered from the documents, as any read
+// past the window always was (ErrHistoryUnavailable).
+func (l *eventLog) releaseIdle(keep int) int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if h, err := l.dag.Head(); err == nil {
+		l.advanceLocked(h)
+	}
+	if l.broken || l.head == nil {
+		return 0
+	}
+	before := l.residentLocked()
+	if drop := len(l.events) - keep; drop > 0 {
+		l.lin.TrimSteps(l.dropPrefixLocked(drop), l.maxEvents)
+	}
+	l.events = fit(l.events)
+	l.eff = fit(l.eff)
+	l.lin.Shrink()
+	l.keys.shrink()
+	l.head.st.shrink(l.keys.len())
+	l.replays, l.replayOrder = nil, nil
+	l.plan = planMemo{}
+	l.scratch = nil
+	return before - l.residentLocked()
+}
+
+func (l *eventLog) residentLocked() int64 {
+	n := int64(cap(l.events))*historyEventBytes + int64(cap(l.eff))*4 + int64(l.keys.approxBytes())
+	if l.head != nil {
+		n += l.head.st.residentBytes()
+	}
+	return n
+}

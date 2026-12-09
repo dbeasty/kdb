@@ -48,13 +48,13 @@ type RegistryIndexProvider struct {
 	// persistMu serializes everything that writes the index directory or must not interleave
 	// with a snapshot capture: the flusher, DDL, rebuilds and Close. Taken before applyMu.
 	persistMu sync.Mutex
-	// saved is the store generation on disk for each index (under persistMu); savedHead is the
-	// head the manifests on disk name.
-	saved        map[codec.UUID]uint64
-	savedHead    codec.Hash
-	hasSavedHead bool
-	closed       bool
-	flusher      *indexFlusher
+	// saved is the store generation on disk for each index, and savedAt the head its manifest
+	// names (both under persistMu). A flush writes the stores one at a time, so they can name
+	// different heads.
+	saved   map[codec.UUID]uint64
+	savedAt map[codec.UUID]codec.Hash
+	closed  bool
+	flusher *indexFlusher
 	// maintainMu lets one maintain pass run at a time; a commit finding one running skips its own.
 	maintainMu sync.Mutex
 

@@ -763,17 +763,61 @@ func (r *Registry) CaptureSnapshots(saved map[codec.UUID]uint64) (c SnapshotCapt
 	entries := append([]*registryEntry(nil), r.entries...)
 	r.mu.RUnlock()
 	for _, e := range entries {
-		cs := CapturedStore{Desc: e.desc, Gen: e.gen.Load(), Stats: storeStats(e.store)}
-		if g, have := saved[e.desc.IndexID]; !have || g != cs.Gen {
-			data, err := e.store.Snapshot()
-			if err != nil {
-				return SnapshotCapture{}, false, fmt.Errorf("index %s: snapshot: %w", e.desc.IndexID, err)
-			}
-			cs.Data = data
+		g, have := saved[e.desc.IndexID]
+		cs, err := captureEntry(e, g, have)
+		if err != nil {
+			return SnapshotCapture{}, false, err
 		}
 		c.Stores = append(c.Stores, cs)
 	}
 	return c, true, nil
+}
+
+// CaptureStore is CaptureSnapshots for one store: its snapshot, unless savedGen (when haveSaved)
+// is its generation, and the head it describes. found is false when the registry holds no such
+// index or has applied no commit yet. The same rule holds as for CaptureSnapshots: the registry
+// must not change during the call. A caller writing stores one at a time holds only one store's
+// snapshot in memory, not every store's at once; the stores may then name different heads, which
+// an open with LoadOptions.KeepBehind catches up.
+func (r *Registry) CaptureStore(id codec.UUID, savedGen uint64, haveSaved bool) (cs CapturedStore, head codec.Hash, found bool, err error) {
+	head, ok := r.Head()
+	if !ok {
+		return CapturedStore{}, codec.Hash{}, false, nil
+	}
+	r.mu.RLock()
+	var entry *registryEntry
+	for _, e := range r.entries {
+		if e.desc.IndexID == id {
+			entry = e
+			break
+		}
+	}
+	r.mu.RUnlock()
+	if entry == nil {
+		return CapturedStore{}, codec.Hash{}, false, nil
+	}
+	cs, err = captureEntry(entry, savedGen, haveSaved)
+	if err != nil {
+		return CapturedStore{}, codec.Hash{}, false, err
+	}
+	return cs, head, true, nil
+}
+
+func captureEntry(e *registryEntry, savedGen uint64, haveSaved bool) (CapturedStore, error) {
+	cs := CapturedStore{Desc: e.desc, Gen: e.gen.Load(), Stats: storeStats(e.store)}
+	if !haveSaved || savedGen != cs.Gen {
+		data, err := e.store.Snapshot()
+		if err != nil {
+			return CapturedStore{}, fmt.Errorf("index %s: snapshot: %w", e.desc.IndexID, err)
+		}
+		cs.Data = data
+	}
+	return cs, nil
+}
+
+// WriteStoreSnapshot writes one captured store under dir, naming head (see WriteSnapshots).
+func WriteStoreSnapshot(dir string, cs CapturedStore, head codec.Hash) error {
+	return writeStoreSnapshot(IndexDir(dir, cs.Desc.IndexID), cs.Desc, cs.Data, cs.Stats, head)
 }
 
 // WriteSnapshots writes a capture under dir, store by store, each snapshot before its manifest
@@ -889,4 +933,60 @@ func (r *Registry) CompositeBTrees() []Store {
 		}
 	}
 	return out
+}
+
+// residentStore is a store that can estimate its own memory (MemoryStore).
+type residentStore interface {
+	ResidentBytes() (head, history int64)
+}
+
+// IndexMemory is what a registry's stores hold, estimated.
+type IndexMemory struct {
+	// Head is the keys and postings at the head: what a fresh open of the documents builds too.
+	Head int64
+	// History is the as-of window kept for reads at commits behind the head.
+	History int64
+}
+
+// ResidentBytes sums the stores' estimates (keyed and composite stores; the others report none).
+func (r *Registry) ResidentBytes() IndexMemory {
+	r.mu.RLock()
+	stores := make([]residentStore, 0, len(r.entries))
+	for _, e := range r.entries {
+		if rs, ok := e.store.(residentStore); ok {
+			stores = append(stores, rs)
+		}
+	}
+	r.mu.RUnlock()
+	var m IndexMemory
+	for _, s := range stores {
+		h, hist := s.ResidentBytes()
+		m.Head += h
+		m.History += hist
+	}
+	return m
+}
+
+// idleReleaser is a store that can give back what a burst of writes left behind (MemoryStore).
+type idleReleaser interface {
+	ReleaseIdle(keep int) int64
+}
+
+// ReleaseIdle runs ReleaseIdle(IdleHistoryEvents) on every store that has it and returns the
+// estimated bytes released. For a namespace that has gone quiet; reads at commits older than the
+// trimmed window are answered from the documents.
+func (r *Registry) ReleaseIdle() int64 {
+	r.mu.RLock()
+	var stores []idleReleaser
+	for _, e := range r.entries {
+		if s, ok := e.store.(idleReleaser); ok {
+			stores = append(stores, s)
+		}
+	}
+	r.mu.RUnlock()
+	var freed int64
+	for _, s := range stores {
+		freed += s.ReleaseIdle(IdleHistoryEvents)
+	}
+	return freed
 }

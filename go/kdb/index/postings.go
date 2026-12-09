@@ -337,3 +337,20 @@ func (p *postingState) remap(m []uint32, n int) {
 		}
 	}
 }
+
+// shrink cuts the per-key arrays to the n ordinals the key table holds (grow doubles them) and
+// drops the sorted memos of set buckets, which the next read of each rebuilds.
+func (p *postingState) shrink(n int) {
+	if n > len(p.cnt) {
+		n = len(p.cnt)
+	}
+	p.cnt = fit(p.cnt[:n])
+	p.one = fit(p.one[:n])
+	for _, b := range p.many {
+		if b.set != nil {
+			b.sorted = nil
+		} else {
+			b.list = fit(b.list)
+		}
+	}
+}
