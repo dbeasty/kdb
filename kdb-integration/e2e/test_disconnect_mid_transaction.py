@@ -1,8 +1,8 @@
 """E2e scenario 5 (Phase 3.2): drop a real socket mid-transaction.
 
-On the Go server, SqlExec INSERT buffers on the session's pending transaction; only TxCommit
-persists. The tx-drop helper handshakes, opens a session, buffers one INSERT, and then kills
-the TCP connection without committing. The buffered write must never become visible, and the
+On the Go server, a SqlExec INSERT inside BEGIN buffers on the session's pending transaction;
+only COMMIT or TxCommit persists it. The tx-drop helper handshakes, opens a session, BEGINs,
+buffers one INSERT, and then kills the TCP connection without committing. The buffered write must never become visible, and the
 server must stay fully healthy for subsequent clients.
 """
 
