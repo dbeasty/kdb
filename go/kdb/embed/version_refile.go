@@ -80,13 +80,16 @@ func startVersionRefile(eng *engine.ServerEngine, dataRoot, namespaceID string) 
 		case err != nil:
 			log.Printf("kdb: namespace %s: re-filing versions for document copies failed (%v) - the next open retries", namespaceID, err)
 		default:
-			// Re-read: the marker may have gained other fields since the open read it.
-			m, _ := readNamespaceMeta(dataRoot, namespaceID)
-			if m.NamespaceID == "" {
-				m.NamespaceID = namespaceID
-			}
-			m.FilingThresholdBytes = metaFilingThreshold(want)
-			if err := writeNamespaceMeta(dataRoot, namespaceID, m); err != nil {
+			// Read again, and as one step with the write: the marker may have gained other fields
+			// since the open read it, and a snapshot install may be adding its shallow roots now.
+			err := updateNamespaceMeta(dataRoot, namespaceID, func(m *namespaceMeta, _ bool) (bool, error) {
+				if m.NamespaceID == "" {
+					m.NamespaceID = namespaceID
+				}
+				m.FilingThresholdBytes = metaFilingThreshold(want)
+				return true, nil
+			})
+			if err != nil {
 				log.Printf("kdb: namespace %s: re-filed versions but could not record it (%v) - the next open re-files again", namespaceID, err)
 				return
 			}
