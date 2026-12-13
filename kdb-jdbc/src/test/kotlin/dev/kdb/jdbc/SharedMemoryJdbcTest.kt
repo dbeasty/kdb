@@ -109,6 +109,50 @@ class SharedMemoryJdbcTest {
         conn2.close()
     }
 
+    /** The autocommit mode is the connection's own: BEGIN ... COMMIT returns to it, whether it was
+     * on or off, and SET AUTOCOMMIT sets it as setAutoCommit does. */
+    @Test
+    fun autoCommitModeSurvivesTransactions() {
+        val schema = JdbcTestSupport.usersSchema()
+        val shared = memoryUrl("autoCommitModeSurvivesTransactions", shared = true)
+        val conn = DriverManager.getConnection(shared) as KdbConnection
+        JdbcTestSupport.seedUsers(conn, schema)
+        val read = DriverManager.getConnection(shared) as KdbConnection
+        read.applyQuerySchema(schema)
+
+        fun set(status: String) =
+            conn.createStatement().executeUpdate("UPDATE users SET status = '$status' WHERE userId = 'u1'")
+
+        fun committed(): String {
+            val rs = read.createStatement().executeQuery("SELECT status FROM users WHERE userId = 'u1'")
+            assertTrue(rs.next())
+            return rs.getString(1)
+        }
+
+        conn.createStatement().execute("BEGIN")
+        set("s1")
+        conn.createStatement().execute("COMMIT")
+        assertTrue(conn.autoCommit, "BEGIN ... COMMIT must not leave the connection in manual mode")
+        set("s2")
+        assertEquals("s2", committed(), "autocommit again after the transaction")
+
+        conn.createStatement().execute("SET AUTOCOMMIT = OFF")
+        assertTrue(!conn.autoCommit)
+        set("s3")
+        assertEquals("s2", committed())
+        conn.commit()
+        assertEquals("s3", committed())
+        set("s4")
+        assertEquals("s3", committed(), "still manual after a commit")
+        conn.rollback()
+
+        conn.createStatement().execute("SET AUTOCOMMIT = ON")
+        set("s5")
+        assertEquals("s5", committed())
+        conn.close()
+        read.close()
+    }
+
     @Test
     fun beginCommitSqlTransaction() {
         val schema = JdbcTestSupport.usersSchema()

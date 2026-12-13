@@ -101,9 +101,9 @@ type ServiceSettings struct {
 	// when that is worth it. Off, every version is kept as the original file, whole
 	// (embed.StorageOptions.DisableAttachmentDeltas). On by default.
 	AttachmentDeltas bool
-	// SqlAutoCommit lets a client have a SQL write committed by the request that carries it,
-	// instead of by a TX_COMMIT of its own (server.KdbServerRuntime.SetSqlAutoCommit). On by
-	// default.
+	// SqlAutoCommit has a SQL write outside a transaction committed by the request that carries
+	// it, instead of by a TX_COMMIT of the client's own (server.KdbServerRuntime.SetSqlAutoCommit).
+	// On by default.
 	SqlAutoCommit bool
 	// DocumentCopies trades disk for read CPU (embed.StorageOptions.DocumentCopies): on, document
 	// versions in bulk commits get a second, by-value copy so a read need not decompress the commit.

@@ -297,13 +297,39 @@ public class KdbRemoteConnection(
     override fun setAutoCommit(autoCommit: Boolean) {
         if (this.autoCommit == autoCommit) return
         blocking {
-            if (autoCommit && !this.autoCommit) {
-                execTransactionControl("COMMIT")
-            } else if (!autoCommit && this.autoCommit) {
-                execTransactionControl("BEGIN")
-            }
+            if (autoCommit) leaveManualMode() else enterManualMode()
         }
         this.autoCommit = autoCommit
+    }
+
+    /**
+     * Manual mode is the session's own SET AUTOCOMMIT = OFF, which holds across every COMMIT and
+     * ROLLBACK on both servers. A server older than the statement refuses it; there BEGIN does
+     * the same thing: an older Kotlin server stayed in manual mode after a BEGIN for good, and
+     * an older Go server buffers every write that does not ask for its commit.
+     */
+    private suspend fun enterManualMode() {
+        try {
+            execTransactionControl("SET AUTOCOMMIT = OFF")
+        } catch (e: SQLException) {
+            execTransactionControl("BEGIN")
+        }
+    }
+
+    /** Commit what the manual transaction wrote, then set the session's mode back. */
+    private suspend fun leaveManualMode() {
+        try {
+            execTransactionControl("COMMIT")
+        } catch (e: SQLException) {
+            // Nothing was written since the last commit: there is nothing to commit, which is not
+            // a reason to stay in manual mode.
+            if (e.message?.contains("no pending transaction") != true) throw e
+        }
+        try {
+            execTransactionControl("SET AUTOCOMMIT = ON")
+        } catch (e: SQLException) {
+            // A server older than the statement has no way back to autocommit on the session.
+        }
     }
 
     override fun getAutoCommit(): Boolean = autoCommit
@@ -320,7 +346,7 @@ public class KdbRemoteConnection(
         // The Go server refuses a COMMIT with nothing buffered ("no pending transaction to
         // commit") and keeps no autocommit mode of its own, so a manual transaction that only read
         // (or was rolled back) ends without one - otherwise conn.commit() after a SELECT failed.
-        if (sql != "BEGIN") {
+        if (sql == "COMMIT" || sql == "ROLLBACK") {
             val hadWrites = bufferedWrites
             bufferedWrites = false
             if (sql == "COMMIT" && goDialect && !hadWrites) return

@@ -356,8 +356,9 @@ type ConnectOptions struct {
 	JSONOnly bool
 
 	// DisableSqlAutoCommit makes Exec and ExecReturning commit a SQL write with a TX_COMMIT of
-	// their own after the statement, two round trips, instead of asking the server to commit it
-	// in the statement's own request. The outcome is the same; this is the way back to the older
+	// their own after the statement, two round trips, instead of having the server commit it in
+	// the statement's own request: the client puts its session in SET AUTOCOMMIT = OFF and does
+	// not ask per statement. The outcome is the same; this is the way back to the older
 	// exchange, for comparing the two or should server-side autocommit ever misbehave. The
 	// server has the same switch for every client at once (--sql-autocommit=false).
 	DisableSqlAutoCommit bool
@@ -598,6 +599,12 @@ func (c *Client) ensureNamespace(ctx context.Context, ns string) (*namespaceStat
 		return st, nil
 	}
 	sessionID, head, err := c.beginSession(ctx, ns, "READ_COMMITTED")
+	if err == nil && !c.sqlAutoCommit {
+		// A session starts in autocommit; DisableSqlAutoCommit asks for the two-step exchange,
+		// which needs the server to leave each write pending. A server older than the statement
+		// refuses it and buffers anyway, so the refusal is not an error here.
+		_, _ = c.execSqlOnSession(ctx, ns, sessionID, "SET AUTOCOMMIT = OFF", nil)
+	}
 	if err != nil {
 		return nil, err
 	}

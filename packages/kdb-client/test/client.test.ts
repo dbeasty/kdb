@@ -674,14 +674,16 @@ describe("SQL", () => {
   it("keeps the two-step exchange with sqlAutoCommit off", async () => {
     const server = new FakeServer((request) => {
       if (request.kind === "sessionBegin") return sessionAck(NS);
-      if (request.kind === "sqlExec") return sqlOk(NS, HEAD_ONE, request.payload["autoCommit"] === true);
+      if (request.kind === "sqlExec") return sqlOk(NS, HEAD_ONE, String(request.payload["sql"]).startsWith("SET "));
       return sqlOk(NS, HEAD_ONE);
     });
     const client = new Client(server, { sqlAutoCommit: false });
 
     await client.exec(NS, "INSERT INTO users VALUES (1)");
-    const exec = server.requests.find((r) => r.kind === "sqlExec")!;
-    assert.equal(exec.payload["autoCommit"], undefined);
+    const execs = server.requests.filter((r) => r.kind === "sqlExec");
+    assert.equal(execs[0]!.payload["sql"], "SET AUTOCOMMIT = OFF", "the session is put in manual mode first");
+    const insert = execs.find((r) => r.payload["sql"] === "INSERT INTO users VALUES (1)")!;
+    assert.equal(insert.payload["autoCommit"], undefined);
     assert.equal(server.requests.filter((r) => r.kind === "txCommit").length, 1);
   });
 

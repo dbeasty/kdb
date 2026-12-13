@@ -135,10 +135,10 @@ public class KdbConnection(
         if (isTransactionControlStatement(stmt)) {
             return executeTransactionControl(namespaceId, stmt)
         }
-        if (!sqlSession.autoCommit && isDdlStatement(stmt)) {
+        if (sqlSession.inTransaction && isDdlStatement(stmt)) {
             throw SQLException("DDL not allowed inside a transaction")
         }
-        val deferCommit = !sqlSession.autoCommit
+        val deferCommit = sqlSession.inTransaction
         val hybridResult =
             runtime.hybrid.execute(
                 sql,
@@ -235,18 +235,14 @@ public class KdbConnection(
     override fun getCatalog(): String = runtime.catalog
 
     override fun setAutoCommit(autoCommit: Boolean) {
-        if (autoCommit) {
-            sqlSession.setAutoCommit(true)
-        } else if (sqlSession.autoCommit) {
-            sqlSession.begin()
-        }
+        sqlSession.setAutoCommit(autoCommit)
     }
 
     override fun getAutoCommit(): Boolean = sqlSession.autoCommit
 
     override fun commit() {
         checkOpen()
-        if (sqlSession.autoCommit) return
+        if (!sqlSession.inTransaction) return
         blocking {
             sqlSession.commit(runtime)
         }

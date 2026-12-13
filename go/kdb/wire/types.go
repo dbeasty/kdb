@@ -817,9 +817,11 @@ type SqlExecMessage struct {
 	// AutoCommit asks the server to commit the session's transaction as part of this statement
 	// when it is DML, so a write is one round trip instead of SQL_EXEC then TX_COMMIT. The reply
 	// then has ReadOnly set (nothing is left to commit) and carries the commit in
-	// ResolvedCommitHex. Additive: a server without WireFeatureSqlAutoCommit ignores it and
-	// leaves the write pending, which its reply's ReadOnly=false says. A client leaves it unset
-	// inside an explicit transaction.
+	// ResolvedCommitHex. A session in autocommit mode, how one starts, commits such a statement
+	// without being asked; the flag is for a session in SET AUTOCOMMIT = OFF, and says so to a
+	// server whichever mode it is in. Additive: a server without WireFeatureSqlAutoCommit
+	// ignores it and leaves the write pending, which its reply's ReadOnly=false says. A client
+	// leaves it unset inside an explicit transaction.
 	AutoCommit bool
 }
 

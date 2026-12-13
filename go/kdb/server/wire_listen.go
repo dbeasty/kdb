@@ -816,12 +816,14 @@ func (h *sqlWireConnHandler) handleSessionBegin(msg wire.SessionBeginMessage) wi
 }
 
 // handleSqlExec runs SELECT immediately (read-only, at the session's read head), applies DDL
-// (CREATE TABLE, CREATE/DROP INDEX) immediately, and buffers DML - INSERT, UPDATE, DELETE, and
-// any statement kind that is neither a SELECT nor DDL - as document ops on the session's pending
-// transaction builder; it does not commit. Buffered writes are persisted by TxCommit or SQL
-// COMMIT and discarded by TxRollback or SQL ROLLBACK (execTransactionControl). With a
-// NamespaceSet, a statement whose table names another namespace runs there, and the commit spans
-// every namespace the transaction touched - see sql_cross_namespace.go.
+// (CREATE TABLE, CREATE/DROP INDEX) immediately, and turns DML - INSERT, UPDATE, DELETE, and any
+// statement kind that is neither a SELECT nor DDL - into document ops on the session's pending
+// transaction builder. In autocommit, the mode a session starts in, that transaction is committed
+// before the reply (autoCommit). Inside BEGIN, or in SET AUTOCOMMIT = OFF, the writes stay
+// buffered: persisted by TxCommit or SQL COMMIT and discarded by TxRollback or SQL ROLLBACK
+// (execTransactionControl). With a NamespaceSet, a statement whose table names another namespace
+// runs there, and the commit spans every namespace the transaction touched - see
+// sql_cross_namespace.go.
 func (h *sqlWireConnHandler) handleSqlExec(msg wire.SqlExecMessage) wire.Message {
 	if hook := h.runtime.beforeSqlExecHook(); hook != nil {
 		hook(msg)
@@ -878,17 +880,17 @@ func (h *sqlWireConnHandler) handleSqlExec(msg wire.SqlExecMessage) wire.Message
 			})
 	}
 	reply := h.execDML(msg, sess, target, params)
-	// Asked for by the request, or by the session (SET AUTOCOMMIT = ON) outside a transaction it
-	// opened with BEGIN.
-	wanted := msg.AutoCommit || (sess.autoCommit.Load() && !sess.explicitTx.Load())
+	// Asked for by the request, or the session's mode (autocommit unless SET AUTOCOMMIT = OFF)
+	// outside a transaction it opened with BEGIN.
+	wanted := msg.AutoCommit || (!sess.manual.Load() && !sess.explicitTx.Load())
 	if wanted && h.sqlAutoCommit.Load() {
 		return h.autoCommit(msg, sess, reply)
 	}
 	return reply
 }
 
-// autoCommit finishes a DML statement sent with SqlExecMessage.AutoCommit, or on a session in
-// SET AUTOCOMMIT = ON outside a transaction: buffered is execDML's
+// autoCommit finishes a DML statement on a session in autocommit mode outside a transaction, or
+// one sent with SqlExecMessage.AutoCommit: buffered is execDML's
 // reply, and the session's transaction - this statement, and anything the session had already
 // buffered, exactly what the TX_COMMIT the client would otherwise send next commits - is
 // committed before replying. One round trip instead of two, and nothing for another request on
@@ -1526,11 +1528,12 @@ func (h *sqlWireConnHandler) execTransactionControl(msg wire.SqlExecMessage, ses
 	}
 }
 
-// setSessionAutoCommit runs SET AUTOCOMMIT. ON makes every later DML statement on the session
-// commit in its own request, except between BEGIN and the COMMIT or ROLLBACK that ends it - the
-// mode a client that cannot set wire.SqlExecMessage.AutoCommit (a SQL console, an older driver)
-// asks for in SQL. OFF returns to the default: a statement is buffered until COMMIT unless its
-// request asks otherwise.
+// setSessionAutoCommit runs SET AUTOCOMMIT. ON, the mode a session starts in, makes every DML
+// statement on the session commit in its own request, except between BEGIN and the COMMIT or
+// ROLLBACK that ends it. OFF is manual mode: a statement is buffered until COMMIT unless its
+// request asks otherwise (wire.SqlExecMessage.AutoCommit). On a server with SQL autocommit
+// switched off every session buffers whatever its mode, and ON is refused so that a client is
+// not told otherwise.
 func (h *sqlWireConnHandler) setSessionAutoCommit(msg wire.SqlExecMessage, sess *KdbSession, on bool) wire.Message {
 	if on {
 		if !h.sqlAutoCommit.Load() {
@@ -1544,7 +1547,7 @@ func (h *sqlWireConnHandler) setSessionAutoCommit(msg wire.SqlExecMessage, sess 
 				"a transaction with pending writes is open; COMMIT or ROLLBACK it before SET AUTOCOMMIT = ON")
 		}
 	}
-	sess.autoCommit.Store(on)
+	sess.manual.Store(!on)
 	headHex := ""
 	if head, err := h.sessionRuntime(sess).Runtime.DAG.Head(); err == nil {
 		headHex = head.Hex()

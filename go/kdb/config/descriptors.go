@@ -324,7 +324,7 @@ func serviceSpecs() []settingSpec {
 		{
 			key: "governance.sqlAutoCommit", flag: "sql-autocommit", env: "KDB_SQL_AUTOCOMMIT",
 			scope: ScopeProcess, mutability: MutabilityRestart,
-			help:   "commit a SQL write in the request that carries it when the client asks (the default for the Go client), one round trip instead of two. Off, every write waits for the client's own TX_COMMIT, as before the option existed. Explicit transactions (BEGIN ... COMMIT) are unaffected either way",
+			help:   "commit a SQL write outside a transaction in the request that carries it: a session starts in autocommit, and SET AUTOCOMMIT = OFF is manual mode. Off, every write waits for COMMIT or the client's own TX_COMMIT whatever the session's mode, as before the option existed, and SET AUTOCOMMIT = ON is refused. Explicit transactions (BEGIN ... COMMIT) are unaffected either way",
 			value:  yn(func(s ServiceSettings) bool { return s.SqlAutoCommit }),
 			inFile: func(f *ServiceFile) bool { return f.SqlAutoCommit != nil },
 		},

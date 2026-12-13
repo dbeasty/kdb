@@ -199,7 +199,7 @@ func TestListenerPathRecoversHandlerPanic(t *testing.T) {
 		once.Do(func() { panic("boom") })
 	})
 	c := listenForTest(t, rt)
-	ack := c.sessionBegin(t, "app/data", "READ_COMMITTED")
+	ack := c.sessionBeginAuto(t, "app/data", "READ_COMMITTED")
 	res := c.sqlExec(t, "app/data", ack.SessionID, "SELECT COUNT(*) FROM t")
 	if res.ErrorCode == nil || *res.ErrorCode != wire.ErrorCodeInternal {
 		t.Fatalf("want INTERNAL for the panicking request, got %v", deref(res.Error))

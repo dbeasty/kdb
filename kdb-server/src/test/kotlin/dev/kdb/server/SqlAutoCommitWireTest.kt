@@ -25,9 +25,9 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * SQL autocommit on the wire: SET AUTOCOMMIT switches the session's mode (BEGIN switches it off,
- * and this is the way back on), and a statement that asks for the commit ([WireMessage.SqlExec.autoCommit])
- * is told nothing is left to commit, as the Go server tells it.
+ * SQL autocommit on the wire: SET AUTOCOMMIT sets the session's mode, a transaction (BEGIN to
+ * COMMIT or ROLLBACK) never changes it, and a statement that asks for the commit
+ * ([WireMessage.SqlExec.autoCommit]) is told nothing is left to commit, as the Go server tells it.
  */
 class SqlAutoCommitWireTest {
     private val wire = defaultWireCodec()
@@ -73,13 +73,28 @@ class SqlAutoCommitWireTest {
             exec("INSERT INTO users (userId, name) VALUES ('u2', 'b')")
             assertEquals(2, committedRows(), "after SET AUTOCOMMIT = ON a write commits with its statement")
 
-            // BEGIN ... COMMIT leaves the session in manual mode; SET AUTOCOMMIT = ON ends that.
+            // A transaction returns the session to the mode it was in: on ...
             exec("BEGIN")
             exec("INSERT INTO users (userId, name) VALUES ('u3', 'c')")
+            assertEquals(2, committedRows(), "inside BEGIN a write waits for COMMIT")
             exec("COMMIT")
-            exec("SET AUTOCOMMIT TO ON")
             exec("INSERT INTO users (userId, name) VALUES ('u4', 'd')")
-            assertEquals(4, committedRows())
+            assertEquals(4, committedRows(), "COMMIT must return the session to autocommit")
+            exec("BEGIN")
+            exec("INSERT INTO users (userId, name) VALUES ('u5', 'e')")
+            exec("ROLLBACK")
+            exec("INSERT INTO users (userId, name) VALUES ('u6', 'f')")
+            assertEquals(5, committedRows(), "ROLLBACK must return the session to autocommit")
+
+            // ... and off.
+            exec("SET AUTOCOMMIT = OFF")
+            exec("BEGIN")
+            exec("INSERT INTO users (userId, name) VALUES ('u7', 'g')")
+            exec("COMMIT")
+            exec("INSERT INTO users (userId, name) VALUES ('u8', 'h')")
+            assertEquals(6, committedRows(), "COMMIT must not switch a manual session to autocommit")
+            exec("COMMIT")
+            assertEquals(7, committedRows())
 
             writer.close()
             reader.close()

@@ -84,7 +84,28 @@ func (c *rawWireClient) nextCorrelation() int {
 	return id
 }
 
+// sessionBegin opens a session in manual mode (SET AUTOCOMMIT = OFF): its DML is buffered until
+// TX_COMMIT or COMMIT, the transaction path most of these tests exercise. sessionBeginAuto leaves
+// the session as the server opens it, in autocommit.
 func (c *rawWireClient) sessionBegin(t *testing.T, namespace, readConsistency string) wire.SessionBeginAckMessage {
+	t.Helper()
+	ack := c.sessionBeginAuto(t, namespace, readConsistency)
+	c.manualMode(t, namespace, ack)
+	return ack
+}
+
+// manualMode puts the session ack opened, if it opened one, in SET AUTOCOMMIT = OFF.
+func (c *rawWireClient) manualMode(t *testing.T, namespace string, ack wire.SessionBeginAckMessage) {
+	t.Helper()
+	if ack.Error != nil || ack.SessionID == "" {
+		return
+	}
+	if res := c.sqlExec(t, namespace, ack.SessionID, "SET AUTOCOMMIT = OFF"); res.Error != nil {
+		t.Fatalf("SET AUTOCOMMIT = OFF: %s", *res.Error)
+	}
+}
+
+func (c *rawWireClient) sessionBeginAuto(t *testing.T, namespace, readConsistency string) wire.SessionBeginAckMessage {
 	t.Helper()
 	msg := wire.SessionBeginMessage{
 		H:               wire.Header{MessageType: wire.MsgSessionBegin, ProtocolVersion: wire.KdbWireProtocolVersion, CorrelationID: c.nextCorrelation()},
@@ -114,6 +135,7 @@ func (c *rawWireClient) sessionBeginAt(t *testing.T, namespace, readConsistency,
 	if !ok {
 		t.Fatalf("expected SessionBeginAckMessage, got %T", reply)
 	}
+	c.manualMode(t, namespace, ack)
 	return ack
 }
 

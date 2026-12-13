@@ -233,11 +233,11 @@ export interface ConnectOptions {
    */
   jsonOnly?: boolean;
   /**
-   * Whether exec and execReturning ask the server to commit a SQL write in the statement's own
+   * Whether exec and execReturning have the server commit a SQL write in the statement's own
    * request, one round trip, instead of sending a txCommit after it. On by default; the outcome
    * is the same either way, and a server that does not commit the write itself (an older one, or
    * one run with --sql-autocommit=false) still gets the txCommit. Set false for the older
-   * exchange.
+   * exchange: the client then puts each session it opens in SET AUTOCOMMIT = OFF.
    */
   sqlAutoCommit?: boolean;
   /**
@@ -1766,6 +1766,16 @@ export class Client implements KdbOperations {
     if (!ack.sessionId) {
       throw new KdbUnauthenticatedError(
         `kdb: session begin rejected for namespace ${ns}` + (ack.error ? `: ${ack.error}` : ""),
+      );
+    }
+    if (!this.#sqlAutoCommit) {
+      // A session starts in autocommit; sqlAutoCommit: false asks for the two-step exchange,
+      // which needs the server to leave each write pending. A server older than the statement
+      // refuses it and buffers anyway, so its error reply is not looked at.
+      await this.#request(
+        "sqlExec",
+        { namespace: ns, sessionId: ack.sessionId, sql: "SET AUTOCOMMIT = OFF", parametersJson: null },
+        options,
       );
     }
     return { sessionId: ack.sessionId, headHex: ack.headHex };

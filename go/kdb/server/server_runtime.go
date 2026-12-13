@@ -1495,10 +1495,11 @@ func (e *ProjectionReadOnlyError) Error() string {
 	return fmt.Sprintf("namespace %s is a read-only projection of %s; write to %s instead", e.Namespace, e.Source, e.Source)
 }
 
-// SqlAutoCommit reports whether a SQL_EXEC that asks for it (wire.SqlExecMessage.AutoCommit) has
-// its DML committed by the same request. On by default. Off, the flag is ignored and
-// wire.WireFeatureSqlAutoCommit is not acked, so every client falls back to SQL_EXEC followed by
-// TX_COMMIT - the behaviour before the flag existed.
+// SqlAutoCommit reports whether SQL autocommit is on: a DML statement outside a transaction, on
+// a session in autocommit mode (how a session starts) or sent with
+// wire.SqlExecMessage.AutoCommit, is committed by its own request. On by default. Off, every
+// statement is buffered until COMMIT or TX_COMMIT, SET AUTOCOMMIT = ON is refused and
+// wire.WireFeatureSqlAutoCommit is not acked - the behaviour before autocommit existed.
 func (s *KdbServerRuntime) SqlAutoCommit() bool { return !s.sqlAutoCommitOff.Load() }
 
 // SetSqlAutoCommit switches SQL autocommit on or off for connections that handshake from then

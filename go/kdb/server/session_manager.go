@@ -33,10 +33,12 @@ type KdbSession struct {
 	Pending         *transaction.Builder
 	Principal       auth.Principal
 
-	// autoCommit is the session's SET AUTOCOMMIT mode: on, a DML statement outside an explicit
-	// transaction is committed by its own request, whether or not the request asked
-	// (wire.SqlExecMessage.AutoCommit). Off, the default, only a request that asks is.
-	autoCommit atomic.Bool
+	// manual is SET AUTOCOMMIT = OFF. A session starts in autocommit: a DML statement outside an
+	// explicit transaction is committed by its own request. In manual mode a statement is
+	// buffered until COMMIT unless its request asks for the commit
+	// (wire.SqlExecMessage.AutoCommit). Inverted so the zero value is the default, on. No
+	// transaction changes it.
+	manual atomic.Bool
 	// explicitTx is set from BEGIN until the transaction ends. Statements inside it buffer
 	// whatever the session's autocommit mode is.
 	explicitTx atomic.Bool

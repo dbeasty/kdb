@@ -42,19 +42,19 @@ func noPendingTransaction(t *testing.T, c *rawWireClient, sessionID string) {
 	}
 }
 
-// A DML statement sent with AutoCommit is committed by its own request: the reply says nothing is
-// left to commit and names the new head, another session sees the row, and a TX_COMMIT after it
-// finds nothing pending.
-func TestSqlAutoCommitCommitsInOneRequest(t *testing.T) {
+// A session starts in autocommit: a DML statement is committed by its own request without the
+// request asking. The reply says nothing is left to commit and names the new head, another
+// session sees the row, and a TX_COMMIT after it finds nothing pending.
+func TestSqlAutoCommitIsTheSessionDefault(t *testing.T) {
 	rt := newTestRuntime(t)
 	addr := listenFor(t, rt)
 	a := dialRawWireClient(t, addr)
 	a.handshake(t, wire.ClientSQL, "app/data")
-	sess := a.sessionBegin(t, "app/data", "READ_COMMITTED").SessionID
+	sess := a.sessionBeginAuto(t, "app/data", "READ_COMMITTED").SessionID
 	a.sqlExec(t, "app/data", sess, `CREATE TABLE items (name VARCHAR NOT NULL)`)
 
-	res := mustSqlResult(t, a.sqlExecAuto(t, "app/data", sess, `INSERT INTO items (name) VALUES ('x')`))
-	if !res.ReadOnly || res.RowsAffected != 1 || len(res.GeneratedIDs) != 1 {
+	res := a.sqlExec(t, "app/data", sess, `INSERT INTO items (name) VALUES ('x')`)
+	if res.Error != nil || !res.ReadOnly || res.RowsAffected != 1 || len(res.GeneratedIDs) != 1 {
 		t.Fatalf("reply should be the statement's own, with nothing left to commit: %+v", res)
 	}
 	head, err := rt.Runtime.DAG.Head()
@@ -68,37 +68,41 @@ func TestSqlAutoCommitCommitsInOneRequest(t *testing.T) {
 
 	b := dialRawWireClient(t, addr)
 	b.handshake(t, wire.ClientSQL, "app/data")
-	bSess := b.sessionBegin(t, "app/data", "READ_COMMITTED").SessionID
+	bSess := b.sessionBeginAuto(t, "app/data", "READ_COMMITTED").SessionID
 	if rows := b.sqlExec(t, "app/data", bSess, `SELECT name FROM items`).Rows; len(rows) != 1 {
 		t.Fatalf("another session sees %d rows, want 1", len(rows))
 	}
 
 	// A statement that changes nothing still leaves nothing pending.
-	res = mustSqlResult(t, a.sqlExecAuto(t, "app/data", sess, `DELETE FROM items WHERE name = 'missing'`))
-	if res.RowsAffected != 0 {
-		t.Fatalf("delete of a missing row affected %d", res.RowsAffected)
+	res = a.sqlExec(t, "app/data", sess, `DELETE FROM items WHERE name = 'missing'`)
+	if res.Error != nil || res.RowsAffected != 0 {
+		t.Fatalf("delete of a missing row: %+v", res)
 	}
 	noPendingTransaction(t, a, sess)
 }
 
-// Without the flag nothing changes: the write is buffered until TX_COMMIT. And the flag carries
-// along whatever the session had already buffered, exactly as the TX_COMMIT it replaces would.
-func TestSqlAutoCommitOnlyWhenAsked(t *testing.T) {
+// In manual mode (SET AUTOCOMMIT = OFF) a write is buffered until TX_COMMIT, unless its request
+// asks for the commit - which then carries along whatever the session had already buffered,
+// exactly as the TX_COMMIT it replaces would.
+func TestSqlAutoCommitRequestFlagInManualMode(t *testing.T) {
 	rt := newTestRuntime(t)
 	addr := listenFor(t, rt)
 	a := dialRawWireClient(t, addr)
 	a.handshake(t, wire.ClientSQL, "app/data")
-	sess := a.sessionBegin(t, "app/data", "READ_COMMITTED").SessionID
+	sess := a.sessionBegin(t, "app/data", "READ_COMMITTED").SessionID // manual
 	a.sqlExec(t, "app/data", sess, `CREATE TABLE items (name VARCHAR NOT NULL)`)
 
 	buffered := a.sqlExec(t, "app/data", sess, `INSERT INTO items (name) VALUES ('first')`)
 	if buffered.Error != nil || buffered.ReadOnly {
-		t.Fatalf("a statement without the flag should stay pending: %+v", buffered)
+		t.Fatalf("a statement in manual mode should stay pending: %+v", buffered)
 	}
 	if rows := a.sqlExec(t, "app/data", sess, `SELECT name FROM items`).Rows; len(rows) != 0 {
 		t.Fatalf("buffered row is visible before commit: %v", rows)
 	}
-	mustSqlResult(t, a.sqlExecAuto(t, "app/data", sess, `INSERT INTO items (name) VALUES ('second')`))
+	res := mustSqlResult(t, a.sqlExecAuto(t, "app/data", sess, `INSERT INTO items (name) VALUES ('second')`))
+	if !res.ReadOnly {
+		t.Fatalf("the request asked for the commit: %+v", res)
+	}
 	if rows := a.sqlExec(t, "app/data", sess, `SELECT name FROM items`).Rows; len(rows) != 2 {
 		t.Fatalf("%d rows after the autocommitted statement, want both", len(rows))
 	}
@@ -121,8 +125,12 @@ func TestSqlAutoCommitServerSwitch(t *testing.T) {
 	if !slices.Contains(ack.Response.WireFeatures, wire.WireFeatureBinary) {
 		t.Fatalf("the other features should still be acked: %v", ack.Response.WireFeatures)
 	}
-	sess := a.sessionBegin(t, "app/data", "READ_COMMITTED").SessionID
+	sess := a.sessionBeginAuto(t, "app/data", "READ_COMMITTED").SessionID
 	a.sqlExec(t, "app/data", sess, `CREATE TABLE items (name VARCHAR NOT NULL)`)
+	// Neither the session's default mode nor the request's flag commits here.
+	if res := a.sqlExec(t, "app/data", sess, `INSERT INTO items (name) VALUES ('w')`); res.Error != nil || res.ReadOnly {
+		t.Fatalf("the write should be left pending: %+v", res)
+	}
 	res := mustSqlResult(t, a.sqlExecAuto(t, "app/data", sess, `INSERT INTO items (name) VALUES ('x')`))
 	if res.ReadOnly {
 		t.Fatalf("the write should be left pending: %+v", res)
@@ -149,9 +157,9 @@ func TestSqlAutoCommitRefusedCommitLeavesNothingPending(t *testing.T) {
 
 	b := dialRawWireClient(t, addr)
 	b.handshake(t, wire.ClientSQL, "app/data")
-	bSess := b.sessionBegin(t, "app/data", "READ_COMMITTED").SessionID
-	refused, ok := b.sqlExecAuto(t, "app/data", bSess, `UPDATE items SET name = 'y' WHERE name = 'x'`).(wire.SqlResultMessage)
-	if !ok || refused.Error == nil {
+	bSess := b.sessionBeginAuto(t, "app/data", "READ_COMMITTED").SessionID
+	refused := b.sqlExec(t, "app/data", bSess, `UPDATE items SET name = 'y' WHERE name = 'x'`)
+	if refused.Error == nil {
 		t.Fatalf("an update of a document another session holds should be refused, got %+v", refused)
 	}
 	noPendingTransaction(t, b, bSess)
@@ -160,15 +168,15 @@ func TestSqlAutoCommitRefusedCommitLeavesNothingPending(t *testing.T) {
 	}
 }
 
-// SET AUTOCOMMIT = ON makes the session commit each write in its own request without the request
-// asking - what a client that cannot set the flag uses. BEGIN still opens a transaction that
-// buffers until COMMIT or ROLLBACK, and OFF returns to buffering.
+// SET AUTOCOMMIT sets the session's mode, and no transaction changes it: BEGIN opens a
+// transaction that buffers until COMMIT or ROLLBACK, after which the session is back in the mode
+// it was in, on or off.
 func TestSetAutoCommitOnSession(t *testing.T) {
 	rt := newTestRuntime(t)
 	addr := listenFor(t, rt)
 	a := dialRawWireClient(t, addr)
 	a.handshake(t, wire.ClientSQL, "app/data")
-	sess := a.sessionBegin(t, "app/data", "READ_COMMITTED").SessionID
+	sess := a.sessionBegin(t, "app/data", "READ_COMMITTED").SessionID // manual
 	exec := func(q string) wire.SqlResultMessage {
 		t.Helper()
 		res := a.sqlExec(t, "app/data", sess, q)
@@ -223,6 +231,18 @@ func TestSetAutoCommitOnSession(t *testing.T) {
 		t.Fatalf("after SET AUTOCOMMIT = OFF a write should buffer: %+v", res)
 	}
 	exec(`COMMIT`)
+
+	// A transaction does not switch a manual session back to autocommit either.
+	exec(`BEGIN`)
+	exec(`INSERT INTO items (name) VALUES ('g')`)
+	exec(`COMMIT`)
+	if res := exec(`INSERT INTO items (name) VALUES ('h')`); res.ReadOnly {
+		t.Fatalf("after BEGIN ... COMMIT a manual session should still buffer: %+v", res)
+	}
+	exec(`COMMIT`)
+	if got := rows(); got != 6 {
+		t.Fatalf("%d rows, want 6", got)
+	}
 
 	// A server with autocommit switched off says so rather than silently buffering.
 	off := newTestRuntime(t)
