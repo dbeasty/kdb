@@ -85,6 +85,10 @@ type KdbServerRuntime struct {
 	// handshake (auth.AuthenticateWithCert). nil: certificates only get a connection through TLS.
 	CertPolicy *auth.CertPolicy
 
+	// Operations, when set, records how long each wire request takes (op_stats.go). Set it
+	// before the listeners start; nil records nothing.
+	Operations *OpStats
+
 	// CommitListener, if set, is invoked with namespaceID and the new commit after every
 	// successful Commit/Upsert/Replay - the cross-write notification bridge a stream hub's
 	// Publish needs to fan a live write out to Mode 1/2 subscribers without polling (Kotlin's

@@ -127,6 +127,9 @@ type Options struct {
 	// Users is the RBAC registry, for administering users, roles and access tokens. nil when the
 	// process runs without --rbac; the endpoints then say there is nothing to administer.
 	Users UserAdmin
+	// Operations is the recorder of wire-protocol request latency, when the process keeps one.
+	// It is what the Performance tab shows for application traffic.
+	Operations *server.OpStats
 	// ServeMCP serves the control API as Model Context Protocol tools at POST /mcp, so an AI
 	// assistant can operate the database through the same authenticated API the UI uses. Off by
 	// default, for the reason AllowWrites is: it is a separate decision from turning the control
@@ -335,6 +338,8 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("GET /v1/placement", s.adminRead(s.handlePlacement))
 	mux.Handle("GET /v1/peers", s.adminRead(s.handlePeers))
 	mux.Handle("POST /v1/peers/{name}/sync", s.adminRead(s.handlePeerSync))
+	mux.Handle("POST /v1/peers", s.adminRead(s.handleAddPeer))
+	mux.Handle("DELETE /v1/peers/{name}", s.adminRead(s.handleRemovePeer))
 	mux.Handle("PUT /v1/peers/{name}/namespaces/{ns}", s.adminRead(s.handlePeerNamespace))
 	mux.Handle("DELETE /v1/peers/{name}/namespaces/{ns}", s.adminRead(s.handlePeerNamespace))
 	mux.Handle("GET /v1/ns/{ns}/schema", s.nsRead(s.handleSchema))
@@ -430,6 +435,11 @@ func (s *Server) routes() http.Handler {
 	// Restore points: one name across every namespace, and putting the whole
 	// database back to one. Process-scoped rather than namespace-scoped
 	// because spanning namespaces is the entire point of them.
+	// The whole database as of one instant (dbbackup.go). Making one writes to the backup
+	// directory, so it is gated like a namespace backup.
+	mux.Handle("GET /v1/backups/database", s.adminRead(s.handleListDatabaseBackups))
+	mux.Handle("POST /v1/backups/database", s.adminRead(s.handleCreateDatabaseBackup))
+	mux.Handle("POST /v1/backups/database/{id}/verify", s.adminRead(s.handleVerifyDatabaseBackup))
 	mux.Handle("GET /v1/restore-points", s.adminRead(s.handleRestorePoints))
 	mux.Handle("POST /v1/restore-points", s.adminRead(s.handleCreateRestorePoint))
 	mux.Handle("POST /v1/restore-points/{name}/restore", s.adminRead(s.handleRestoreToPoint))

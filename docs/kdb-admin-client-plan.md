@@ -141,13 +141,13 @@ Running a stored procedure needs read on the namespace. Running source sent with
 needs write, the grant that would let the caller store it, because it asks the server to execute
 code of the caller's choosing. It does not need `--control-write`, since nothing is stored.
 
-Not built: stepping line by line. The embedded JavaScript engine has no debugger interface; the
+Not built in this change (see 6.4, which added it): stepping line by line. The embedded JavaScript engine has no debugger interface; the
 trace shows the procedure's effects and logs, not each statement.
 
 ### 4.7 MCP endpoint
 
 `--control-mcp` (off by default) serves `POST /mcp` on the control listener: the control API as
-Model Context Protocol tools, 44 of them, over MCP's Streamable HTTP transport.
+Model Context Protocol tools, 49 of them, over MCP's Streamable HTTP transport.
 
 - Each tool is one route of the control API. A tool call is dispatched in-process to that route
   with the caller's own `Authorization` header, so authentication, grants, the `--control-write`
@@ -187,17 +187,111 @@ Not checked: the UI's "Back up every namespace" button end to end (its confirmat
 driven; the per-namespace backup route it calls was), and MCP from a real Claude client (the
 protocol was exercised with JSON-RPC requests).
 
-## 6. Follow-ups, not in this change
+## 6. Second change: the four gaps the first left
 
-1. **Add a new peer at runtime** from the client. The replicator's peer set is fixed at startup and a
-   peer needs a credential, which today comes from an environment variable. Needs a design for
-   where that secret is kept.
-2. **One-object database backup while serving.** `backup.CreateDatabase` expects the data-root lock
-   for a single instant across namespaces and cross-namespace transaction state; the running service
-   holds that lock. Needs a quiesce point.
-3. **TLS on the control listener** (audit M7).
-4. **Wire-protocol query statistics**: a slow-query log and per-statement latency for traffic that
-   does not come through the control plane.
-5. **Finer control grants** (audit M4): separate grants for settings, drain, restore and promote.
-6. **The registry namespaces are listed in the namespace picker** (`_system/users`, `_system/roles`;
-   audit M5). They were before this change. They should be hidden from anyone without `admin:users`.
+The first change listed four things it did not do. This section is what was built for each.
+
+### 6.1 Peers added and removed while the service runs
+
+`POST /v1/peers` starts replicating with a node that was not named at startup; `DELETE
+/v1/peers/{name}` stops. The Replication tab has "Add a peer" and, on a peer added that way, "Remove
+peer".
+
+- The replicator's peer set was fixed when it was made. It now takes `AddPeer` and `RemovePeer`
+  while running; a node started with no peers gets its replicator when the first is added.
+- Changes are saved to `<data-dir>/replication/runtime-peers.json` and applied on top of the
+  configuration at the next start. So is a namespace added to, or removed from, any peer, which the
+  first change made but lost on restart.
+- What is saved is the peer in its `--peer` form. A password or token is named by the environment
+  variable that holds it, exactly as with `--peer`; the secret is never sent to the control plane or
+  written to disk.
+- A peer the configuration names cannot be removed here: it would be back after a restart. The tab
+  marks each peer "from configuration" or "added here".
+- Not built: adding a filtered peer at runtime. Its projection namespace has to be configured
+  before any namespace opens, which only startup does.
+
+### 6.2 Latency of application traffic
+
+The server now records every wire-protocol request: per kind (select, write, commit, rollback,
+get, get_batch, upsert, search, history, lock, attachment) a count, an error count, the mean, the
+maximum and a latency histogram; and the most recent 100 requests slower than 50 ms in full, with
+the statement text for SQL. `GET /v1/ops/perf` returns it under `wire`, and the Performance tab
+shows it with a live rate.
+
+- Recording is a clock read and a few atomic adds: about 250 ns per request with 16 cores
+  recording at once (`BenchmarkOpStatsRecord`). Only a slow request takes a lock.
+- Percentiles come from a histogram whose buckets double in width, so each is good to within a
+  factor of two. The mean and maximum are exact.
+- The time is that spent handling the request in the server. It leaves out the network and time
+  queued before dispatch, so it reads lower than a client's own measurement.
+- Statement parameters are never recorded.
+- Not built: a per-statement breakdown (which SELECT is slow on average), and a configurable slow
+  threshold.
+
+### 6.3 One consistent backup of the whole database, taken online
+
+`POST /v1/backups/database` backs up every namespace as of one instant, under one id, while the
+database is served. `GET` lists them and `POST .../{id}/verify` checks one. The Recovery tab's
+"Whole database" card replaces the first change's "back up every namespace" loop. Restore with
+`kdb-inspect restore --database-backup-id ID --from-backup DIR --out NEW_DATA_DIR`, which already
+existed.
+
+- No writer is paused. Each open namespace's head commit is read, the cross-namespace transaction
+  state is copied, and each head is read again; if none moved, that is an instant they all shared.
+  Otherwise it retries. Then each namespace is copied up to the frame holding its head, however long
+  that takes, and later writes are left out.
+- The first version read each namespace's newest log segment to find its end. Under about 400
+  writes a second that never found a quiet instant and always refused. Reading heads takes
+  microseconds, and the same test at about 840 writes a second succeeded three times out of three.
+- A database written to with no gap at all still gets a refusal (`too_busy`) rather than a backup
+  whose parts were never simultaneous.
+- A namespace nothing has been written to is listed as skipped, not as a failure.
+
+### 6.4 Stepping through a procedure
+
+`POST .../procedures/trace` with `"steps": true` also returns every statement that ran, in order:
+its line, its source text, and the variables whose values changed. The Procedures tab's "Step
+through" shows the source with the statement about to run marked, the variables beside it, and
+back, next, first, last, a slider and the arrow keys. Clicking a line jumps to the next time it
+runs.
+
+- The JavaScript engine has no debugger, so the run is recorded, not paused: the source is
+  rewritten to report before each statement, run once to the end, and the record is walked
+  afterwards. Stepping backward is therefore as easy as forward.
+- The rewritten copy is only ever used for a stepped trial run. A real merge runs the source
+  untouched.
+- Limits: 500 steps kept by default, 5,000 at most (the run still finishes); values are cut to 160
+  characters; at most 48 variable names are watched; functions are not listed. There are no
+  breakpoints or conditional stops, and an expression cannot be evaluated at a step.
+- A statement that is the unbraced body of an `if` or loop is not reported on its own; the `if` or
+  loop is.
+
+### 6.5 Also fixed
+
+The Performance tab failed with "Cannot read properties of null" on a server where no statement
+had yet been run through the control plane. The empty list is now `[]`.
+
+### 6.6 How this change was checked
+
+- Go tests for each: peers added and removed on a running replicator and over HTTP, saved peers
+  applied over configuration, the latency recorder, the online backup (that it is of one instant,
+  and that it succeeds with writers running flat out), stepping for every kind of statement, and
+  the routes.
+- Driven against two real `kdb-service` processes: a node started with no peers was given one in
+  the browser, the data arrived on the other node, and the peer was still there after a restart;
+  a load generator's traffic showed in the Performance tab; a database backup taken under load
+  verified clean and restored with `kdb-inspect`; a sample procedure was stepped through.
+
+Not checked: removing a peer and the add-peer dialog in the browser (the routes were, with curl and
+tests); a peer whose password comes from an environment variable against a real RBAC node; the
+database backup with more than one user namespace on a live server (the tests cover three).
+
+## 7. Follow-ups, not in this change
+
+1. **TLS on the control listener** (audit M7).
+2. **Finer control grants** (audit M4): separate grants for settings, drain, restore and promote.
+3. **The registry namespaces are listed in the namespace picker** (`_system/users`, `_system/roles`;
+   audit M5). They should be hidden from anyone without `admin:users`.
+4. **Per-statement latency**: which statement is slow on average, not only which requests were.
+5. **Breakpoints and evaluating an expression at a step** in the procedure stepper.
+6. **Filtered peers added at runtime.**

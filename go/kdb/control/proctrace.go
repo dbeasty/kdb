@@ -43,6 +43,11 @@ type traceRequest struct {
 	Base   json.RawMessage `json:"base"`
 	Local  traceSide       `json:"local"`
 	Remote traceSide       `json:"remote"`
+	// Steps also records each statement as it runs: its line, and the variables whose values
+	// changed since the statement before (script.CallStepped). MaxSteps bounds how many are
+	// kept; 0 means script.DefaultMaxSteps.
+	Steps    bool `json:"steps"`
+	MaxSteps int  `json:"maxSteps"`
 }
 
 type traceEvent struct {
@@ -164,7 +169,16 @@ func (s *Server) handleTraceProcedure(w http.ResponseWriter, r *http.Request, pr
 	}
 
 	host := &tracingHost{inner: rt.ProcedureHost(), started: time.Now()}
-	res, callErr := server.ProcedureRuntime().Call(r.Context(), source, mode, host, args)
+	var res script.Result
+	var steps *script.StepTrace
+	var callErr error
+	if req.Steps {
+		var trace script.StepTrace
+		res, trace, callErr = server.ProcedureRuntime().CallStepped(r.Context(), source, mode, host, args, req.MaxSteps)
+		steps = &trace
+	} else {
+		res, callErr = server.ProcedureRuntime().Call(r.Context(), source, mode, host, args)
+	}
 	elapsed := msOf(time.Since(host.started))
 
 	body := map[string]any{
@@ -175,6 +189,17 @@ func (s *Server) handleTraceProcedure(w http.ResponseWriter, r *http.Request, pr
 	}
 	if host.events == nil {
 		body["events"] = []traceEvent{}
+	}
+	if steps != nil {
+		if steps.Steps == nil {
+			steps.Steps = []script.Step{}
+		}
+		body["steps"], body["stepsTruncated"] = steps.Steps, steps.Truncated
+		body["source"] = source
+		body["stepsNote"] = "one entry per statement, in the order they ran. \"changed\" holds the " +
+			"variables whose value differs from the step before, as JSON. A stepped run watches " +
+			"the procedure through a rewritten copy of its source, so its timings are slower than " +
+			"a real run's."
 	}
 	if res.Logs == nil {
 		body["logs"] = []string{}

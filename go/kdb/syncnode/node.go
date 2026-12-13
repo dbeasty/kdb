@@ -102,6 +102,12 @@ type Node struct {
 	// projectionPeers maps each filtered peer's local projection namespace to its config.
 	projectionPeers sync.Map
 	peers           []replication.PeerConfig
+	// peerMu orders peer changes made while the node runs (runtime_peers.go). fromConfig names
+	// the peers the configuration supplied; memSaved stands in for the saved file on a node with
+	// no data directory.
+	peerMu     sync.Mutex
+	fromConfig map[string]bool
+	memSaved   savedPeers
 
 	mu        sync.Mutex
 	started   bool
@@ -197,6 +203,9 @@ func Open(host *embed.Host, set *server.NamespaceSet, primary *server.KdbServerR
 	}
 
 	n.peers = append([]replication.PeerConfig(nil), cfg.Peers...)
+	// Peers and namespace changes made while an earlier run was up (AddPeer, AddPeerNamespaces):
+	// they were made to last, so they are applied to what the configuration names.
+	n.peers = n.applySavedPeers(n.peers)
 	for i := range n.peers {
 		p := &n.peers[i]
 		if p.Filter != "" {
@@ -205,13 +214,7 @@ func Open(host *embed.Host, set *server.NamespaceSet, primary *server.KdbServerR
 			n.projectionPeers.Store(peersync.ProjectionNamespace(p.Namespaces[0], p.Filter), *p)
 			continue // a projection carries documents only; definitions stay with the source
 		}
-		if p.ScopedMeta {
-			continue // definitions come as a view (META_VIEW); the replicator excludes the namespace
-		}
-		if len(peersync.SelectNamespaces(p.Namespaces, []string{server.MetaNamespace})) == 0 &&
-			!excludes(p.Namespaces, server.MetaNamespace) {
-			p.Namespaces = append(p.Namespaces, server.MetaNamespace)
-		}
+		withMetaNamespace(p)
 	}
 	return n, nil
 }
@@ -224,6 +227,18 @@ func excludes(patterns []string, ns string) bool {
 		}
 	}
 	return false
+}
+
+// withMetaNamespace adds the metadata namespace to an unfiltered peer's namespaces, unless the
+// peer takes definitions as a view or its patterns already select or exclude it.
+func withMetaNamespace(p *replication.PeerConfig) {
+	if p.Filter != "" || p.ScopedMeta {
+		return // definitions come as a view (META_VIEW); the replicator excludes the namespace
+	}
+	if len(peersync.SelectNamespaces(p.Namespaces, []string{server.MetaNamespace})) == 0 &&
+		!excludes(p.Namespaces, server.MetaNamespace) {
+		p.Namespaces = append(p.Namespaces, server.MetaNamespace)
+	}
 }
 
 // notify tells the replicator ns changed, once it runs.
@@ -358,32 +373,7 @@ func (n *Node) Start() error {
 		n.notify(ns)
 	}
 	if len(n.peers) > 0 {
-		stateDir := ""
-		if n.cfg.DataDir != "" {
-			stateDir = replication.StateDir(n.cfg.DataDir)
-		}
-		state, err := replication.NewStateStore(stateDir)
-		if err != nil {
-			return fmt.Errorf("syncnode: replication state: %w", err)
-		}
-		r, err := replication.New(replication.Config{
-			NodeID: n.primary.NodeID.String(), Local: n.primary.PeerNamespaces(), Peers: n.peers, State: state,
-			TLS: n.cfg.TLS, Transport: n.cfg.Transport,
-			Debounce: n.cfg.Debounce, MaxBackoff: n.cfg.MaxBackoff, Timeout: n.cfg.Timeout,
-			MetaNamespace: server.MetaNamespace,
-			MetaView: func(_ string, defs []wire.MetaDefinition) error {
-				_, err := n.metaStore.AdoptView(defs)
-				return err
-			},
-			Projections: func(source, filter string, writeBack bool) (peersync.ProjectionTarget, error) {
-				rt, err := n.set.Resolve(peersync.ProjectionNamespace(source, filter), true)
-				if err != nil {
-					return nil, err
-				}
-				rt.ProjectionOf, rt.ProjectionFilter, rt.ProjectionWriteBack = source, filter, writeBack
-				return rt.ProjectionTarget(), nil
-			},
-		})
+		r, err := n.newReplicator(n.peers)
 		if err != nil {
 			return err
 		}
@@ -400,6 +390,37 @@ func (n *Node) Start() error {
 		go n.scrubLoop()
 	}
 	return nil
+}
+
+// newReplicator makes the node's replicator for peers. Start does when peers are configured;
+// AddPeer does for the first peer of a node that started with none.
+func (n *Node) newReplicator(peers []replication.PeerConfig) (*replication.Replicator, error) {
+	stateDir := ""
+	if n.cfg.DataDir != "" {
+		stateDir = replication.StateDir(n.cfg.DataDir)
+	}
+	state, err := replication.NewStateStore(stateDir)
+	if err != nil {
+		return nil, fmt.Errorf("syncnode: replication state: %w", err)
+	}
+	return replication.New(replication.Config{
+		NodeID: n.primary.NodeID.String(), Local: n.primary.PeerNamespaces(), Peers: peers, State: state,
+		TLS: n.cfg.TLS, Transport: n.cfg.Transport,
+		Debounce: n.cfg.Debounce, MaxBackoff: n.cfg.MaxBackoff, Timeout: n.cfg.Timeout,
+		MetaNamespace: server.MetaNamespace,
+		MetaView: func(_ string, defs []wire.MetaDefinition) error {
+			_, err := n.metaStore.AdoptView(defs)
+			return err
+		},
+		Projections: func(source, filter string, writeBack bool) (peersync.ProjectionTarget, error) {
+			rt, err := n.set.Resolve(peersync.ProjectionNamespace(source, filter), true)
+			if err != nil {
+				return nil, err
+			}
+			rt.ProjectionOf, rt.ProjectionFilter, rt.ProjectionWriteBack = source, filter, writeBack
+			return rt.ProjectionTarget(), nil
+		},
+	})
 }
 
 // idlePolicy is Config.Idle as the set applies it.

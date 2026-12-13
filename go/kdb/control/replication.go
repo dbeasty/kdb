@@ -28,7 +28,148 @@ func (s *Server) handlePeers(w http.ResponseWriter, _ *http.Request, _ auth.Prin
 		writeJSON(w, http.StatusOK, map[string]any{"peers": []any{}, "configured": false})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"peers": s.opts.Replication.Status(), "configured": true})
+	body := map[string]any{"peers": s.opts.Replication.Status(), "configured": true}
+	if editor, ok := s.opts.Replication.(PeerEditor); ok {
+		origins := map[string]string{}
+		for _, p := range s.opts.Replication.Status() {
+			origins[p.Name] = editor.PeerOrigin(p.Name)
+		}
+		// "config" peers come from --peer and can only be removed there; "runtime" ones were added
+		// here and can be removed here.
+		body["origins"], body["editable"] = origins, true
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
+// PeerEditor is a replicator that can take on a new peer, and drop one, while it runs, and keeps
+// such changes across a restart. Asked for by type assertion on Options.Replication, like
+// PeerNamespaceEditor.
+type PeerEditor interface {
+	// AddPeer starts replicating with the peer spec describes (the --peer form) and returns its name.
+	AddPeer(spec string) (string, error)
+	RemovePeer(name string) error
+	// PeerOrigin is "config" for a peer the service's configuration names, "runtime" otherwise.
+	PeerOrigin(name string) string
+}
+
+type addPeerRequest struct {
+	Name        string   `json:"name"`
+	Addr        string   `json:"addr"`
+	Namespaces  []string `json:"namespaces"`
+	Mode        string   `json:"mode"`
+	Interval    string   `json:"interval"`
+	User        string   `json:"user"`
+	PasswordEnv string   `json:"passwordEnv"`
+	TokenEnv    string   `json:"tokenEnv"`
+	Create      bool     `json:"create"`
+	Bootstrap   string   `json:"bootstrap"`
+	Deepen      bool     `json:"deepen"`
+	CatchUp     string   `json:"catchUp"`
+}
+
+// spec is the request in the --peer form, which is what the replicator parses and what is saved.
+// A value may not contain the characters that form uses as separators.
+func (a addPeerRequest) spec() (string, error) {
+	var fields []string
+	add := func(key, value string) error {
+		if value == "" {
+			return nil
+		}
+		if strings.ContainsAny(value, ",;\n\r") {
+			return errors.New(key + " may not contain a comma, a semicolon or a line break")
+		}
+		fields = append(fields, key+"="+value)
+		return nil
+	}
+	for _, ns := range a.Namespaces {
+		if strings.ContainsAny(ns, "|") || strings.TrimSpace(ns) == "" {
+			return "", errors.New("a namespace may not be empty or contain |")
+		}
+	}
+	flag := func(b bool) string {
+		if b {
+			return "true"
+		}
+		return ""
+	}
+	for _, f := range [][2]string{
+		{"name", a.Name}, {"addr", a.Addr}, {"namespaces", strings.Join(a.Namespaces, "|")},
+		{"mode", a.Mode}, {"interval", a.Interval}, {"user", a.User},
+		{"password-env", a.PasswordEnv}, {"token-env", a.TokenEnv}, {"create", flag(a.Create)},
+		{"bootstrap", a.Bootstrap}, {"deepen", flag(a.Deepen)}, {"catchup", a.CatchUp},
+	} {
+		if err := add(f[0], f[1]); err != nil {
+			return "", err
+		}
+	}
+	return strings.Join(fields, ","), nil
+}
+
+// POST /v1/peers starts replicating with a node that was not configured at startup, and
+// DELETE /v1/peers/{name} stops. Both are saved, so they hold across a restart.
+//
+// A password or token is never sent here: the request names the environment variable of the
+// service process that holds it, exactly as --peer does, so no secret crosses the control plane
+// or is written to disk.
+func (s *Server) handleAddPeer(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	editor, ok := s.peerEditor(w)
+	if !ok {
+		return
+	}
+	var req addPeerRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "could not read request body: "+err.Error())
+		return
+	}
+	if req.Name == "" || req.Addr == "" || len(req.Namespaces) == 0 {
+		writeError(w, http.StatusBadRequest, "bad_request",
+			"a peer needs a name, an address (tcp://host:port or tcps://host:port) and at least one namespace to copy")
+		return
+	}
+	spec, err := req.spec()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	name, err := editor.AddPeer(spec)
+	if err != nil {
+		writeError(w, http.StatusConflict, "peer_change_refused", err.Error())
+		return
+	}
+	s.logf("kdb: control: %s added replication peer %s (%s)", principal.ID, name, req.Addr)
+	writeJSON(w, http.StatusCreated, map[string]any{"peer": name, "replicating": true,
+		"note": "A first sync has been started; GET /v1/peers shows how it goes. The peer is saved and " +
+			"will still be configured after a restart."})
+}
+
+func (s *Server) handleRemovePeer(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	editor, ok := s.peerEditor(w)
+	if !ok {
+		return
+	}
+	name := r.PathValue("name")
+	if err := editor.RemovePeer(name); err != nil {
+		writeError(w, http.StatusConflict, "peer_change_refused", err.Error())
+		return
+	}
+	s.logf("kdb: control: %s removed replication peer %s", principal.ID, name)
+	writeJSON(w, http.StatusOK, map[string]any{"peer": name, "replicating": false,
+		"note": "What was already copied stays on both nodes; only replication stops."})
+}
+
+func (s *Server) peerEditor(w http.ResponseWriter) (PeerEditor, bool) {
+	if !s.opts.AllowWrites {
+		writeError(w, http.StatusForbidden, "read_only",
+			"this control plane is read-only; start the service with --control-write to enable mutating endpoints")
+		return nil, false
+	}
+	editor, ok := s.opts.Replication.(PeerEditor)
+	if s.opts.Replication == nil || !ok {
+		writeError(w, http.StatusNotImplemented, "peers_fixed",
+			"this process cannot change its peers while it runs")
+		return nil, false
+	}
+	return editor, true
 }
 
 // POST /v1/peers/{name}/sync - sync with one peer now and report what it did. A write: a sync
@@ -488,8 +629,15 @@ type PeerNamespaceEditor interface {
 	RemoveNamespaces(name string, namespaces ...string) error
 }
 
-const peerNamespaceNote = "This lasts until the service restarts: the peer's namespaces are read " +
-	"from --peer at startup. Add the namespace to that flag (or the config file) to keep it."
+// peerNamespaceNote says whether a namespace change outlives a restart, which depends on whether
+// the replicator behind the control plane saves it.
+func (s *Server) peerNamespaceNote() string {
+	if _, ok := s.opts.Replication.(PeerEditor); ok {
+		return "The change is saved and holds across a restart."
+	}
+	return "This lasts until the service restarts: the peer's namespaces are read from --peer at " +
+		"startup. Add the namespace to that flag (or the config file) to keep it."
+}
 
 // PUT /v1/peers/{name}/namespaces/{ns} starts replicating a namespace (or pattern) with a peer
 // that is already configured, and DELETE stops it. This is how a namespace is copied to another
@@ -503,7 +651,7 @@ func (s *Server) handlePeerNamespace(w http.ResponseWriter, r *http.Request, pri
 	editor, ok := s.opts.Replication.(PeerNamespaceEditor)
 	if s.opts.Replication == nil || !ok {
 		writeError(w, http.StatusNotFound, "no_replication",
-			"this process has no replication peers configured; start it with --peer to name the node to copy to")
+			"this process has no replication peers; add one first")
 		return
 	}
 	peer, ns := r.PathValue("name"), r.PathValue("ns")
@@ -514,7 +662,7 @@ func (s *Server) handlePeerNamespace(w http.ResponseWriter, r *http.Request, pri
 		}
 		s.logf("kdb: control: %s stopped replicating %s with peer %s", principal.ID, ns, peer)
 		writeJSON(w, http.StatusOK, map[string]any{"peer": peer, "namespace": ns, "replicating": false,
-			"note": "What was already copied stays on the peer; only replication of it stops. " + peerNamespaceNote})
+			"note": "What was already copied stays on the peer; only replication of it stops. " + s.peerNamespaceNote()})
 		return
 	}
 	// A literal namespace this server does not hold cannot be copied anywhere, and a peer asked to
@@ -532,5 +680,5 @@ func (s *Server) handlePeerNamespace(w http.ResponseWriter, r *http.Request, pri
 	}
 	s.logf("kdb: control: %s started replicating %s with peer %s", principal.ID, ns, peer)
 	writeJSON(w, http.StatusOK, map[string]any{"peer": peer, "namespace": ns, "replicating": true,
-		"note": "A sync with this peer has been started. " + peerNamespaceNote})
+		"note": "A sync with this peer has been started. " + s.peerNamespaceNote()})
 }
