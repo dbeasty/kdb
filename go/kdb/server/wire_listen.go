@@ -242,6 +242,8 @@ func (h *sqlWireConnHandler) run(conn FrameConn) {
 	inFlight := make(chan struct{}, MaxInFlightFrames)
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	workers := newFrameWorkers(MaxInFlightFrames)
+	defer workers.close()
 	for {
 		// A replaced certificate map wakes an idle connection too: one whose certificate was
 		// just denied is closed now, not at its next request.
@@ -285,13 +287,13 @@ func (h *sqlWireConnHandler) run(conn FrameConn) {
 		inFlight <- struct{}{}
 		estimate := h.replies.reserve()
 		wg.Add(1)
-		go func(message wire.Message) {
+		workers.run(func() {
 			defer wg.Done()
 			defer func() { <-inFlight }()
 			<-wait
 			defer done()
 			h.dispatchAndSendReserved(conn, message, estimate)
-		}(message)
+		})
 		// Byte-based backpressure: with too many reply bytes already waiting to be written, take
 		// no new frame until they drain. Frames stay in the transport's small incoming queue and
 		// then in the socket, so a client pipelining faster than it reads is slowed by TCP

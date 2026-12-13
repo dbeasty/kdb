@@ -3,7 +3,7 @@ package server
 import (
 	"encoding/json"
 	"math/bits"
-	"sort"
+	"slices"
 	"sync"
 
 	"github.com/limidus/kdb/go/kdb/sql"
@@ -139,16 +139,40 @@ type reservoir struct {
 	Samples []float64 `json:"samples"`
 	Next    int       `json:"next"`
 	N       int64     `json:"n"` // total observations ever, for min-observation gates
+
+	// tail is the window's p95, kept current by add while tailOK is set. Every point read asks
+	// for it twice (its estimate and its accuracy feedback), and sorting the window each time
+	// was a visible share of a read. It is written only by add, under the model's write lock,
+	// so readers under the read lock may use it. A restored reservoir starts without one.
+	tail   float64
+	tailOK bool
 }
 
 func (r *reservoir) add(v float64) {
+	r.N++
 	if len(r.Samples) < reservoirSize {
 		r.Samples = append(r.Samples, v)
-	} else {
-		r.Samples[r.Next] = v
-		r.Next = (r.Next + 1) % reservoirSize
+		r.tail, r.tailOK = r.quantile(0.95), true
+		return
 	}
-	r.N++
+	old := r.Samples[r.Next]
+	r.Samples[r.Next] = v
+	r.Next = (r.Next + 1) % reservoirSize
+	// Swapping one sample for another on the same side of the p95 leaves it where it was: the
+	// number of samples below and above it is unchanged. Only a swap that crosses it, or one
+	// that involves a sample equal to it, needs the window sorted again.
+	if r.tailOK && (v == old || (v < r.tail && old < r.tail) || (v > r.tail && old > r.tail)) {
+		return
+	}
+	r.tail, r.tailOK = r.quantile(0.95), true
+}
+
+// p95 returns the window's 0.95-quantile; 0 when empty. Safe under the model's read lock.
+func (r *reservoir) p95() float64 {
+	if r.tailOK {
+		return r.tail
+	}
+	return r.quantile(0.95)
 }
 
 // quantile returns the q-quantile (nearest-rank) of the current window; 0 when empty.
@@ -156,9 +180,9 @@ func (r *reservoir) quantile(q float64) float64 {
 	if len(r.Samples) == 0 {
 		return 0
 	}
-	sorted := make([]float64, len(r.Samples))
-	copy(sorted, r.Samples)
-	sort.Float64s(sorted)
+	var buf [reservoirSize]float64 // on the stack: the window never exceeds reservoirSize
+	sorted := append(buf[:0], r.Samples...)
+	slices.Sort(sorted)
 	idx := int(q*float64(len(sorted))+0.5) - 1
 	if idx < 0 {
 		idx = 0
@@ -283,7 +307,7 @@ func (m *CostModel) EstimateScan(in ScanEstimateInput) int64 {
 	defer m.mu.RUnlock()
 	key := cellKey(in.Namespace, in.Shape.Fingerprint, in.TreeSize)
 	if cell, ok := m.cells[key]; ok && cell.N >= minCellObservations && cell.spread() <= cellSpreadLimit {
-		learned := int64(cell.quantile(0.95) * learnedHeadroom * m.safety[ClassScan])
+		learned := int64(cell.p95() * learnedHeadroom * m.safety[ClassScan])
 		if learned < m.base[ClassScan] {
 			learned = m.base[ClassScan]
 		}
@@ -308,7 +332,7 @@ func (m *CostModel) EstimateScan(in ScanEstimateInput) int64 {
 func (m *CostModel) structuralScanLocked(in ScanEstimateInput) int64 {
 	docBytes := int64(defaultDocBytes)
 	if r, ok := m.docSizes[in.Namespace]; ok && r.N > 0 {
-		docBytes = int64(r.quantile(0.95))
+		docBytes = int64(r.p95())
 	}
 
 	if in.Shape.CountOnly {
@@ -353,7 +377,7 @@ func (m *CostModel) EstimatePointRead(namespace string) int64 {
 	defer m.mu.RUnlock()
 	docBytes := int64(defaultDocBytes)
 	if r, ok := m.docSizes[namespace]; ok && r.N > 0 {
-		docBytes = int64(r.quantile(0.95))
+		docBytes = int64(r.p95())
 	}
 	// The document plus its response copy, floored at the calibrated base.
 	est := int64(float64(m.base[ClassPointRead]) * m.safety[ClassPointRead])
@@ -431,7 +455,7 @@ func (m *CostModel) recordAccuracyLocked(class OpClass, estimate, actual int64) 
 		return
 	}
 	m.accuracy[class].add(float64(actual) / float64(estimate))
-	p95 := m.accuracy[class].quantile(0.95)
+	p95 := m.accuracy[class].p95()
 	m.safety[class] = clampFloat(p95, 1.0, safetyMax)
 }
 
@@ -443,7 +467,7 @@ func (m *CostModel) AccuracyP95(class OpClass) float64 {
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.accuracy[class].quantile(0.95)
+	return m.accuracy[class].p95()
 }
 
 // SafetyMultiplier reports the class's current estimate scale-up. 1.0 = estimates trusted.
