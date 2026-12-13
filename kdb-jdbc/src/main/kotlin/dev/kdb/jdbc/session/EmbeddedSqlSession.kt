@@ -21,8 +21,16 @@ internal class EmbeddedSqlSession(
     private val dag: CommitDag,
     private val schema: () -> KdbSchema,
 ) {
+    /** The autocommit mode: JDBC's setAutoCommit and SQL's SET AUTOCOMMIT. A transaction does not
+     * change it - BEGIN opens one ([explicitTx]) and its COMMIT or ROLLBACK returns to this mode. */
     var autoCommit: Boolean = true
         private set
+
+    /** Set from BEGIN until the COMMIT or ROLLBACK that ends the transaction. */
+    private var explicitTx: Boolean = false
+
+    /** Whether a write is buffered for a COMMIT rather than committed with its statement. */
+    val inTransaction: Boolean get() = !autoCommit || explicitTx
 
     private var baseVersion: KdbHash? = null
 
@@ -32,15 +40,14 @@ internal class EmbeddedSqlSession(
 
     private fun base(): KdbHash = baseVersion ?: head().also { baseVersion = it }
 
-    fun transactionBase(): KdbHash? = if (!autoCommit) base() else null
+    fun transactionBase(): KdbHash? = if (inTransaction) base() else null
 
     fun setAutoCommit(value: Boolean) {
-        if (value && !autoCommit && pending != null) {
+        if (value && pending != null) {
             throw SQLException("commit or rollback before enabling autoCommit")
         }
         autoCommit = value
-        if (value) {
-            pending = null
+        if (pending == null) {
             baseVersion = head()
         }
     }
@@ -49,15 +56,14 @@ internal class EmbeddedSqlSession(
         if (pending != null) {
             throw SQLException("transaction already in progress")
         }
-        autoCommit = false
+        explicitTx = true
         baseVersion = head()
     }
 
     fun rollback() {
         pending = null
-        if (!autoCommit) {
-            baseVersion = head()
-        }
+        explicitTx = false
+        baseVersion = head()
     }
 
     suspend fun appendOps(operations: List<KdbOp>) {
@@ -78,12 +84,14 @@ internal class EmbeddedSqlSession(
     suspend fun commit(runtime: EmbeddedKdbRuntime): KdbHash {
         val tx =
             pending?.build()
-                ?: if (!autoCommit) {
+                ?: if (inTransaction) {
+                    explicitTx = false
                     return head()
                 } else {
                     throw SQLException("no pending transaction to commit")
                 }
         pending = null
+        explicitTx = false
         val commit =
             commitViaEngine(
                 runtime = runtime,
@@ -119,6 +127,10 @@ internal class EmbeddedSqlSession(
             SqlStatement.Rollback -> {
                 rollback()
                 TransactionControlResult(head())
+            }
+            is SqlStatement.SetAutoCommit -> {
+                setAutoCommit(stmt.on)
+                TransactionControlResult(base())
             }
             else -> throw IllegalArgumentException("not transaction control: $stmt")
         }

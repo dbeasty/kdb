@@ -126,10 +126,12 @@ func Main() {
 	fs.IntVar(&flagVals.DocumentValueMaxKB, "document-value-max-kb", flagVals.DocumentValueMaxKB, "turn document values on and cap each at this many KiB (at most 256; 0: off). Marks every namespace opened, after which older builds must not open it")
 	fs.IntVar(&flagVals.AttachmentDeltaStepMB, "attachment-delta-step-mb", flagVals.AttachmentDeltaStepMB, "how many MiB one maintenance pass reads diffing replaced attachment versions into deltas; a larger version is diffed over several passes (0: 4096)")
 	fs.BoolVar(&flagVals.AttachmentDeltas, "attachment-deltas", flagVals.AttachmentDeltas, "re-store a replaced attachment version as a delta against its successor when that saves space; false keeps every version as the original file, whole, and maintenance turns deltas already stored back into whole files")
+	fs.BoolVar(&flagVals.SqlAutoCommit, "sql-autocommit", flagVals.SqlAutoCommit, "commit a SQL write outside a transaction in the request that carries it (a session starts in autocommit; SET AUTOCOMMIT = OFF is manual mode); false makes every write wait for COMMIT or the client's own TX_COMMIT. Explicit transactions are unaffected")
 	fs.BoolVar(&flagVals.DocumentCopies, "document-copies", flagVals.DocumentCopies, "trade disk for read CPU: give document versions in bulk commits (16 KiB or more of other bodies in the same commit, rather than 64 KiB) a by-value copy, so a read finds the document alone instead of decompressing its commit. Off by default. Switchable on restart: the next open re-files existing versions in the background, and turning it off gives the copies' disk back as the blob store merges")
 	fs.IntVar(&flagVals.MaintenanceMaxDefer, "maintenance-max-defer", flagVals.MaintenanceMaxDefer, "how many consecutive ticks write load may postpone a due maintenance pass before it runs anyway; -1 never forces one through, which risks a busy server never reclaiming")
 	fs.StringVar(&flagVals.ControlAddr, "control-addr", flagVals.ControlAddr, "control-plane HTTP listen address (host:port) serving the JSON control API and, unless --control-ui=false, the embedded control UI: namespaces, commit history, per-commit diffs, schema, and the resolved configuration with provenance. Unlike --admin-addr it authenticates every request against the same auth engine the wire listeners use; without --rbac that engine accepts any credentials, so a non-loopback address is refused unless --control-open (empty to disable). With --rbac, issue clients revocable access tokens: kdb-service token create")
 	fs.BoolVar(&flagVals.ControlWrite, "control-write", flagVals.ControlWrite, "allow the control plane's mutating endpoints. Off by default: turning the control plane on is not, by itself, a decision to let a browser write to the database. Nothing mutating is implemented yet, so today this only decides whether such a request is refused as forbidden or reported as not-yet-built")
+	fs.BoolVar(&flagVals.ControlMCP, "control-mcp", flagVals.ControlMCP, "serve the control API as Model Context Protocol tools at /mcp on --control-addr, so an AI assistant (for example Claude) can operate the database: query and inspect data, benchmark queries, read performance data, trace stored procedures, take backups, and administer users. Every tool call is authenticated and authorized with the caller's own credentials, and tools that change something still need --control-write. Off by default")
 	fs.BoolVar(&flagVals.ControlUI, "control-ui", flagVals.ControlUI, "serve the embedded single-page control UI on --control-addr; false leaves the JSON API alone on that listener")
 	fs.StringVar(&flagVals.ControlBackupDir, "control-backup-dir", flagVals.ControlBackupDir, "directory the control plane writes backups to (empty disables backups through it). Keep it off the data volume: a backup that shares a disk with the thing it is backing up is not a backup")
 	fs.StringVar(&flagVals.ControlStagingDir, "control-staging-dir", flagVals.ControlStagingDir, "directory the control plane restores backups into for inspection (empty disables staged restores). A staged copy is opened read-only alongside the live namespace so it can be browsed before it is trusted; keep this off the data volume, since a restore is most needed exactly when that volume is the problem")
@@ -336,7 +338,10 @@ func Main() {
 	}
 
 	srv := server.NewKdbServerRuntime(rt)
+	// How long each wire request takes, for the control plane's Performance view.
+	srv.Operations = server.NewOpStats()
 	srv.SetMaxResultRows(cfg.MaxResultRows)
+	srv.SetSqlAutoCommit(cfg.SqlAutoCommit)
 	srv.CoalesceWrites = cfg.CoalesceWrites
 
 	switch peerConflictPolicy {
@@ -419,6 +424,9 @@ func Main() {
 	stopCertMapWatch := watchCertMap(certPolicy, certMap)
 	defer stopCertMapWatch()
 	rbacStatus := "disabled"
+	// The registry the control plane administers users through. nil without --rbac: there is then
+	// nothing to administer, and the control plane says so.
+	var userAdmin control.UserAdmin
 	if rbac {
 		if dataDir != "" {
 			// Durable registry (Phase 2.7): users/roles live in the reserved _system/users and
@@ -432,6 +440,7 @@ func Main() {
 			}
 			defer reg.Close()
 			srv.AuthEngine = auth.NewRegistryAuthEngine(reg.Store)
+			userAdmin = reg.Store
 			rbacStatus = "enabled (durable registry under --data-dir; bootstrap via `kdb-service user create`)"
 		} else {
 			usersDag, err := dag.NewInMemoryCommitDag(auth.UsersNamespace)
@@ -450,6 +459,7 @@ func Main() {
 				os.Exit(1)
 			}
 			srv.AuthEngine = auth.NewRegistryAuthEngine(store)
+			userAdmin = store
 			rbacStatus = "enabled (in-memory registry - users vanish on restart; use --data-dir for durability)"
 		}
 	}
@@ -749,6 +759,8 @@ func Main() {
 			AllowWrites: cfg.ControlWrite,
 			Version:     version.Get().Version,
 			ServeUI:     cfg.ControlUI,
+			ServeMCP:    cfg.ControlMCP,
+			Users:       userAdmin,
 			// The live level holder, so log.level is adjustable without a restart.
 			LogLevel:             logLevel,
 			AllowSettingsPersist: cfg.ControlSettingsPersist,
@@ -779,6 +791,7 @@ func Main() {
 			Reopener: reopener,
 			// Resolved when asked: the replicator starts after the control plane does.
 			Replication: lazyReplication{node: node},
+			Operations:  srv.Operations,
 		})
 		if err != nil {
 			slog.Error("control listen failed", "error", err)
@@ -862,12 +875,17 @@ func Main() {
 	if dataDir != "" {
 		adoptRestoredDefinitions(dataDir, namespace, node.Meta())
 	}
+	if admin != nil {
+		// Read each time: a node started without peers gets its replicator when the first is added.
+		admin.SetExtraMetrics(func(b *strings.Builder) {
+			if r := node.Replicator(); r != nil {
+				r.WriteMetrics(b)
+			}
+		})
+	}
 	replicator := node.Replicator()
 	if replicator != nil {
-		if admin != nil {
-			admin.SetExtraMetrics(replicator.WriteMetrics)
-		}
-		replicationStatus = fmt.Sprintf("%d peer(s)", len(peers))
+		replicationStatus = fmt.Sprintf("%d peer(s)", len(replicator.Status()))
 	}
 
 	build := version.Get()
@@ -1216,6 +1234,21 @@ func (l lazyReplication) SyncNow(name string) (peersync.V2Result, error) {
 	}
 	return peersync.V2Result{}, fmt.Errorf("no replication peers are configured")
 }
+
+// The peer changes go through the node, not the replicator: the node saves them, so they hold
+// across a restart, and it makes the replicator when the first peer of a node started without
+// any is added.
+func (l lazyReplication) AddNamespaces(name string, namespaces ...string) error {
+	return l.node.AddPeerNamespaces(name, namespaces...)
+}
+
+func (l lazyReplication) RemoveNamespaces(name string, namespaces ...string) error {
+	return l.node.RemovePeerNamespaces(name, namespaces...)
+}
+
+func (l lazyReplication) AddPeer(spec string) (string, error) { return l.node.AddPeer(spec) }
+func (l lazyReplication) RemovePeer(name string) error        { return l.node.RemovePeer(name) }
+func (l lazyReplication) PeerOrigin(name string) string       { return l.node.PeerOrigin(name) }
 
 func (l lazyReplication) FetchBodies(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]document.Document, error) {
 	if r := l.node.Replicator(); r != nil {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/limidus/kdb/go/kdb/fsx"
 	"github.com/limidus/kdb/go/kdb/storage"
@@ -120,6 +121,30 @@ func readNamespaceMeta(dataRoot, namespaceID string) (namespaceMeta, bool) {
 		return namespaceMeta{}, false
 	}
 	return m, true
+}
+
+// namespaceMetaMu serializes the read-modify-write updates of namespace markers made while a
+// namespace is open. The marker is one JSON file that several owners keep a field in - the
+// snapshot installer its shallow roots, the background re-filing pass its threshold, a history
+// mode switch its mode - and each used to read it, change its field and write it back on its own.
+// Two of them overlapping wrote back a copy without the other's change. Losing the shallow roots
+// that way is losing the namespace: the next open after a crash replays an empty log instead of
+// requiring the snapshot's checkpoint.
+var namespaceMetaMu sync.Mutex
+
+// updateNamespaceMeta applies change to the namespace's marker as one step: no other update made
+// through here can fall between its read and its write. change reports whether to write; found
+// is whether a readable marker existed. Opens and offline migrations, which run before anything
+// else can touch the marker, still read and write it directly.
+func updateNamespaceMeta(dataRoot, namespaceID string, change func(m *namespaceMeta, found bool) (write bool, err error)) error {
+	namespaceMetaMu.Lock()
+	defer namespaceMetaMu.Unlock()
+	m, found := readNamespaceMeta(dataRoot, namespaceID)
+	write, err := change(&m, found)
+	if err != nil || !write {
+		return err
+	}
+	return writeNamespaceMeta(dataRoot, namespaceID, m)
 }
 
 func writeNamespaceMeta(dataRoot, namespaceID string, m namespaceMeta) error {

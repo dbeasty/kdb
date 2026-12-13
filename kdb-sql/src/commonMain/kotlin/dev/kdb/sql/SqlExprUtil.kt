@@ -53,6 +53,7 @@ public fun statementParameterCount(stmt: SqlStatement): Int {
             is SqlStatement.BeginTransaction,
             is SqlStatement.Commit,
             is SqlStatement.Rollback,
+            is SqlStatement.SetAutoCommit,
             is SqlStatement.CreateTable,
             is SqlStatement.AlterTableAddColumn,
             is SqlStatement.DropTable,
@@ -95,7 +96,8 @@ public fun isDmlStatement(stmt: SqlStatement): Boolean =
 public fun isTransactionControlStatement(stmt: SqlStatement): Boolean =
     stmt is SqlStatement.BeginTransaction ||
         stmt is SqlStatement.Commit ||
-        stmt is SqlStatement.Rollback
+        stmt is SqlStatement.Rollback ||
+        stmt is SqlStatement.SetAutoCommit
 
 public fun isDdlStatement(stmt: SqlStatement): Boolean =
     stmt is SqlStatement.CreateVirtualView ||

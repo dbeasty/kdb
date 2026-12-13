@@ -290,6 +290,8 @@ internal fun encodeBinaryBody(message: WireMessage): ByteArray? {
             w.string(2, message.sessionId)
             w.string(3, message.sql)
             w.optString(4, message.parametersJson)
+            // Fields 5 and 6 are the Go messages' pageSize and continuation.
+            w.bool(7, message.autoCommit)
         }
         is WireMessage.SqlResult -> {
             w.string(1, message.namespace)
@@ -473,17 +475,19 @@ internal fun decodeBinaryBody(
             var sessionId = ""
             var sql = ""
             var parametersJson: String? = null
+            var autoCommit = false
             r.forEachField { f, wt ->
                 when (f) {
                     1 -> namespace = r.string(wt)
                     2 -> sessionId = r.string(wt)
                     3 -> sql = r.string(wt)
                     4 -> parametersJson = r.string(wt)
+                    7 -> autoCommit = r.long(wt) != 0L
                     else -> return@forEachField false
                 }
                 true
             }
-            WireMessage.SqlExec(header, namespace, sessionId, sql, parametersJson)
+            WireMessage.SqlExec(header, namespace, sessionId, sql, parametersJson, autoCommit)
         }
         WireMessageType.SQL_RESULT -> {
             var namespace = ""

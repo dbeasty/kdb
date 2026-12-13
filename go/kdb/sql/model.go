@@ -85,10 +85,19 @@ type StmtRollback struct{}
 
 func (StmtRollback) isStatement() {}
 
-// IsTransactionControl reports whether stmt is BEGIN, COMMIT or ROLLBACK.
+// StmtSetAutoCommit is SET AUTOCOMMIT [=|TO] ON|OFF (also TRUE|FALSE, 1|0): whether a write
+// outside an explicit transaction commits as part of its own statement. Session state like the
+// rest of transaction control, so the session layer acts on it, not Engine.
+type StmtSetAutoCommit struct {
+	On bool
+}
+
+func (StmtSetAutoCommit) isStatement() {}
+
+// IsTransactionControl reports whether stmt is BEGIN, COMMIT, ROLLBACK or SET AUTOCOMMIT.
 func IsTransactionControl(stmt Statement) bool {
 	switch stmt.(type) {
-	case StmtBegin, StmtCommit, StmtRollback:
+	case StmtBegin, StmtCommit, StmtRollback, StmtSetAutoCommit:
 		return true
 	}
 	return false

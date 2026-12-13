@@ -195,6 +195,10 @@ public class KdbRemoteConnection(
                     sessionId = sessionId,
                     sql = sql,
                     parametersJson = parametersJson,
+                    // In autocommit the Go server commits the write in this request; its reply's
+                    // readOnly then says nothing is pending. An older one ignores the field and
+                    // commitBufferedDml below commits as before.
+                    autoCommit = goDialect && autoCommit && !isTransactionControl(sql),
                 ),
             )
         return when (reply) {
@@ -233,10 +237,12 @@ public class KdbRemoteConnection(
     }
 
     /**
-     * The Go server buffers a session's DML until TX_COMMIT (its own client commits after every
-     * Exec); the Kotlin server commits autocommit DML itself. Without this, an autocommit INSERT
-     * against Go reported its row count and was never committed. Keyed on [goDialect], the switch
-     * the parameter encoding uses.
+     * The Go server buffers a session's DML until TX_COMMIT unless the statement asked for
+     * autocommit ([WireMessage.SqlExec.autoCommit]) and the server honours it; the Kotlin server
+     * commits autocommit DML itself. This is the commit for a Go server that left the write
+     * pending - one older than the field, or with --sql-autocommit=false. Without it an
+     * autocommit INSERT against such a server reported its row count and was never committed.
+     * Keyed on [goDialect], the switch the parameter encoding uses.
      */
     private suspend fun commitBufferedDml(): String {
         val reply =
@@ -291,13 +297,39 @@ public class KdbRemoteConnection(
     override fun setAutoCommit(autoCommit: Boolean) {
         if (this.autoCommit == autoCommit) return
         blocking {
-            if (autoCommit && !this.autoCommit) {
-                execTransactionControl("COMMIT")
-            } else if (!autoCommit && this.autoCommit) {
-                execTransactionControl("BEGIN")
-            }
+            if (autoCommit) leaveManualMode() else enterManualMode()
         }
         this.autoCommit = autoCommit
+    }
+
+    /**
+     * Manual mode is the session's own SET AUTOCOMMIT = OFF, which holds across every COMMIT and
+     * ROLLBACK on both servers. A server older than the statement refuses it; there BEGIN does
+     * the same thing: an older Kotlin server stayed in manual mode after a BEGIN for good, and
+     * an older Go server buffers every write that does not ask for its commit.
+     */
+    private suspend fun enterManualMode() {
+        try {
+            execTransactionControl("SET AUTOCOMMIT = OFF")
+        } catch (e: SQLException) {
+            execTransactionControl("BEGIN")
+        }
+    }
+
+    /** Commit what the manual transaction wrote, then set the session's mode back. */
+    private suspend fun leaveManualMode() {
+        try {
+            execTransactionControl("COMMIT")
+        } catch (e: SQLException) {
+            // Nothing was written since the last commit: there is nothing to commit, which is not
+            // a reason to stay in manual mode.
+            if (e.message?.contains("no pending transaction") != true) throw e
+        }
+        try {
+            execTransactionControl("SET AUTOCOMMIT = ON")
+        } catch (e: SQLException) {
+            // A server older than the statement has no way back to autocommit on the session.
+        }
     }
 
     override fun getAutoCommit(): Boolean = autoCommit
@@ -314,7 +346,7 @@ public class KdbRemoteConnection(
         // The Go server refuses a COMMIT with nothing buffered ("no pending transaction to
         // commit") and keeps no autocommit mode of its own, so a manual transaction that only read
         // (or was rolled back) ends without one - otherwise conn.commit() after a SELECT failed.
-        if (sql != "BEGIN") {
+        if (sql == "COMMIT" || sql == "ROLLBACK") {
             val hadWrites = bufferedWrites
             bufferedWrites = false
             if (sql == "COMMIT" && goDialect && !hadWrites) return

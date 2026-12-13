@@ -283,3 +283,37 @@ func TestSnapshotCanBeRetriedAfterAFailedInstall(t *testing.T) {
 		t.Fatalf("the retried snapshot holds %d documents, the peer's head tree holds %d", got, want)
 	}
 }
+
+// TestSnapshotIsMadeDurableBeforeMainMoves: the persist hook runs while main is still where it
+// was. Readers resolve documents through main, so a head moved first serves a snapshot that
+// nothing durable stands behind yet - one a kill -9 takes back from a client that already read it.
+func TestSnapshotIsMadeDurableBeforeMainMoves(t *testing.T) {
+	ns := "app/snap-order"
+	remote := newTestNamespaces(t, ns)
+	local := newTestNamespaces(t, ns)
+	seedHistory(t, remote, ns, 10)
+	v2Hub(t, "hub-snap-order", newHost(remote), nil)
+	l := local.side(ns)
+	before := mustHead(t, l)
+	var atHook codec.Hash
+	var hookRoot document.Commit
+	local.installed = func(root document.Commit) error {
+		atHook, hookRoot = mustHead(t, l), root
+		return nil
+	}
+
+	res := syncV2(t, "hub-snap-order", local, V2ClientConfig{Namespaces: []string{ns}, Mode: SyncPull, PreferSnapshot: true})
+	rh := mustHead(t, remote.side(ns))
+	if res.Namespaces[0].Snapshot != rh.Hex() {
+		t.Fatalf("no snapshot was installed: %+v", res.Namespaces[0])
+	}
+	if hookRoot.Hash != rh {
+		t.Fatalf("the hook was given %s, want the snapshot root %s", hookRoot.Hash.Hex(), rh.Hex())
+	}
+	if atHook != before {
+		t.Fatalf("main was already at %s when the snapshot was being made durable, want it still at %s", atHook.Hex(), before.Hex())
+	}
+	if !l.dag.IsShallow(rh) || mustHead(t, l) != rh {
+		t.Fatal("main is not at the snapshot root once installed")
+	}
+}

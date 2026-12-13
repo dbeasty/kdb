@@ -120,7 +120,7 @@ func TestReadsStillServedWhileWritesAreShed(t *testing.T) {
 	// And a real session still establishes end to end, which is what an operator needs in order
 	// to investigate a node that is shedding.
 	client.handshake(t, wire.ClientSQL, "app/data")
-	ack := client.sessionBegin(t, "app/data", "READ_COMMITTED")
+	ack := client.sessionBeginAuto(t, "app/data", "READ_COMMITTED")
 	if ack.SessionID == "" {
 		reason := ""
 		if ack.Error != nil {

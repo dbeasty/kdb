@@ -111,20 +111,27 @@ func (rt *EmbeddedKdbRuntime) SetHistoryMode(to storage.HistoryMode, reclaim sto
 	// state the caller asked for. The reverse would leave a running engine
 	// permitting something the marker does not, and the marker is the
 	// authority.
-	meta, found := readNamespaceMeta(rt.DataRoot, rt.DefaultNamespace)
-	if !found {
+	missing := false
+	err := updateNamespaceMeta(rt.DataRoot, rt.DefaultNamespace, func(meta *namespaceMeta, found bool) (bool, error) {
+		if !found {
+			missing = true
+			return false, nil
+		}
+		meta.HistoryMode = to.String()
+		if to == storage.HistoryModeNone {
+			// none serves historical reads by replay, so tree objects would be
+			// written for reads that will not resolve. Existing ones stay as
+			// dead weight, exactly as the offline migration leaves them.
+			meta.HistoryStrategy = storage.HistoryStrategyReplay.String()
+		}
+		return true, nil
+	})
+	if missing {
 		return result, fmt.Errorf(
 			"kdb: namespace %q has no meta.json under %s to record a history mode in",
 			rt.DefaultNamespace, rt.DataRoot)
 	}
-	meta.HistoryMode = to.String()
-	if to == storage.HistoryModeNone {
-		// none serves historical reads by replay, so tree objects would be
-		// written for reads that will not resolve. Existing ones stay as
-		// dead weight, exactly as the offline migration leaves them.
-		meta.HistoryStrategy = storage.HistoryStrategyReplay.String()
-	}
-	if err := writeNamespaceMeta(rt.DataRoot, rt.DefaultNamespace, meta); err != nil {
+	if err != nil {
 		return result, fmt.Errorf("kdb: recording the new history mode: %w", err)
 	}
 

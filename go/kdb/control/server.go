@@ -124,6 +124,17 @@ type Options struct {
 	// same reason AllowWrites is: turning the control plane on is not by itself a decision to let
 	// it interrupt service.
 	Reopener NamespaceReopener
+	// Users is the RBAC registry, for administering users, roles and access tokens. nil when the
+	// process runs without --rbac; the endpoints then say there is nothing to administer.
+	Users UserAdmin
+	// Operations is the recorder of wire-protocol request latency, when the process keeps one.
+	// It is what the Performance tab shows for application traffic.
+	Operations *server.OpStats
+	// ServeMCP serves the control API as Model Context Protocol tools at POST /mcp, so an AI
+	// assistant can operate the database through the same authenticated API the UI uses. Off by
+	// default, for the reason AllowWrites is: it is a separate decision from turning the control
+	// plane on.
+	ServeMCP bool
 	// Now is the clock, for tests. nil uses time.Now.
 	Now func() time.Time
 }
@@ -172,6 +183,12 @@ type Server struct {
 	// restore holds staging restore jobs and the read-only runtimes attached from them.
 	restore *restoreState
 
+	// queries remembers the statements recently run through the control plane.
+	queries *queryLog
+	// api is the route table without the browser guard, which MCP tool calls are dispatched to
+	// in-process.
+	api http.Handler
+
 	// recovery holds cached verification reports, so the UI can show the last result without
 	// re-running a scan that walks the whole log.
 	recovery *recoveryState
@@ -204,6 +221,7 @@ func New(opts Options) (*Server, error) {
 		settings:        append([]config.SettingDescriptor(nil), opts.Settings...),
 		startupSettings: append([]config.SettingDescriptor(nil), opts.Settings...),
 		recovery:        newRecoveryState(),
+		queries:         newQueryLog(),
 		restore:         newRestoreState(),
 		// Starts at 1, not 0: zero is what a caller sends to mean "do not check the revision", so
 		// a real revision of zero would silently skip the compare-and-swap it asked for.
@@ -312,6 +330,7 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("PUT /v1/ns/{ns}/resolution", s.nsWrite(s.handleSetResolution))
 	mux.Handle("GET /v1/ns/{ns}/catchup", s.nsRead(s.handleCatchUp))
 	mux.Handle("PUT /v1/ns/{ns}/catchup", s.nsWrite(s.handleSetCatchUp))
+	mux.Handle("POST /v1/ns/{ns}/procedures/trace", s.nsRead(s.handleTraceProcedure))
 	mux.Handle("GET /v1/ns/{ns}/procedures", s.nsRead(s.handleProcedures))
 	mux.Handle("GET /v1/ns/{ns}/procedures/{name}", s.nsRead(s.handleProcedure))
 	mux.Handle("PUT /v1/ns/{ns}/procedures/{name}", s.nsWrite(s.handleSetProcedure))
@@ -319,6 +338,10 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("GET /v1/placement", s.adminRead(s.handlePlacement))
 	mux.Handle("GET /v1/peers", s.adminRead(s.handlePeers))
 	mux.Handle("POST /v1/peers/{name}/sync", s.adminRead(s.handlePeerSync))
+	mux.Handle("POST /v1/peers", s.adminRead(s.handleAddPeer))
+	mux.Handle("DELETE /v1/peers/{name}", s.adminRead(s.handleRemovePeer))
+	mux.Handle("PUT /v1/peers/{name}/namespaces/{ns}", s.adminRead(s.handlePeerNamespace))
+	mux.Handle("DELETE /v1/peers/{name}/namespaces/{ns}", s.adminRead(s.handlePeerNamespace))
 	mux.Handle("GET /v1/ns/{ns}/schema", s.nsRead(s.handleSchema))
 	mux.Handle("GET /v1/ns/{ns}/indexes", s.nsRead(s.handleIndexes))
 	mux.Handle("GET /v1/ns/{ns}/log", s.nsRead(s.handleLog))
@@ -332,6 +355,7 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("GET /v1/ns/{ns}/docs/{id}", s.nsRead(s.handleDocument))
 	mux.Handle("GET /v1/ns/{ns}/docs/{id}/history", s.nsRead(s.handleDocumentHistory))
 	mux.Handle("POST /v1/ns/{ns}/sql", s.nsRead(s.handleSQL))
+	mux.Handle("POST /v1/ns/{ns}/sql/bench", s.nsRead(s.handleSQLBench))
 	mux.Handle("GET /v1/ns/{ns}/events", s.nsRead(s.handleEvents))
 
 	// Process-scoped. Authorized as an admin action on the "control" scope, matching the
@@ -344,6 +368,23 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("GET /v1/ops/runtime", s.adminRead(s.handleOpsRuntime))
 	mux.Handle("GET /v1/ops/locks", s.adminRead(s.handleOpsLocks))
 	mux.Handle("GET /v1/ops/metrics", s.adminRead(s.handleOpsMetrics))
+	mux.Handle("GET /v1/ops/perf", s.adminRead(s.handleOpsPerf))
+
+	// Users, roles and access tokens. Authorized against their own scope, "admin:users", so the
+	// grant that reads the dashboard is not also the grant that mints credentials.
+	mux.HandleFunc("GET /v1/auth/whoami", s.handleWhoami)
+	mux.Handle("GET /v1/auth/users", s.usersScoped(s.handleListUsers, false))
+	mux.Handle("POST /v1/auth/users", s.usersScoped(s.handleCreateUser, true))
+	mux.Handle("DELETE /v1/auth/users/{id}", s.usersScoped(s.handleDeleteUser, true))
+	mux.Handle("PUT /v1/auth/users/{id}/password", s.usersScoped(s.handleSetPassword, true))
+	mux.Handle("PUT /v1/auth/users/{id}/roles/{role}", s.usersScoped(s.handleAssignRole, true))
+	mux.Handle("DELETE /v1/auth/users/{id}/roles/{role}", s.usersScoped(s.handleRevokeRole, true))
+	mux.Handle("GET /v1/auth/roles", s.usersScoped(s.handleListRoles, false))
+	mux.Handle("PUT /v1/auth/roles/{name}", s.usersScoped(s.handlePutRole, true))
+	mux.Handle("DELETE /v1/auth/roles/{name}", s.usersScoped(s.handleDeleteRole, true))
+	mux.Handle("GET /v1/auth/tokens", s.usersScoped(s.handleListTokens, false))
+	mux.Handle("POST /v1/auth/tokens", s.usersScoped(s.handleCreateToken, true))
+	mux.Handle("DELETE /v1/auth/tokens/{id}", s.usersScoped(s.handleRevokeToken, true))
 	// Draining is one-way and gated on --control-write plus a typed confirmation. It is a read
 	// route only in the sense that every control route authorizes the same way; the handler
 	// refuses without write permission.
@@ -394,15 +435,26 @@ func (s *Server) routes() http.Handler {
 	// Restore points: one name across every namespace, and putting the whole
 	// database back to one. Process-scoped rather than namespace-scoped
 	// because spanning namespaces is the entire point of them.
+	// The whole database as of one instant (dbbackup.go). Making one writes to the backup
+	// directory, so it is gated like a namespace backup.
+	mux.Handle("GET /v1/backups/database", s.adminRead(s.handleListDatabaseBackups))
+	mux.Handle("POST /v1/backups/database", s.adminRead(s.handleCreateDatabaseBackup))
+	mux.Handle("POST /v1/backups/database/{id}/verify", s.adminRead(s.handleVerifyDatabaseBackup))
 	mux.Handle("GET /v1/restore-points", s.adminRead(s.handleRestorePoints))
 	mux.Handle("POST /v1/restore-points", s.adminRead(s.handleCreateRestorePoint))
 	mux.Handle("POST /v1/restore-points/{name}/restore", s.adminRead(s.handleRestoreToPoint))
 	mux.Handle("POST /v1/ns/{ns}/revert/apply", s.nsWrite(s.handleRevertApply))
 
+	if s.opts.ServeMCP {
+		// Per method, not a bare "/mcp": a methodless pattern conflicts with the UI's "GET /".
+		mux.HandleFunc("POST /mcp", s.handleMCP)
+		mux.HandleFunc("GET /mcp", s.handleMCP)
+	}
 	if s.opts.ServeUI {
 		mux.Handle("GET /", uiHandler())
 	}
-	return withRecovery(mux)
+	s.api = withRecovery(mux)
+	return s.browserGuard(s.api)
 }
 
 // withRecovery keeps a handler panic from taking the process down. The control plane runs inside

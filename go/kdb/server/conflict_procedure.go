@@ -331,3 +331,7 @@ func sqlParameter(v any) (sql.Parameter, error) {
 		return nil, fmt.Errorf("a query parameter must be a string, number, boolean or null, not %T", v)
 	}
 }
+
+// ProcedureHost is the database a read-mode procedure sees on this runtime: this namespace at its
+// current head, read-only. Exported so a trial run of a procedure reads what a real one would.
+func (s *KdbServerRuntime) ProcedureHost() script.Host { return &runtimeHost{rt: s} }

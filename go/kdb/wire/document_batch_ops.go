@@ -37,6 +37,13 @@ const (
 	// WireFeatureBinary and WireFeatureDocValues.
 	WireFeatureMultiOpValues = "multi-op-values"
 
+	// WireFeatureSqlAutoCommit: the server honours SqlExecMessage.AutoCommit - a DML statement
+	// sent with it is committed by that same request. A client that sees it acked can send its
+	// writes without holding them apart for a TX_COMMIT of their own; without it, the flag is
+	// ignored and the reply's ReadOnly=false says a TX_COMMIT is still owed. A server with SQL
+	// autocommit switched off (KdbServerRuntime.SetSqlAutoCommit) does not ack it.
+	WireFeatureSqlAutoCommit = "sql-autocommit"
+
 	// MaxDocumentGetBatchIDs bounds one batch. More is refused with RESOURCE_EXHAUSTED rather than
 	// served in part.
 	MaxDocumentGetBatchIDs = 256

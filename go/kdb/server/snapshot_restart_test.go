@@ -558,3 +558,122 @@ func TestSnapshotInstallDropsUniqueClaimsWhenItCannotBeMadeDurable(t *testing.T)
 		t.Fatalf("a local write was refused by a claim no live document holds: %v", err)
 	}
 }
+
+// watchedSnapshotInstall wraps a provider so a test can look at the node at the two instants
+// that matter for a crash: just before the snapshot is made durable, and just after.
+type watchedSnapshotInstall struct {
+	inner         peersync.NamespaceProvider
+	before, after func(root document.Commit)
+}
+
+func (w watchedSnapshotInstall) List() []string { return w.inner.List() }
+
+func (w watchedSnapshotInstall) Env(ns string, create bool) (peersync.IngestEnv, error) {
+	env, err := w.inner.Env(ns, create)
+	if err != nil {
+		return env, err
+	}
+	real := env.SnapshotInstalled
+	env.SnapshotInstalled = func(root document.Commit) error {
+		w.before(root)
+		if err := real(root); err != nil {
+			return err
+		}
+		w.after(root)
+		return nil
+	}
+	return env, nil
+}
+
+// TestSnapshotIsNotServedBeforeItIsDurable: a joiner must not answer a read from a snapshot whose
+// checkpoint is not on disk yet. It used to: InstallSnapshot moved main to the snapshot's root
+// and only then made it durable, and a read resolves through main with no gate - so for as long
+// as the bodies took to flush and the checkpoint to be written, the node served documents that a
+// kill -9 took away. It restarted empty and without complaint (e2e
+// test_new_node_bootstraps_from_a_snapshot_and_survives_kill9, about one run in forty; mostly
+// hidden because the restarted node bootstraps again within milliseconds).
+//
+// Both halves are checked at the persist hook, which is where a kill lands: nothing is readable
+// before it, and the directory as it stands right after it - main still unmoved in memory -
+// already opens with every document.
+func TestSnapshotIsNotServedBeforeItIsDurable(t *testing.T) {
+	ns := "app/data"
+	source := newTestRuntime(t)
+	var ids []codec.UUID
+	for i := 0; i < 30; i++ {
+		id := mustRandomUUID(t)
+		ids = append(ids, id)
+		if _, err := source.Upsert(ns, id, fmt.Sprintf(`{"i":%d}`, i), auth.Principal{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ln, err := ListenPeerSync("tcp://127.0.0.1:0?bind=true", source, ns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	root, _ := source.dag.Head()
+
+	dir := t.TempDir()
+	rt, err := embed.OpenFileRuntime(dir, "app", ns, schema.None())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := NewKdbServerRuntime(rt)
+	b.NodeID = mustRandomUUID(t)
+	defer b.Runtime.Close()
+
+	readable := func() int {
+		n := 0
+		for _, id := range ids {
+			if _, _, found, _ := b.GetDocument(ns, id); found {
+				n++
+			}
+		}
+		return n
+	}
+	servedEarly := -1
+	killed := t.TempDir() // the data directory as a kill -9 right after the persist leaves it
+	watch := watchedSnapshotInstall{
+		inner:  b.PeerNamespaces(),
+		before: func(document.Commit) { servedEarly = readable() },
+		after: func(document.Commit) {
+			if err := os.CopyFS(killed, os.DirFS(dir)); err != nil {
+				t.Errorf("copying the data directory: %v", err)
+			}
+		},
+	}
+	res, err := peersync.SyncV2(wire.NewCodec(wire.EncodingJSON), tcp.NewTransport(core.DefaultConnectOptions()), peersync.V2ClientConfig{
+		NodeID: b.NodeID.String(), PeerURI: "tcp://" + ln.Addr().String(), Namespaces: []string{ns},
+		Mode: peersync.SyncPull, Local: watch, PreferSnapshot: true, PageBytes: 200,
+	})
+	if err != nil || res.Namespaces[0].Err != nil || res.Namespaces[0].Snapshot != root.Hex() {
+		t.Fatalf("bootstrap: %v %+v", err, res)
+	}
+	if servedEarly < 0 {
+		t.Fatal("the persist hook never ran, so this test checked nothing")
+	}
+	if servedEarly != 0 {
+		t.Fatalf("%d of %d snapshot documents were readable before the snapshot was durable: a kill -9 there loses documents already served",
+			servedEarly, len(ids))
+	}
+	if n := readable(); n != len(ids) {
+		t.Fatalf("%d of %d documents readable once installed", n, len(ids))
+	}
+
+	crashed, err := embed.OpenFileRuntime(killed, "app", ns, schema.None())
+	if err != nil {
+		t.Fatalf("opening the directory a kill -9 after the persist leaves: %v", err)
+	}
+	c := NewKdbServerRuntime(crashed)
+	defer c.Runtime.Close()
+	if h, _ := c.dag.Head(); h != root || !c.dag.IsShallow(root) {
+		t.Fatalf("after the crash, head is %s, want the snapshot root %s as a shallow root", h.Hex(), root.Hex())
+	}
+	for i, id := range ids {
+		body, _, found, err := c.GetDocument(ns, id)
+		if err != nil || !found || body != fmt.Sprintf(`{"i":%d}`, i) {
+			t.Fatalf("document %d after the crash = %q found=%v err=%v", i, body, found, err)
+		}
+	}
+}

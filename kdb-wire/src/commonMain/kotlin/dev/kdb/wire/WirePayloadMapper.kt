@@ -215,6 +215,7 @@ internal fun WireMessage.toEnvelope(): WirePayloadEnvelope =
                         sessionId = sessionId,
                         sql = sql,
                         parametersJson = parametersJson,
+                        autoCommit = autoCommit,
                     ),
             )
 
@@ -521,7 +522,7 @@ internal fun WirePayloadEnvelope.toMessage(header: WireHeader): WireMessage =
 
         "sqlExec" -> {
             val s = sqlExec ?: throw WireDecodeException("missing sqlExec body")
-            WireMessage.SqlExec(header, s.namespace, s.sessionId, s.sql, s.parametersJson)
+            WireMessage.SqlExec(header, s.namespace, s.sessionId, s.sql, s.parametersJson, s.autoCommit)
         }
 
         "sqlResult" -> {

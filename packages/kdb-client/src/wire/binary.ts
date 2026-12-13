@@ -301,6 +301,7 @@ export function encodeBinaryBody(kind: MessageKind, payload: unknown): Uint8Arra
       w.optString(4, str(p.parametersJson));
       w.int(5, num(p.pageSize));
       w.string(6, str(p.continuation));
+      w.bool(7, p.autoCommit === true);
       break;
     case "sqlResult":
       encodeSqlResult(w, p);
@@ -505,7 +506,7 @@ type FieldType = "s" | "i" | "b" | "y" | "ls" | "row" | "kinds" | "opv";
 const FIELDS: Record<string, Record<number, [string, FieldType]>> = {
   sessionBegin: { 1: ["namespace", "s"], 2: ["sessionId", "s"], 3: ["readConsistency", "s"], 4: ["baseVersionHex", "s"] },
   sessionBeginAck: { 1: ["namespace", "s"], 2: ["sessionId", "s"], 3: ["headHex", "s"], 4: ["readConsistency", "s"], 5: ["error", "s"] },
-  sqlExec: { 1: ["namespace", "s"], 2: ["sessionId", "s"], 3: ["sql", "s"], 4: ["parametersJson", "s"], 5: ["pageSize", "i"], 6: ["continuation", "s"] },
+  sqlExec: { 1: ["namespace", "s"], 2: ["sessionId", "s"], 3: ["sql", "s"], 4: ["parametersJson", "s"], 5: ["pageSize", "i"], 6: ["continuation", "s"], 7: ["autoCommit", "b"] },
   sqlResult: {
     1: ["namespace", "s"], 2: ["sessionId", "s"], 3: ["columns", "ls"], 4: ["rows", "row"],
     5: ["rowsAffected", "i"], 6: ["resolvedCommitHex", "s"], 7: ["readOnly", "b"], 8: ["error", "s"],

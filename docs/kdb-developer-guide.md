@@ -1637,11 +1637,13 @@ Settings carry a mutability: *restart*, *live* (changeable through the control p
 | `--maintenance-sweep` | `KDB_MAINTENANCE_SWEEP` | `maintenanceSweep` | 30m | live | max time an idle namespace goes without a pass |
 | `--attachment-upload-grace` | `KDB_ATTACHMENT_UPLOAD_GRACE` | `attachmentUploadGrace` | 1h | restart | how long a finished, not yet committed attachment upload is kept from GC |
 | `--attachment-deltas` | `KDB_ATTACHMENT_DELTAS` | `attachmentDeltas` | true | restart | false keeps every attachment version as the original file, whole, and maintenance turns existing deltas back into whole files |
+| `--sql-autocommit` | `KDB_SQL_AUTOCOMMIT` | `sqlAutoCommit` | true | restart | a SQL write outside a transaction is committed by the request that carries it (a session starts in autocommit; `SET AUTOCOMMIT = OFF` is manual mode). false makes every write wait for `COMMIT` or the client's `TX_COMMIT` whatever the session's mode, and refuses `SET AUTOCOMMIT = ON`. Explicit transactions are unaffected |
 | `--attachment-delta-step-mb` | `KDB_ATTACHMENT_DELTA_STEP_MB` | `attachmentDeltaStepMb` | 4096 | restart | how many MiB one maintenance pass reads diffing replaced attachment versions into deltas; larger versions take several passes |
 | `--maintenance-max-defer` | `KDB_MAINTENANCE_MAX_DEFER` | `maintenanceMaxDefer` | 6 | live | ticks write load may postpone a pass |
 | `--control-addr` | `KDB_CONTROL_ADDR` | `controlAddr` | off | restart | control-plane HTTP API + UI (authenticated) |
 | `--control-write` | `KDB_CONTROL_WRITE` | `controlWrite` | off | restart | allow mutating control endpoints |
 | `--control-ui` | `KDB_CONTROL_UI` | `controlUi` | on | restart | serve the embedded UI |
+| `--control-mcp` | `KDB_CONTROL_MCP` | `controlMcp` | off | restart | serve the control API as MCP tools at `/mcp`, for an AI assistant |
 | `--control-settings-persist` | `KDB_CONTROL_SETTINGS_PERSIST` | `controlSettingsPersist` | off | restart | write live changes back to the config file |
 | `--control-promote` | `KDB_CONTROL_PROMOTE` | `controlPromote` | off | restart | allow promoting a staged restore (ends in exit 75) |
 | `--control-backup-dir` `--control-staging-dir` | `KDB_CONTROL_BACKUP_DIR` `KDB_CONTROL_STAGING_DIR` | `controlBackupDir` `controlStagingDir` | - | restart | backup/restore locations; keep off the data volume |

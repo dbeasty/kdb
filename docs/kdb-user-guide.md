@@ -857,6 +857,35 @@ COMMIT;
 
 Optional `WORK` after `BEGIN`, `COMMIT`, or `ROLLBACK` is accepted (`BEGIN WORK`, `COMMIT WORK`, …).
 
+**Autocommit.** Every session starts in autocommit: a write outside a transaction is committed
+with its statement, by the request that carries it - one round trip. This is the same on the Go
+server, the Kotlin server and both embedded drivers. In SQL the session's mode is set with:
+
+```sql
+SET AUTOCOMMIT = OFF;  -- manual mode: writes wait for COMMIT
+SET AUTOCOMMIT = ON;   -- back to a commit per statement
+```
+
+`TO` may replace `=`, and `TRUE`/`FALSE` or `1`/`0` the value. `SET AUTOCOMMIT = ON` is refused
+while the session has uncommitted writes. The mode belongs to the session and a transaction never
+changes it: `BEGIN` opens a transaction that buffers whatever the mode is, and its `COMMIT` or
+`ROLLBACK` returns the session to the mode it was in.
+
+The ways to turn autocommit off:
+
+- **One session:** `SET AUTOCOMMIT = OFF`, or JDBC `setAutoCommit(false)`, which sends it.
+- **One client:** `ConnectOptions.DisableSqlAutoCommit` (Go) or `sqlAutoCommit: false`
+  (TypeScript). `Exec` then puts its session in manual mode and commits each write with a
+  request of its own, the two-round-trip exchange older releases used.
+- **The whole Go server:** `--sql-autocommit=false`. Every session then buffers until `COMMIT`
+  whatever its mode, and `SET AUTOCOMMIT = ON` is refused.
+
+Clients and servers of different releases work together: a client reads from each reply whether
+its write was committed and sends the commit itself when it was not. The exception is a JDBC
+driver older than this release in manual mode against a server of this release: it opens manual
+mode with one `BEGIN`, which now ends at the first `COMMIT`, so upgrade the driver with the
+server.
+
 **JDBC (embedded or network):**
 
 ```java

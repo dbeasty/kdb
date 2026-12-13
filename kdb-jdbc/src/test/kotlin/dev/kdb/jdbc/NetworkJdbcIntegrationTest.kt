@@ -69,6 +69,59 @@ class NetworkJdbcIntegrationTest {
             }
         }
 
+    /** setAutoCommit(false) holds across every commit and rollback, setAutoCommit(true) ends it,
+     * and a BEGIN ... COMMIT sent as SQL changes neither: the mode is the session's own. */
+    @Test
+    fun remoteAutoCommitModeSurvivesTransactions() =
+        runBlocking {
+            val ns = "demo/items"
+            val schema =
+                KdbSchema.build(listOf(SchemaField("itemId", KdbFieldType.StringType, required = true, indexed = true)))
+            withTcpSqlServer(ns, schema) { jdbcUrl ->
+                DriverManager.getConnection(jdbcUrl).use { writer ->
+                    DriverManager.getConnection(jdbcUrl).use { reader ->
+                        fun insert(id: String) =
+                            writer.createStatement().use { it.executeUpdate("INSERT INTO items (itemId) VALUES ('$id')") }
+
+                        fun committed(): Int =
+                            reader.createStatement().use { st ->
+                                st.executeQuery("SELECT itemId FROM items").use { rs ->
+                                    var n = 0
+                                    while (rs.next()) n++
+                                    n
+                                }
+                            }
+
+                        writer.autoCommit = false
+                        insert("a")
+                        assertEquals(0, committed(), "manual mode: the write waits for commit")
+                        writer.commit()
+                        assertEquals(1, committed())
+                        insert("b")
+                        assertEquals(1, committed(), "still manual after a commit")
+                        writer.rollback()
+                        insert("c")
+                        assertEquals(1, committed(), "still manual after a rollback")
+                        writer.commit()
+                        assertEquals(2, committed())
+
+                        writer.autoCommit = true
+                        insert("d")
+                        assertEquals(3, committed(), "autocommit again")
+
+                        // A transaction sent as SQL returns the session to the mode it was in.
+                        writer.createStatement().use { it.execute("BEGIN") }
+                        insert("e")
+                        assertEquals(3, committed())
+                        writer.createStatement().use { it.execute("COMMIT") }
+                        assertEquals(4, committed())
+                        insert("f")
+                        assertEquals(5, committed(), "BEGIN ... COMMIT must not leave the session in manual mode")
+                    }
+                }
+            }
+        }
+
     private suspend fun withTcpSqlServer(
         namespaceId: String = "demo/users",
         schema: KdbSchema? = null,

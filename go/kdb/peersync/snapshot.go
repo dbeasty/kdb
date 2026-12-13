@@ -220,7 +220,8 @@ func snapshotPageScan(env IngestEnv, state snapshotState, commit document.Commit
 // Runs Advanced once the head has moved, so indexes, unique keys and listeners see the installed
 // documents; its Applied arrive as AdvanceStep.AppliedPages, read back from the staging file
 // rather than held. SnapshotInstalled, when set, is what makes the result survive a restart, since
-// no replayable log produced it.
+// no replayable log produced it. It runs before main moves: readers resolve documents through
+// main, so nothing of the snapshot is served until it would survive the process being killed.
 func InstallSnapshot(env IngestEnv, fetch func(after string) (wire.SnapshotPageMessage, error)) (document.Commit, error) {
 	node := env.Node
 	if node == nil {
@@ -359,16 +360,33 @@ func InstallSnapshot(env IngestEnv, fetch func(after string) (wire.SnapshotPageM
 			return undo(err)
 		}
 		admitted = true
-		if err := env.DAG.SetHead(mainBranch, target.Hash); err != nil {
-			return undo(err)
-		}
+		// Made durable before main moves, not after. Main is what every reader resolves through
+		// (one atomic load, no gate), so the moment it names the root the snapshot's documents are
+		// being served - and a snapshot served before its checkpoint exists is one a kill -9 takes
+		// away again from a client that has already read it. The node then restarted empty, and
+		// looked intact only when the next bootstrap happened to finish before anyone asked.
+		// So the hook runs with main still at genesis; it is given the root, and must not read
+		// the head to find it.
+		durable := false
 		if env.SnapshotInstalled != nil {
 			if err := env.SnapshotInstalled(target); err != nil {
-				// Nothing durable stands behind the snapshot: undo puts main back and takes the
-				// root out of the DAG, leaving the namespace as empty as it was - and so still
-				// able to be bootstrapped, which is the whole point of retrying.
+				// Nothing durable stands behind the snapshot: undo takes the root out of the DAG
+				// and the documents out of storage, leaving the namespace as empty as it was - and
+				// so still able to be bootstrapped, which is the whole point of retrying.
 				return undo(fmt.Errorf("peer sync: snapshot could not be made durable: %w", err))
 			}
+			durable = true
+		}
+		if err := env.DAG.SetHead(mainBranch, target.Hash); err != nil {
+			if durable {
+				// Cannot happen while this section holds the namespace: main exists (its head was
+				// read above) and the root was admitted a few lines up, which is all SetHead asks.
+				// If it does, the disk already says "bootstrapped" and undoing memory would only
+				// make the two disagree further; a restart opens the namespace at the root.
+				admitted = false
+				return fmt.Errorf("peer sync: the snapshot is durable but main could not be moved to it (restart this node to open it there): %w", err)
+			}
+			return undo(err)
 		}
 		// Durable from here: the root stays whatever happens next. Advanced's error is returned
 		// to the caller but never undoes a head move (see LocalNode), and this one is now backed

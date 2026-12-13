@@ -65,7 +65,10 @@ func (s *KdbServerRuntime) PeerIngestEnv() peersync.IngestEnv {
 			// local writes on genesis, and reopens bootstrapped, with a log that does not descend
 			// from the root the checkpoint restores. Nothing durable is written until everything
 			// that can still refuse the snapshot has agreed to it.
-			if err := s.RebuildUniqueKeys(); err != nil {
+			//
+			// At the root's tree, not the head's: main has not moved yet. It moves only once this
+			// has returned, so that no reader is served a snapshot a kill -9 would take back.
+			if err := s.rebuildUniqueKeysAt(root.DocumentTreeHash); err != nil {
 				return err
 			}
 			if err := s.Runtime.PersistSnapshot(root); err != nil {

@@ -459,7 +459,7 @@ public class SqlWireHost(
         if (isAdminStatement(parsed)) {
             return handleAdminSql(msg, session, parsed)
         }
-        if (!session.autoCommit && isDdlStatement(parsed)) {
+        if (session.inTransaction && isDdlStatement(parsed)) {
             return sqlError(msg, "DDL not allowed inside a transaction")
         }
         try {
@@ -480,13 +480,13 @@ public class SqlWireHost(
             return sqlError(msg, sqlAuth.authFailureMessage(e))
         }
         return try {
-            val deferCommit = !session.autoCommit
+            val deferCommit = session.inTransaction
             // Autocommit DML is lowered to ops by the hybrid engine but committed here through
             // server.commit rather than the engine's own private commit path, so it goes through
             // the namespace's write coordinator and the engine that enforces unique constraints
             // (Layer 16 §9.6) exactly like TxCommit and Upsert do. The hybrid engine's deferred
             // mode already exposes the ops for this.
-            val autocommitDml = session.autoCommit && isDmlStatement(parsed)
+            val autocommitDml = !session.inTransaction && isDmlStatement(parsed)
             val collectedOps = mutableListOf<KdbOp>()
             val parameters = decodeSqlParameters(msg.parametersJson)
             val result =
@@ -545,7 +545,9 @@ public class SqlWireHost(
                 rows = json.rows.map { row -> row.map { cellToString(it) } },
                 rowsAffected = result.result.rowsAffected,
                 resolvedCommitHex = resolvedCommitHex,
-                readOnly = json.readOnly,
+                // A client that asked for the commit (SqlExec.autoCommit) is told, as the Go
+                // server tells it, that nothing is left for it to commit.
+                readOnly = json.readOnly || (autocommitDml && msg.autoCommit),
                 error = null,
                 generatedIds = result.result.generatedIds,
                 cellKinds = cellKindsOf(result.result.rows),
@@ -651,14 +653,9 @@ public class SqlWireHost(
                 when {
                     session.pending != null ->
                         sqlError(msg, "transaction already in progress")
-                    !session.autoCommit ->
-                        sqlSuccess(
-                            msg,
-                            session,
-                            resolvedCommitHex = session.baseVersion.toHex(),
-                        )
                     else -> {
-                        session.autoCommit = false
+                        // Until COMMIT or ROLLBACK; the session's autocommit mode is untouched.
+                        session.explicitTx = true
                         sqlSuccess(
                             msg,
                             session,
@@ -680,6 +677,16 @@ public class SqlWireHost(
                     resolvedCommitHex = server.runtime.dag.head().toHex(),
                 )
             }
+            // The session's mode outside a transaction. BEGIN, COMMIT and ROLLBACK never change it.
+            is SqlStatement.SetAutoCommit ->
+                when {
+                    stmt.on && session.pending != null ->
+                        sqlError(msg, "a transaction with pending writes is open; COMMIT or ROLLBACK it before SET AUTOCOMMIT = ON")
+                    else -> {
+                        session.autoCommit = stmt.on
+                        sqlSuccess(msg, session, resolvedCommitHex = server.runtime.dag.head().toHex())
+                    }
+                }
             else -> sqlError(msg, "unsupported transaction statement")
         }
 
@@ -760,7 +767,11 @@ public class SqlWireHost(
         try {
             val effective =
                 session.pending?.build()
-                    ?: return onError("no pending transaction to commit", null)
+                    ?: run {
+                        // A transaction that wrote nothing still ends here.
+                        session.explicitTx = false
+                        return onError("no pending transaction to commit", null)
+                    }
             val commit =
                 server.commit(
                     session.namespaceId,
@@ -796,6 +807,7 @@ public class SqlWireHost(
         @Suppress("UNUSED_PARAMETER") rowsAffected: Int,
     ) {
         sessions.clearPending(session)
+        session.explicitTx = false
         server.documentLocks.releaseAll(session.id.value)
         session.baseVersion = commitHash
         // The transaction is over: the next one anchors on - and, for a SNAPSHOT session, reads
@@ -813,11 +825,13 @@ public class SqlWireHost(
     private suspend fun abortSessionAfterFailedCommit(session: KdbSession) {
         server.documentLocks.releaseAll(session.id.value)
         sessions.clearPending(session)
+        session.explicitTx = false
     }
 
     private suspend fun rollbackSession(session: KdbSession) {
         server.documentLocks.releaseAll(session.id.value)
         sessions.clearPending(session)
+        session.explicitTx = false
     }
 
     private suspend fun handleTxRollback(msg: WireMessage.TxRollback): WireMessage.SqlResult {

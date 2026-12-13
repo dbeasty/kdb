@@ -322,6 +322,13 @@ func serviceSpecs() []settingSpec {
 			inFile: func(f *ServiceFile) bool { return f.AttachmentDeltas != nil },
 		},
 		{
+			key: "governance.sqlAutoCommit", flag: "sql-autocommit", env: "KDB_SQL_AUTOCOMMIT",
+			scope: ScopeProcess, mutability: MutabilityRestart,
+			help:   "commit a SQL write outside a transaction in the request that carries it: a session starts in autocommit, and SET AUTOCOMMIT = OFF is manual mode. Off, every write waits for COMMIT or the client's own TX_COMMIT whatever the session's mode, as before the option existed, and SET AUTOCOMMIT = ON is refused. Explicit transactions (BEGIN ... COMMIT) are unaffected either way",
+			value:  yn(func(s ServiceSettings) bool { return s.SqlAutoCommit }),
+			inFile: func(f *ServiceFile) bool { return f.SqlAutoCommit != nil },
+		},
+		{
 			key: "storage.documentCopies", flag: "document-copies", env: "KDB_DOCUMENT_COPIES",
 			scope: ScopeProcess, mutability: MutabilityRestart,
 			help:   "trade disk for read CPU: document versions in bulk commits get a by-value copy, so a read need not decompress the commit. Takes effect on restart; the next open re-files existing versions in the background, and turning it off gives the copies' disk back as the blob store merges",
@@ -384,6 +391,13 @@ func serviceSpecs() []settingSpec {
 			help:   "serve the embedded single-page control UI on the control listener",
 			value:  yn(func(s ServiceSettings) bool { return s.ControlUI }),
 			inFile: func(f *ServiceFile) bool { return f.ControlUI != nil },
+		},
+		{
+			key: "control.mcp", flag: "control-mcp", env: "KDB_CONTROL_MCP",
+			scope: ScopeProcess, mutability: MutabilityRestart,
+			help:   "serve the control API as Model Context Protocol tools at /mcp on the control listener, so an AI assistant can operate the database with the caller's own credentials. Off by default",
+			value:  yn(func(s ServiceSettings) bool { return s.ControlMCP }),
+			inFile: func(f *ServiceFile) bool { return f.ControlMCP != nil },
 		},
 		{
 			key: "control.settingsPersist", flag: "control-settings-persist", env: "KDB_CONTROL_SETTINGS_PERSIST",

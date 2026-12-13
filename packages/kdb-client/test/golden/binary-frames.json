@@ -48,6 +48,14 @@
     "envelopeJson": "{\"kind\":\"sqlExec\",\"sqlExec\":{\"namespace\":\"app/users\",\"sessionId\":\"sess-1\",\"sql\":\"SELECT name FROM users\",\"parametersJson\":null,\"pageSize\":300,\"continuation\":\"opaque-token\"}}"
   },
   {
+    "name": "sqlExecAutoCommit",
+    "kind": "sqlExec",
+    "typeCode": 15,
+    "correlationId": 7,
+    "frameHex": "4a0000000f00010007000000020a096170702f75736572731206736573732d311a1e44454c4554452046524f4d207573657273205748455245206964203d203f22065b227531225d3801",
+    "envelopeJson": "{\"kind\":\"sqlExec\",\"sqlExec\":{\"namespace\":\"app/users\",\"sessionId\":\"sess-1\",\"sql\":\"DELETE FROM users WHERE id = ?\",\"parametersJson\":\"[\\\"u1\\\"]\",\"autoCommit\":true}}"
+  },
+  {
     "name": "sqlResultRows",
     "kind": "sqlResult",
     "typeCode": 16,

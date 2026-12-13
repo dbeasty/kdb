@@ -121,9 +121,29 @@ func (p *rdParser) parseStatement() (Statement, error) {
 	case p.matchKeyword("ROLLBACK"), p.matchKeyword("ABORT"):
 		p.matchWorkOrTransaction()
 		return StmtRollback{}, nil
+	case p.matchKeyword("SET"):
+		return p.parseSetAutoCommit()
 	default:
-		return nil, p.parseError("expected SELECT, EXPLAIN, INSERT, UPDATE, DELETE, CREATE, DROP, BEGIN, COMMIT, or ROLLBACK")
+		return nil, p.parseError("expected SELECT, EXPLAIN, INSERT, UPDATE, DELETE, CREATE, DROP, BEGIN, COMMIT, ROLLBACK, or SET")
 	}
+}
+
+// parseSetAutoCommit parses the rest of SET AUTOCOMMIT [=|TO] ON|OFF|TRUE|FALSE|1|0, the one
+// SET there is.
+func (p *rdParser) parseSetAutoCommit() (Statement, error) {
+	if !p.matchKeyword("AUTOCOMMIT") {
+		return nil, p.parseError("expected AUTOCOMMIT")
+	}
+	if !p.matchChar('=') {
+		p.matchKeyword("TO")
+	}
+	switch {
+	case p.matchKeyword("ON"), p.matchKeyword("TRUE"), p.matchKeyword("1"):
+		return StmtSetAutoCommit{On: true}, nil
+	case p.matchKeyword("OFF"), p.matchKeyword("FALSE"), p.matchKeyword("0"):
+		return StmtSetAutoCommit{On: false}, nil
+	}
+	return nil, p.parseError("expected ON or OFF")
 }
 
 // matchWorkOrTransaction consumes the optional noise word after BEGIN, COMMIT or ROLLBACK.
