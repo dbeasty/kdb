@@ -2,6 +2,7 @@ package control
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -9,8 +10,10 @@ import (
 
 	"github.com/limidus/kdb/go/kdb/auth"
 	"github.com/limidus/kdb/go/kdb/dag"
+	"github.com/limidus/kdb/go/kdb/embed"
 	"github.com/limidus/kdb/go/kdb/peersync"
 	"github.com/limidus/kdb/go/kdb/replication"
+	"github.com/limidus/kdb/go/kdb/server"
 	"github.com/limidus/kdb/go/kdb/storage/mem"
 )
 
@@ -444,7 +447,7 @@ func TestMCP(t *testing.T) {
 	for _, tool := range mcpTools {
 		if tool.write || len(tool.required) > 0 || strings.HasPrefix(tool.name, "kdb_list_users") ||
 			tool.name == "kdb_list_roles" || tool.name == "kdb_list_tokens" || tool.name == "kdb_trace_procedure" ||
-			tool.name == "kdb_list_backups" || tool.name == "kdb_verify_integrity" || tool.name == "kdb_integrity" {
+			tool.name == "kdb_list_backups" || tool.name == "kdb_list_database_backups" || tool.name == "kdb_verify_integrity" || tool.name == "kdb_integrity" {
 			continue
 		}
 		_, m = rpc(t, base, "x:y", "tools/call", `{"name":"`+tool.name+`","arguments":{}}`)
@@ -484,6 +487,181 @@ func (f *fakePeers) AddNamespaces(_ string, ns ...string) error {
 	return nil
 }
 func (f *fakePeers) RemoveNamespaces(string, ...string) error { f.namespaces = nil; return nil }
+
+// editablePeers is fakePeers that can also take on and drop whole peers.
+type editablePeers struct {
+	fakePeers
+	specs   []string
+	removed []string
+}
+
+func (f *editablePeers) AddPeer(spec string) (string, error) {
+	p, err := replication.ParsePeer(spec)
+	if err != nil {
+		return "", err
+	}
+	f.specs = append(f.specs, spec)
+	return p.Name, nil
+}
+func (f *editablePeers) RemovePeer(name string) error {
+	if name == "standby" {
+		return errors.New("peer \"standby\" comes from the service's configuration")
+	}
+	f.removed = append(f.removed, name)
+	return nil
+}
+func (f *editablePeers) PeerOrigin(name string) string {
+	if name == "standby" {
+		return "config"
+	}
+	return "runtime"
+}
+
+func TestPeersAreAddedAndRemovedOverHTTP(t *testing.T) {
+	peers := &editablePeers{}
+	_, base := newFixture(t, func(o *Options) { o.AllowWrites = true; o.Replication = peers })
+	add := `{"name":"dr","addr":"tcps://dr.example:4242","namespaces":["demo/users","demo/*"],"mode":"push","passwordEnv":"KDB_DR_PASSWORD_UNSET","user":"repl"}`
+	// The password is named by variable; one that is not set is refused by the replicator's own
+	// parser, and nothing is added.
+	if status, _, m := call(t, "POST", base+"/v1/peers", "x:y", add); status != 409 || errCode(m) != "peer_change_refused" {
+		t.Fatalf("a peer whose password variable is unset: %d %v", status, m)
+	}
+	t.Setenv("KDB_DR_PASSWORD_UNSET", "s3cret-value")
+	status, raw, m := call(t, "POST", base+"/v1/peers", "x:y", add)
+	if status != 201 || m["peer"] != "dr" {
+		t.Fatalf("add: %d %s", status, raw)
+	}
+	if len(peers.specs) != 1 || peers.specs[0] != "name=dr,addr=tcps://dr.example:4242,namespaces=demo/users|demo/*,mode=push,user=repl,password-env=KDB_DR_PASSWORD_UNSET" {
+		t.Fatalf("spec handed to the replicator: %q", peers.specs)
+	}
+	if strings.Contains(raw, "s3cret-value") || strings.Contains(peers.specs[0], "s3cret-value") {
+		t.Fatal("the password's value left the environment")
+	}
+	for _, bad := range []string{
+		`{"name":"x","addr":"tcp://h:1"}`,
+		`{"name":"x,mode=pull","addr":"tcp://h:1","namespaces":["a"]}`,
+		`{"name":"x","addr":"tcp://h:1;name=y","namespaces":["a"]}`,
+		`{"name":"x","addr":"tcp://h:1","namespaces":["a|b"]}`,
+	} {
+		if status, _, m := call(t, "POST", base+"/v1/peers", "x:y", bad); status != 400 {
+			t.Fatalf("%s: %d %v", bad, status, m)
+		}
+	}
+	if len(peers.specs) != 1 {
+		t.Fatalf("a refused request reached the replicator: %q", peers.specs)
+	}
+	_, _, list := call(t, "GET", base+"/v1/peers", "x:y", "")
+	if origins, _ := list["origins"].(map[string]any); origins["standby"] != "config" || list["editable"] != true {
+		t.Fatalf("peer list: %v", list)
+	}
+	if status, _, m := call(t, "DELETE", base+"/v1/peers/standby", "x:y", ""); status != 409 {
+		t.Fatalf("removing a configured peer: %d %v", status, m)
+	}
+	if status, _, _ := call(t, "DELETE", base+"/v1/peers/dr", "x:y", ""); status != 200 || len(peers.removed) != 1 {
+		t.Fatalf("remove: %d %v", status, peers.removed)
+	}
+	_, ro := newFixture(t, func(o *Options) { o.Replication = peers })
+	if status, _, m := call(t, "POST", ro+"/v1/peers", "x:y", add); status != 403 || errCode(m) != "read_only" {
+		t.Fatalf("add on a read-only control plane: %d %v", status, m)
+	}
+	// A replicator that cannot change its peers says so.
+	_, fixed := newFixture(t, func(o *Options) { o.AllowWrites = true; o.Replication = &fakePeers{} })
+	if status, _, m := call(t, "POST", fixed+"/v1/peers", "x:y", add); status != 501 || errCode(m) != "peers_fixed" {
+		t.Fatalf("add where peers are fixed: %d %v", status, m)
+	}
+}
+
+func TestProcedureTraceSteps(t *testing.T) {
+	_, base := newFixture(t)
+	src := "function main(c) {\n  var newer = c.origins.remote.timestampMicros > c.origins.local.timestampMicros;\n  if (newer) {\n    return { take: \"remote\" };\n  }\n  return { take: \"local\" };\n}"
+	req, _ := json.Marshal(map[string]any{
+		"source": src, "mode": "pure", "steps": true,
+		"local":  map[string]any{"doc": map[string]any{"qty": 2}, "timestampMicros": 10},
+		"remote": map[string]any{"doc": map[string]any{"qty": 3}, "timestampMicros": 20},
+	})
+	status, raw, m := call(t, "POST", base+"/v1/ns/demo%2Fusers/procedures/trace", "x:y", string(req))
+	if status != 200 || m["ok"] != true {
+		t.Fatalf("trace: %d %s", status, raw)
+	}
+	steps, _ := m["steps"].([]any)
+	var lines []float64
+	for _, s := range steps {
+		lines = append(lines, s.(map[string]any)["line"].(float64))
+	}
+	if len(lines) != 3 || lines[0] != 2 || lines[1] != 3 || lines[2] != 4 {
+		t.Fatalf("lines stepped: %v (%s)", lines, raw)
+	}
+	if changed, _ := steps[1].(map[string]any)["changed"].(map[string]any); changed["newer"] != "true" {
+		t.Fatalf("variables at the if: %v", steps[1])
+	}
+	if m["source"] != src || m["stepsTruncated"] != false {
+		t.Fatalf("source or truncation missing: %v %v", m["source"], m["stepsTruncated"])
+	}
+	// Without steps the response carries none.
+	req, _ = json.Marshal(map[string]any{"source": src, "mode": "pure",
+		"local": map[string]any{"doc": map[string]any{}}, "remote": map[string]any{"doc": map[string]any{}}})
+	if _, _, m := call(t, "POST", base+"/v1/ns/demo%2Fusers/procedures/trace", "x:y", string(req)); m["steps"] != nil {
+		t.Fatalf("steps without asking: %v", m["steps"])
+	}
+}
+
+func TestPerfReportsWireTraffic(t *testing.T) {
+	_, base := newFixture(t)
+	_, _, m := call(t, "GET", base+"/v1/ops/perf", "x:y", "")
+	if wire, _ := m["wire"].(map[string]any); wire["recorded"] != false {
+		t.Fatalf("a process that records nothing: %v", m["wire"])
+	}
+	// Before any statement has run the lists are empty, not null: the page reads their length.
+	q, _ := m["queries"].(map[string]any)
+	if _, ok := q["slowest"].([]any); !ok {
+		t.Fatalf("slowest on an idle server: %#v", q["slowest"])
+	}
+	if _, ok := q["recent"].([]any); !ok {
+		t.Fatalf("recent on an idle server: %#v", q["recent"])
+	}
+	stats := server.NewOpStats()
+	_, base = newFixture(t, func(o *Options) { o.Operations = stats })
+	_, raw, m := call(t, "GET", base+"/v1/ops/perf", "x:y", "")
+	wire, _ := m["wire"].(map[string]any)
+	if wire["recorded"] != true || wire["total"].(float64) != 0 {
+		t.Fatalf("wire: %s", raw)
+	}
+}
+
+func TestDatabaseBackupOverHTTP(t *testing.T) {
+	_, base, rt := fileFixture(t)
+	if _, err := embed.PutJSONDocument(rt, "demo/users", `{"name":"a"}`); err != nil {
+		t.Fatal(err)
+	}
+	status, raw, m := call(t, "POST", base+"/v1/backups/database", "x:y", "")
+	if status != 201 {
+		t.Fatalf("database backup: %d %s", status, raw)
+	}
+	id, _ := m["backupId"].(string)
+	entries, _ := m["namespaces"].([]any)
+	if id == "" || len(entries) != 1 || !strings.Contains(m["restoreWith"].(string), "--database-backup-id "+id) {
+		t.Fatalf("result: %s", raw)
+	}
+	_, _, list := call(t, "GET", base+"/v1/backups/database", "x:y", "")
+	if rows, _ := list["backups"].([]any); len(rows) != 1 || rows[0].(map[string]any)["backupId"] != id {
+		t.Fatalf("list: %v", list)
+	}
+	status, raw, v := call(t, "POST", base+"/v1/backups/database/"+id+"/verify", "x:y", "")
+	if status != 200 || v["clean"] != true || v["objects"].(float64) < 1 {
+		t.Fatalf("verify: %d %s", status, raw)
+	}
+	if status, _, m := call(t, "POST", base+"/v1/backups/database/nope/verify", "x:y", ""); status != 404 || errCode(m) != "unknown_backup" {
+		t.Fatalf("verifying a backup that does not exist: %d %v", status, m)
+	}
+	_, ro, _ := fileFixture(t, func(o *Options) { o.AllowWrites = false })
+	if status, _, m := call(t, "POST", ro+"/v1/backups/database", "x:y", ""); status != 403 || errCode(m) != "read_only" {
+		t.Fatalf("on a read-only control plane: %d %v", status, m)
+	}
+	_, mem := newFixture(t, func(o *Options) { o.AllowWrites = true; o.BackupDir = t.TempDir() })
+	if status, _, m := call(t, "POST", mem+"/v1/backups/database", "x:y", ""); status != 400 || errCode(m) != "not_file_backed" {
+		t.Fatalf("an in-memory database: %d %v", status, m)
+	}
+}
 
 func TestCopyNamespaceToPeer(t *testing.T) {
 	peers := &fakePeers{}

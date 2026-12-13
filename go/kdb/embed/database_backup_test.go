@@ -1,6 +1,8 @@
 package embed_test
 
 import (
+	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -160,5 +162,179 @@ func TestDatabaseBackupAndRestoreRoundTripsEveryNamespace(t *testing.T) {
 		if got := readBack(t, rt, ns, ids[ns]); !strings.Contains(got, ns) {
 			t.Fatalf("restored %s read back %q, want it to contain %q", ns, got, ns)
 		}
+	}
+}
+
+// A database that is being served is backed up as of one instant without stopping it: what is
+// written after the instant is settled - while the copying is still going on - is left out of
+// every namespace alike.
+func TestOnlineDatabaseBackupIsOfOneInstant(t *testing.T) {
+	root := t.TempDir()
+	host, err := embed.OpenFileHost(root, hostOpts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	namespaces := []string{"shop/orders", "shop/stock", "shop/users"}
+	rts := map[string]*embed.EmbeddedKdbRuntime{}
+	early, late := map[string]codec.UUID{}, map[string]codec.UUID{}
+	for _, ns := range namespaces {
+		rt, err := host.Namespace("shop", ns, schema.None())
+		if err != nil {
+			t.Fatalf("open %s: %v", ns, err)
+		}
+		rts[ns] = rt
+		early[ns] = put(t, rt, ns, `{"when":"before","ns":"`+ns+`"}`)
+	}
+	// Opened and never written to: nothing to back up, and that is not a failure.
+	if _, err := host.Namespace("shop", "shop/empty", schema.None()); err != nil {
+		t.Fatal(err)
+	}
+
+	store := &backup.DirStore{Root: filepath.Join(t.TempDir(), "backups")}
+	wrote := false
+	dm, skipped, err := backup.CreateDatabaseOnline(dirShim(t, root), append(namespaces, "shop/empty"), store, root,
+		backup.OnlineOptions{Heads: func() map[string]codec.Hash {
+			heads := map[string]codec.Hash{}
+			for ns, rt := range rts {
+				if h, err := rt.DAG.Head(); err == nil {
+					heads[ns] = h
+				}
+			}
+			return heads
+		}, Definitions: func(string) json.RawMessage {
+			// Called once the instant is settled and before the first namespace is copied: the
+			// moment a writer that never stopped would be writing.
+			if !wrote {
+				wrote = true
+				for _, ns := range namespaces {
+					late[ns] = put(t, rts[ns], ns, `{"when":"after","ns":"`+ns+`"}`)
+				}
+			}
+			return nil
+		}})
+	if err != nil {
+		t.Fatalf("online database backup: %v", err)
+	}
+	if len(dm.Entries) != len(namespaces) {
+		t.Fatalf("entries: %+v", dm.Entries)
+	}
+	if len(skipped) > 1 || (len(skipped) == 1 && skipped[0] != "shop/empty") {
+		t.Fatalf("skipped: %v", skipped)
+	}
+	results, err := backup.VerifyDatabase(store, dm.BackupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for ns, res := range results {
+		if !res.Clean() {
+			t.Fatalf("%s backup is not clean: %+v", ns, res.Problems)
+		}
+	}
+
+	out := t.TempDir()
+	outShim := dirShim(t, out)
+	for _, e := range dm.Entries {
+		fetchDir := t.TempDir()
+		if _, err := backup.FetchToDir(store, e.NamespaceID, e.BackupID, fetchDir); err != nil {
+			t.Fatalf("fetch %s: %v", e.NamespaceID, err)
+		}
+		sources := []recovery.Source{{Label: "backup", Shim: dirShim(t, fetchDir)}}
+		if _, err := recovery.HybridRestore(sources, e.NamespaceID, storage.CompressionZSTD, outShim); err != nil {
+			t.Fatalf("restore %s: %v", e.NamespaceID, err)
+		}
+	}
+	restored, err := embed.OpenFileHost(out, hostOpts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	for _, ns := range namespaces {
+		rt, err := restored.Namespace("shop", ns, schema.None())
+		if err != nil {
+			t.Fatalf("open restored %s: %v", ns, err)
+		}
+		if got := readBack(t, rt, ns, early[ns]); !strings.Contains(got, "before") {
+			t.Fatalf("%s lost a document written before the instant: %q", ns, got)
+		}
+		if got := readBack(t, rt, ns, late[ns]); got != "" {
+			t.Fatalf("%s holds a document written after the instant: %q", ns, got)
+		}
+		// And the live database still has it.
+		if got := readBack(t, rts[ns], ns, late[ns]); !strings.Contains(got, "after") {
+			t.Fatalf("the live %s lost its later document: %q", ns, got)
+		}
+	}
+}
+
+// The instant is found while writers run flat out: a head is read in no time, so two readings
+// agree between one commit and the next.
+func TestOnlineDatabaseBackupUnderSustainedWrites(t *testing.T) {
+	root := t.TempDir()
+	host, err := embed.OpenFileHost(root, hostOpts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	namespaces := []string{"shop/orders", "shop/stock"}
+	rts := map[string]*embed.EmbeddedKdbRuntime{}
+	for _, ns := range namespaces {
+		rt, err := host.Namespace("shop", ns, schema.None())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rts[ns] = rt
+		put(t, rt, ns, `{"n":0}`)
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 1; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			for _, ns := range namespaces {
+				if _, err := embed.PutJSONDocument(rts[ns], ns, fmt.Sprintf(`{"n":%d}`, i)); err != nil {
+					t.Errorf("write to %s: %v", ns, err)
+					return
+				}
+			}
+		}
+	}()
+	heads := func() map[string]codec.Hash {
+		out := map[string]codec.Hash{}
+		for ns, rt := range rts {
+			if h, err := rt.DAG.Head(); err == nil {
+				out[ns] = h
+			}
+		}
+		return out
+	}
+	store := &backup.DirStore{Root: filepath.Join(t.TempDir(), "backups")}
+	for i := 0; i < 3; i++ {
+		dm, _, err := backup.CreateDatabaseOnline(dirShim(t, root), namespaces, store, root, backup.OnlineOptions{Heads: heads})
+		if err != nil {
+			close(stop)
+			<-done
+			t.Fatalf("backup %d with writers running: %v", i, err)
+		}
+		results, err := backup.VerifyDatabase(store, dm.BackupID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for ns, res := range results {
+			if !res.Clean() {
+				t.Errorf("%s: %v", ns, res.Problems)
+			}
+		}
+	}
+	close(stop)
+	<-done
+	// Without heads the instant has to be read from the files, and is still found once the
+	// writers have stopped.
+	if _, _, err := backup.CreateDatabaseOnline(dirShim(t, root), namespaces, store, root, backup.OnlineOptions{}); err != nil {
+		t.Fatalf("backup of a quiet database, read from its files: %v", err)
 	}
 }

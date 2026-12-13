@@ -3005,8 +3005,11 @@ async function renderPerf() {
   state.perf = state.perf || [];
   const tick = async () => {
     const [p, m] = await Promise.all([api("/v1/ops/perf"), api("/v1/ops/metrics").catch((e) => ({ error: e.message }))]);
+    const counts = {};
+    for (const k of (p.wire && p.wire.kinds) || []) counts[k.kind] = k.count;
     state.perf.push({ t: Date.parse(p.at), heap: p.process.heapLiveBytes, mem: p.process.memoryTotalBytes,
-                      gor: p.process.goroutines, gc: p.process.gcCycles, alloc: p.process.allocatedBytes });
+                      gor: p.process.goroutines, gc: p.process.gcCycles, alloc: p.process.allocatedBytes,
+                      wire: (p.wire && p.wire.total) || 0, counts });
     if (state.perf.length > PERF_KEEP) state.perf.shift();
     if (state.tab === "perf") drawPerf(p, m);
   };
@@ -3023,7 +3026,15 @@ function drawPerf(p, metrics) {
     const dt = (x.t - s[i].t) / 1000;
     return dt > 0 ? (x[key] - s[i][key]) / dt : 0;
   });
-  const allocRate = rate("alloc"), gcRate = rate("gc").map((v) => v * 60);
+  const allocRate = rate("alloc"), gcRate = rate("gc").map((v) => v * 60), wireRate = rate("wire");
+  const wire = p.wire || { recorded: false };
+  // A kind's rate now: its count's change over the last interval.
+  const kindRate = (kind) => {
+    if (s.length < 2) return null;
+    const a = s[s.length - 2], b = s[s.length - 1], dt = (b.t - a.t) / 1000;
+    return dt > 0 ? ((b.counts[kind] || 0) - (a.counts[kind] || 0)) / dt : null;
+  };
+  const perSec = (v) => v === null ? "…" : (v >= 100 ? v.toFixed(0) : v.toFixed(1)) + "/s";
   const tile = (title, reading, series, hint) => el("div", { class: "col", style: "flex:1 1 200px" },
     el("div", { class: "card", title: hint }, el("h2", { text: title }),
       el("div", { class: "body" }, el("div", { style: "font-size:20px;font-weight:600", text: reading }), spark(series))));
@@ -3047,11 +3058,34 @@ function drawPerf(p, metrics) {
       tile("Memory in use", formatBytes(last.mem), s.map((x) => x.mem), "Everything the Go runtime has mapped and not released"),
       tile("Goroutines", String(last.gor), s.map((x) => x.gor), "Each connection and background loop is at least one"),
       tile("Allocation", lastOf(allocRate) === null ? "…" : formatBytes(lastOf(allocRate)) + "/s", allocRate, "How fast memory is being allocated; the GC's workload"),
-      tile("GC cycles", lastOf(gcRate) === null ? "…" : gcRate[gcRate.length - 1].toFixed(0) + "/min", gcRate, "Completed collections per minute")),
+      tile("GC cycles", lastOf(gcRate) === null ? "…" : gcRate[gcRate.length - 1].toFixed(0) + "/min", gcRate, "Completed collections per minute"),
+      wire.recorded ? tile("Client requests", perSec(lastOf(wireRate)), wireRate, "Requests from wire-protocol clients per second") : null),
     el("div", { class: "muted", style: "font-size:12px;margin:8px 2px 12px" },
       "Sampled every 2 seconds while this tab is open; the last " + s.length + " sample" + (s.length === 1 ? "" : "s") +
       " are drawn. " + p.process.cpus + " CPUs, GOMAXPROCS " + p.process.gomaxprocs + ", memory zone " +
       p.process.memoryZone + ", up " + Math.floor(p.uptimeSeconds / 60) + " min."),
+    el("div", { class: "card" }, el("h2", { text: "Application traffic" }),
+      !wire.recorded ? el("div", { class: "body muted", text: wire.note || "Not recorded." })
+        : !wire.kinds.length ? el("div", { class: "empty", text: "No client has sent a request since the service started." })
+        : grid(["Request", "Count", "Now", "Failed", "Mean", "p50", "p95", "p99", "Max"], wire.kinds.map((k) => el("tr", {},
+            el("td", {}, el("span", { class: "chip ref", text: k.kind })),
+            el("td", { class: "muted" }, k.count.toLocaleString()),
+            el("td", { class: "muted" }, perSec(kindRate(k.kind))),
+            el("td", {}, k.errors ? el("span", { class: "chip removed", text: k.errors.toLocaleString() }) : el("span", { class: "muted", text: "0" })),
+            [k.meanMs, k.p50Ms, k.p95Ms, k.p99Ms, k.maxMs].map((v) => el("td", {}, formatMs(v)))))),
+      wire.recorded ? el("div", { class: "body muted", style: "font-size:12px", text:
+        "Since " + formatTime(wire.since) + ". " + wire.note }) : null),
+    gap(),
+    wire.recorded && wire.slow.length ? el("div", { class: "card" },
+      el("h2", { text: "Slow client requests (over " + wire.slowThresholdMs + " ms): latest " + wire.slow.length + " of " + wire.slowTotal.toLocaleString() }),
+      grid(["Request", "Namespace", "Took", "When", "Statement"], wire.slow.map((o) => el("tr",
+          o.detail ? { class: "pick", title: "Open in the SQL tab", onclick: () => { state.sqlText = o.detail.replace(/…$/, ""); switchNamespace(o.namespace || state.ns, "sql"); } } : {},
+        el("td", {}, el("span", { class: "chip" + (o.failed ? " removed" : ""), text: o.failed ? o.kind + " failed" : o.kind })),
+        el("td", { class: "muted" }, o.namespace || "—"),
+        el("td", {}, formatMs(o.elapsedMs)),
+        el("td", { class: "muted" }, formatTime(o.when)),
+        el("td", { class: "cell" }, o.detail ? el("code", { text: o.detail }) : el("span", { class: "muted", text: "—" })))))) : null,
+    wire.recorded && wire.slow.length ? gap() : null,
     el("div", { class: "card" }, el("h2", { text: "Statements run through this control plane" }),
       l.count
         ? grid(["Remembered", "Min", "Mean", "p50", "p95", "p99", "Max"], [el("tr", {},
@@ -3075,12 +3109,37 @@ async function renderReplication() {
     soft(api("/v1/peers")), soft(api("/v1/placement")), soft(api(nsPath("/conflicts")))]);
   const redraw = renderReplication;
   const enc = encodeURIComponent;
+  const origins = peers.origins || {};
+  const canEditPeers = state.canWrite && peers.editable;
+  const addPeer = async () => {
+    const v = await ask("Replicate with another node", [
+      { key: "name", label: "Name", placeholder: "standby", hint: "How this peer is called here." },
+      { key: "addr", label: "Address", placeholder: "tcp://other-host:4242", hint: "The other node's --peer-addr listener. tcps:// for TLS." },
+      { key: "namespaces", label: "Namespaces to copy", value: state.ns, hint: "Separate several with spaces. A pattern such as app/* selects every namespace under app." },
+      { key: "mode", label: "Direction", type: "select", options: [["push", "push — this node to that one"], ["pull", "pull — that node to this one"], ["both", "both ways"]] },
+      { key: "create", label: "Namespaces this node does not hold yet", type: "select", options: [["", "leave them"], ["true", "create them here (pull or both)"]] },
+      { key: "user", label: "User on the other node (optional)" },
+      { key: "passwordEnv", label: "Environment variable holding its password (optional)", placeholder: "KDB_STANDBY_PASSWORD",
+        hint: "The name of a variable set for this service's process. The password itself is never typed here, sent or stored." },
+    ], "Start replicating", "Replication starts at once and is saved, so it is still configured after a restart.");
+    if (!v) return;
+    await attempt(async () => (await api("/v1/peers", jsonReq("POST", {
+      name: v.name.trim(), addr: v.addr.trim(), namespaces: v.namespaces.split(/[\s,]+/).filter(Boolean), mode: v.mode,
+      create: v.create === "true", user: v.user.trim(), passwordEnv: v.passwordEnv.trim() }))).note, redraw);
+  };
+  const removePeer = (name) => {
+    if (!confirm("Stop replicating with " + name + "?\n\nWhat was already copied stays on both nodes.")) return;
+    attempt(async () => (await api("/v1/peers/" + enc(name), { method: "DELETE" })).note, redraw);
+  };
 
   const peerCard = (p) => {
     const st = p.State || {}, perNS = Object.entries(st.namespaces || {});
     const covers = (p.Namespaces || []).includes(state.ns);
     return el("div", { class: "card", style: "margin-bottom:12px" },
-      el("h2", {}, p.Name, " ", el("span", { class: "chip " + (p.Failing ? "removed" : "added"), text: p.Failing ? "failing" : "healthy" })),
+      el("h2", {}, p.Name, " ", el("span", { class: "chip " + (p.Failing ? "removed" : "added"), text: p.Failing ? "failing" : "healthy" }),
+        origins[p.Name] ? el("span", { class: "chip", style: "margin-left:6px",
+          title: origins[p.Name] === "config" ? "Named by --peer in the service's configuration" : "Added while the service ran; saved in the data directory",
+          text: origins[p.Name] === "config" ? "from configuration" : "added here" }) : null),
       el("div", { class: "body" },
         el("dl", { class: "kv" },
           el("dt", { text: "address" }), el("dd", {}, el("code", { text: p.Addr })),
@@ -3099,7 +3158,9 @@ async function renderReplication() {
             ? el("button", { class: "act", text: "Stop copying " + state.ns, onclick: () => attempt(async () =>
                 (await api("/v1/peers/" + enc(p.Name) + "/namespaces/" + enc(state.ns), { method: "DELETE" })).note, redraw) })
             : el("button", { class: "act", text: "Copy " + state.ns + " to this node", onclick: () => attempt(async () =>
-                (await api("/v1/peers/" + enc(p.Name) + "/namespaces/" + enc(state.ns), { method: "PUT" })).note, redraw) })) : null),
+                (await api("/v1/peers/" + enc(p.Name) + "/namespaces/" + enc(state.ns), { method: "PUT" })).note, redraw) }),
+          canEditPeers && origins[p.Name] === "runtime"
+            ? el("button", { class: "act", text: "Remove peer…", onclick: () => removePeer(p.Name) }) : null) : null),
       perNS.length ? grid(["Namespace", "Last sync", "Pulled", "Pushed", "Conflicts", "Here / there", "Error"],
         perNS.map(([ns, n]) => el("tr", {},
           el("td", {}, el("code", { text: ns })),
@@ -3117,12 +3178,15 @@ async function renderReplication() {
     peers.error ? el("div", { class: "err", text: peers.error })
       : !(peers.peers || []).length
         ? el("div", { class: "card" }, el("h2", { text: "Peers" }), el("div", { class: "body" },
-            el("div", { class: "muted" }, "This server replicates with no other node. A peer is named at startup:"),
-            el("pre", { class: "doc", text: "kdb-service ... --peer name=standby,addr=tcp://other-host:4242,namespaces=app/*,mode=push,interval=30s" }),
-            el("div", { class: "muted", style: "font-size:12px", text:
-              "Adding a peer while the service runs is not built yet. Once one is configured, this tab " +
-              "shows its progress and can copy further namespaces to it without a restart." })))
+            el("div", { class: "muted" }, "This server replicates with no other node."),
+            canEditPeers ? null : el("div", { class: "muted", style: "font-size:12px;margin-top:6px", text: state.canWrite
+              ? "This process cannot change its peers while it runs; name one at startup with --peer."
+              : "Adding one needs the service started with --control-write." })))
         : peers.peers.map(peerCard),
+    canEditPeers ? el("div", { style: "margin:0 0 12px" },
+      el("button", { class: "act", text: "Add a peer…", onclick: addPeer }),
+      el("span", { class: "muted", style: "font-size:12px;margin-left:10px", text:
+        "Start copying to, or from, another KDB node without restarting this one." })) : null,
     gap(),
     el("div", { class: "card" }, el("h2", { text: "Conflicts in " + state.ns }),
       conflicts.error ? el("div", { class: "body muted", text: conflicts.error })
@@ -3141,15 +3205,15 @@ async function renderReplication() {
       el("div", { class: "body" },
         el("div", { style: "font-weight:600", text: "With replication (no downtime)" }),
         el("ol", { style: "margin:6px 0 14px;padding-left:20px" },
-          el("li", { text: "Start the new node with --peer-addr, and name it here with --peer ...,mode=push." }),
+          el("li", { text: "Start the new node with --peer-addr, then press “Add a peer” above with direction push." }),
           el("li", { text: "Watch this tab until every namespace shows “in step”." }),
           el("li", { text: "Drain this server (Ops tab) so no new write lands here, and press Sync now once more." }),
           el("li", { text: "Point clients at the new node." })),
         el("div", { style: "font-weight:600", text: "With a backup (a copy at one instant)" }),
         el("ol", { style: "margin:6px 0 0;padding-left:20px" },
-          el("li", { text: "Recovery tab: Back up every namespace. Verify each backup." }),
-          el("li", {}, "Copy the backup directory to the new host and restore each namespace there: ",
-            el("code", { text: "kdb-inspect restore --namespace NS --from-backup DIR --backup-id ID --out NEW_DATA_DIR" }), "."),
+          el("li", { text: "Recovery tab: Back up the whole database, then verify it." }),
+          el("li", {}, "Copy the backup directory to the new host and restore it there: ",
+            el("code", { text: "kdb-inspect restore --database-backup-id ID --from-backup DIR --out NEW_DATA_DIR" }), "."),
           el("li", { text: "Start the service on the new host over that data directory." })))));
 }
 
@@ -3222,12 +3286,12 @@ async function renderProcedures() {
     const t = text.trim();
     return { doc: t === "" ? null : JSON.parse(t), timestampMicros: Number(at) || 0, nodeId: who, commit: who + "-sample" };
   };
-  const trace = async () => {
-    keep(); pr.error = null; pr.result = null;
+  const trace = async (steps) => {
+    keep(); pr.error = null; pr.result = null; pr.stepAt = 0;
     try {
       const b = pr.base.trim();
       pr.result = await api(nsPath("/procedures/trace"), jsonReq("POST", {
-        source: pr.source, mode: pr.mode, base: b === "" ? null : JSON.parse(b),
+        source: pr.source, mode: pr.mode, steps: steps === true, base: b === "" ? null : JSON.parse(b),
         local: side(pr.local, pr.localAt, "node-local"), remote: side(pr.remote, pr.remoteAt, "node-remote") }));
     } catch (e) { pr.error = e.message; }
     await renderProcedures();
@@ -3261,6 +3325,8 @@ async function renderProcedures() {
   const r = pr.result;
   const show = (v) => v === undefined ? "—" : JSON.stringify(v);
   const resultCards = !r ? [] : [
+    r.steps ? stepperCard(r, pr) : null,
+    r.steps ? gap() : null,
     el("div", { class: "card" }, el("h2", { text: "Outcome" }),
       el("div", { class: "body" },
         r.ok
@@ -3315,7 +3381,8 @@ async function renderProcedures() {
             !(list.procedures || []).length ? el("span", { class: "muted", style: "font-size:12px", text: "No procedures are stored in " + state.ns + " yet." }) : null),
           source,
           el("div", { style: "margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center" },
-            el("button", { class: "act", text: "Trace", onclick: trace }), mode,
+            el("button", { class: "act", text: "Trace", title: "Run it once and show what it read, logged and returned", onclick: () => trace(false) }),
+            el("button", { class: "act", text: "Step through", title: "Run it once, recording every statement, then walk through the run line by line", onclick: () => trace(true) }), mode,
             state.canWrite && !isStagedNs(state.ns) ? el("button", { class: "act", text: "Store…", onclick: save }) : null)))),
       el("div", { class: "col" }, el("div", { class: "card" }, el("h2", { text: "Sample conflict" }),
         el("div", { class: "body" },
@@ -3330,46 +3397,126 @@ async function renderProcedures() {
         el("code", { text: '{take:"local"|"remote"}' }), ", ", el("code", { text: "{doc:{…}}" }), ", ",
         el("code", { text: '{fork:{keep:"local"|"remote"}}' }), ", ", el("code", { text: "{delete:true}" }), " or ", el("code", { text: "{defer:true}" }),
         ". Trace runs it here against the sample conflict and shows the argument it was given, every database read with its " +
-        "result and timing, what it logged, and how the server reads what it returned. Tracing source you typed needs a write " +
+        "result and timing, what it logged, and how the server reads what it returned. Step through also records every " +
+        "statement and the variables at each, so you can walk the run line by line. Tracing source you typed needs a write " +
         "grant on the namespace, the same grant that would let you store it.")));
+}
+
+// stepperCard walks through a recorded run: the source with the statement about to run marked,
+// and the variables as they stood there. The run is over by the time this is drawn, so stepping
+// goes backward as easily as forward.
+function stepperCard(r, pr) {
+  const steps = r.steps, lines = (r.source || "").split("\n");
+  const card = el("div", { class: "card" });
+  if (!steps.length) {
+    card.append(el("h2", { text: "Step through" }), el("div", { class: "empty", text: "No statement ran." }));
+    return card;
+  }
+  const ran = {};
+  for (const st of steps) ran[st.line] = (ran[st.line] || 0) + 1;
+  const draw = () => {
+    const at = Math.max(0, Math.min(steps.length - 1, pr.stepAt || 0)), cur = steps[at];
+    pr.stepAt = at;
+    // The variables at this step: every change up to and including it.
+    const vars = {};
+    for (let i = 0; i <= at; i++) Object.assign(vars, steps[i].changed || {});
+    const go = (n) => { pr.stepAt = n; draw(); };
+    // The buttons are redrawn with everything else, so focus moves to the card: the arrow keys
+    // then keep stepping from where a click left off.
+    const btn = (text, title, n, off) => { const b = el("button", { class: "act", title, text, onclick: () => { go(n); card.focus({ preventScroll: true }); } }); b.disabled = off; return b; };
+    const slider = el("input", { type: "range", min: "0", max: String(steps.length - 1), value: String(at), style: "flex:1 1 160px" });
+    slider.addEventListener("input", () => go(Number(slider.value)));
+    const code = el("div", { style: "font-family:var(--mono,ui-monospace,monospace);font-size:12px;overflow:auto;max-height:420px;border:1px solid var(--border);border-radius:6px" },
+      lines.map((text, i) => {
+        const n = i + 1, here = n === cur.line;
+        const row = el("div", { style: "display:flex;white-space:pre;cursor:" + (ran[n] ? "pointer" : "default") + (here ? ";background:rgba(240,180,40,.28);font-weight:600" : ""),
+            title: ran[n] ? "Ran " + ran[n] + " time" + (ran[n] === 1 ? "" : "s") + ". Click for the next time it runs." : "Did not run" },
+          el("span", { style: "flex:0 0 22px;text-align:center", text: here ? "▶" : "" }),
+          el("span", { class: "muted", style: "flex:0 0 34px;text-align:right;padding-right:10px;user-select:none" + (ran[n] ? "" : ";opacity:.45"), text: String(n) }),
+          el("span", { style: ran[n] ? "" : "opacity:.5", text: text || " " }));
+        if (ran[n]) row.addEventListener("click", () => {
+          // The next step on this line after the current one, wrapping to the first.
+          let next = steps.findIndex((st, k) => k > at && st.line === n);
+          if (next < 0) next = steps.findIndex((st) => st.line === n);
+          go(next);
+        });
+        if (here) setTimeout(() => row.scrollIntoView({ block: "nearest" }), 0);
+        return row;
+      }));
+    const names = Object.keys(vars).sort();
+    card.replaceChildren(
+      el("h2", { text: "Step through" }),
+      el("div", { class: "body" },
+        el("div", { style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px" },
+          btn("⏮", "First statement", 0, at === 0), btn("◀ Back", "The statement before", at - 1, at === 0),
+          btn("Next ▶", "The next statement", at + 1, at === steps.length - 1), btn("⏭", "Last statement", steps.length - 1, at === steps.length - 1),
+          slider,
+          el("span", { class: "muted", style: "font-size:12px", text: "Step " + (at + 1) + " of " + steps.length + ", about to run line " + cur.line })),
+        r.stepsTruncated ? el("div", { class: "warn", text: "The run made more statements than are kept; only the first " + steps.length + " are shown. It ran to the end regardless." }) : null,
+        el("div", { class: "row" },
+          el("div", { class: "col", style: "flex:2 1 380px" }, code),
+          el("div", { class: "col", style: "flex:1 1 240px" },
+            names.length
+              ? grid(["Variable", "Value here"], names.map((n) => {
+                  const changed = cur.changed && n in cur.changed;
+                  return el("tr", { title: changed ? "Changed by the statement before this one" : "" },
+                    el("td", {}, el("code", { text: n }), changed ? el("span", { class: "chip added", style: "margin-left:6px", text: "changed" }) : null),
+                    el("td", { class: "cell" }, el("code", { title: vars[n], text: vars[n] })));
+                }))
+              : el("div", { class: "empty", text: "No variable holds a value yet." }))),
+        el("div", { class: "muted", style: "font-size:12px;margin-top:8px", text:
+          "The procedure ran once, to the end, and every statement was recorded; this walks through that record. " +
+          "The marked line has not run yet: the values are what it will see. Functions are not listed." })));
+  };
+  draw();
+  card.tabIndex = 0;
+  card.addEventListener("keydown", (e) => {
+    if (e.target.tagName === "INPUT") return;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); pr.stepAt = (pr.stepAt || 0) + 1; draw(); }
+    if (e.key === "ArrowLeft" || e.key === "ArrowUp") { e.preventDefault(); pr.stepAt = (pr.stepAt || 0) - 1; draw(); }
+  });
+  return card;
 }
 
 // ---- Back up every namespace --------------------------------------------------------------
 
 function backupAllSection(backups) {
-  if (!state.canWrite || (backups && backups.unavailable) || state.at) return null;
-  const run = async () => {
-    const targets = state.namespaces.map((n) => n.id).filter((id) => !isStagedNs(id));
-    if (!confirm("Back up " + targets.length + " namespace" + (targets.length === 1 ? "" : "s") + "?\n\n"
-        + "A restore point is saved first, naming one instant across all of them, then each is backed up in turn.")) return;
-    const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
-    const lines = [];
-    try {
-      await api("/v1/restore-points", jsonReq("POST", { name: "backup-" + stamp, message: "before backing up every namespace" }));
-      lines.push("Restore point backup-" + stamp + " saved.");
-    } catch (e) { lines.push("No restore point was saved (" + e.message + "); the backups below are each consistent on their own."); }
-    let failed = 0, empty = 0;
-    for (const id of targets) {
-      try {
-        const made = await api("/v1/ns/" + encodeURIComponent(id) + "/backups", jsonReq("POST", {}));
-        lines.push(id + ": backup " + made.backupId.slice(0, 8) + ", " + formatBytes(made.sizeBytes));
-      } catch (e) {
-        // A namespace nothing has been written to has no log yet, so there is nothing to copy.
-        if (/has no delta segments/.test(e.message)) { empty++; lines.push(id + ": empty, nothing to back up"); }
-        else { failed++; lines.push(id + ": FAILED — " + e.message); }
-      }
-    }
-    await renderRecovery();
-    flash((failed ? failed + " of " + targets.length + " backups failed. "
-      : (targets.length - empty) + " namespace" + (targets.length - empty === 1 ? "" : "s") + " backed up. ") + lines.join(" · "));
+  if ((backups && backups.unavailable) || state.at) return null;
+  const body = el("div", { class: "body" }, el("div", { class: "muted", text: "Loading…" }));
+  const draw = async () => {
+    let list;
+    try { list = await api("/v1/backups/database"); }
+    catch (e) { body.replaceChildren(el("div", { class: "muted", text: e.message })); return; }
+    const run = () => attempt(async () => {
+      const made = await api("/v1/backups/database", { method: "POST" });
+      return "Database backup " + made.backupId.slice(0, 8) + " made in " + formatMs(made.elapsedMs) + ": " +
+        made.namespaces.length + " namespace" + (made.namespaces.length === 1 ? "" : "s") +
+        (made.skippedEmpty.length ? " (" + made.skippedEmpty.join(", ") + " empty, nothing to back up)" : "") +
+        ". Restore with: " + made.restoreWith;
+    }, draw);
+    const verify = (id) => attempt(async () => {
+      const v = await api("/v1/backups/database/" + encodeURIComponent(id) + "/verify", { method: "POST" });
+      if (!v.clean) throw new Error("Backup " + id.slice(0, 8) + " is damaged: " + JSON.stringify(v.problems));
+      return "Backup " + id.slice(0, 8) + " verified: " + v.objects + " objects across " + v.namespaces + " namespaces match their manifests.";
+    }, draw);
+    body.replaceChildren(
+      state.canWrite ? el("button", { class: "act", text: "Back up the whole database", onclick: run }) : null,
+      el("div", { class: "muted", style: "font-size:12px;margin:8px 0", text:
+        "Every namespace as of one instant, under one id, taken while the database is served and without pausing writes. " +
+        "A namespace backup, above, is of that namespace alone; several of those made one after another are of several " +
+        "different moments. Verify a backup before relying on it." }),
+      list.backups.length
+        ? grid(["Database backup", "Made", "Namespaces", "Restore with", ""], list.backups.map((b) => el("tr", {},
+            el("td", {}, el("code", { title: b.backupId, text: b.backupId.slice(0, 8) }), b.problem ? el("span", { class: "chip removed", style: "margin-left:6px", title: b.problem, text: "unreadable" }) : null),
+            el("td", { class: "muted" }, b.createdAt ? formatTime(b.createdAt) : "—"),
+            el("td", { class: "muted", title: b.namespaces.map((n) => n.namespaceId).join("\n") }, String(b.namespaces.length)),
+            el("td", { class: "cell" }, el("code", { style: "user-select:all", text:
+              "kdb-inspect restore --database-backup-id " + b.backupId + " --from-backup " + list.directory + " --out NEW_DATA_DIR" })),
+            el("td", {}, el("button", { class: "act", text: "Verify", onclick: () => verify(b.backupId) })))))
+        : el("div", { class: "muted", text: "No database backup has been made yet." }));
   };
-  return el("div", { class: "card" }, el("h2", { text: "Whole database" }),
-    el("div", { class: "body" },
-      el("button", { class: "act", text: "Back up every namespace…", onclick: run }),
-      el("div", { class: "muted", style: "font-size:12px;margin-top:8px", text:
-        "Saves a restore point, then backs up each of the " + state.namespaces.length + " namespaces this server has open. " +
-        "Each backup is consistent on its own; the restore point names the instant they belong to. Verify them afterwards — " +
-        "an unverified backup is a guess." })));
+  draw();
+  return el("div", { class: "card" }, el("h2", { text: "Whole database" }), body);
 }
 
 // ---- Connecting an AI assistant -----------------------------------------------------------

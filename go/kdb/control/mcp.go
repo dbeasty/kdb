@@ -244,7 +244,7 @@ var mcpTools = []mcpTool{
 		})},
 
 	// --- performance ---------------------------------------------------------------------------
-	{name: "kdb_performance", description: "One sample of process health (heap, memory, goroutines, GC, allocation volume) and the statements recently run through the control plane with their latency summary and the slowest ones.",
+	{name: "kdb_performance", description: "One sample of process health (heap, memory, goroutines, GC, allocation volume); under \"wire\", what application clients have been doing since the process started - per kind of request (select, write, commit, get, upsert...) the count, errors, mean, p50/p95/p99 and max latency, and the slowest recent requests with their SQL; and the statements recently run through the control plane.",
 		build: mcpGet(fixed("/v1/ops/perf"))},
 	{name: "kdb_write_path_metrics", description: "Write-path stage latencies (lock wait, durability sync, tree rebuild) with what each being slow means.",
 		build: mcpGet(fixed("/v1/ops/metrics"))},
@@ -273,6 +273,18 @@ var mcpTools = []mcpTool{
 			id, err := a.need("backupId")
 			return mcpCall{method: http.MethodPost, path: a.ns(s, "/backups/"+url.PathEscape(id)+"/verify")}, err
 		}},
+	{name: "kdb_backup_database", description: "Back up the whole database - every namespace as of one instant, under one id - while it is being served, without pausing writers. Refuses with too_busy if writes never pause long enough to find an instant. The result says how to restore it.",
+		write: true, build: func(*Server, mcpArgs) (mcpCall, error) {
+			return mcpCall{method: http.MethodPost, path: "/v1/backups/database"}, nil
+		}},
+	{name: "kdb_list_database_backups", description: "The whole-database backups in the backup directory, newest first, with the namespaces each holds.",
+		build: mcpGet(fixed("/v1/backups/database"))},
+	{name: "kdb_verify_database_backup", description: "Re-read every object of a whole-database backup and check it against its manifests.",
+		props: map[string]any{"backupId": pString}, required: []string{"backupId"},
+		build: func(s *Server, a mcpArgs) (mcpCall, error) {
+			id, err := a.need("backupId")
+			return mcpCall{method: http.MethodPost, path: "/v1/backups/database/" + url.PathEscape(id) + "/verify"}, err
+		}},
 	{name: "kdb_list_restore_points", description: "Restore points: instants named across every namespace at once.",
 		build: mcpGet(fixed("/v1/restore-points"))},
 	{name: "kdb_create_restore_point", description: "Name the current instant in every namespace, so the whole database can later be read at, or put back to, this point. (Putting it back is not available as a tool; a person does that in the UI.)",
@@ -291,7 +303,29 @@ var mcpTools = []mcpTool{
 			p, err := a.need("peer")
 			return mcpCall{method: http.MethodPost, path: "/v1/peers/" + url.PathEscape(p) + "/sync"}, err
 		}},
-	{name: "kdb_replicate_namespace", description: "Start copying a namespace to an already-configured peer (stop=true stops it). The change lasts until the service restarts.",
+	{name: "kdb_add_peer", description: "Start replicating to (or from) another KDB node that was not configured at startup. It syncs at once and is saved, so it survives a restart. A password or token is never passed here: name the environment variable of the service process that holds it.",
+		props: map[string]any{"name": desc("A short name for the peer, e.g. standby."),
+			"addr":        desc("The other node's peer-sync listener: tcp://host:port or tcps://host:port."),
+			"namespaces":  map[string]any{"type": "array", "items": pString, "description": "Namespace ids or patterns to copy, e.g. [\"app/orders\"] or [\"app/*\"]."},
+			"mode":        map[string]any{"type": "string", "enum": []string{"push", "pull", "both"}, "description": "push: this node to the peer. pull: the peer to this node. both (default)."},
+			"interval":    desc("How often to sync when nothing triggers one, e.g. 30s (the default)."),
+			"user":        pString,
+			"passwordEnv": desc("Name of the environment variable holding the password."),
+			"tokenEnv":    desc("Name of the environment variable holding a bearer token."),
+			"create":      map[string]any{"type": "boolean", "description": "Let a pull create a namespace this node does not hold yet."},
+			"bootstrap":   map[string]any{"type": "string", "enum": []string{"history", "snapshot"}}},
+		required: []string{"name", "addr", "namespaces"}, write: true,
+		build: func(s *Server, a mcpArgs) (mcpCall, error) {
+			return mcpCall{method: http.MethodPost, path: "/v1/peers",
+				body: a.pick("name", "addr", "namespaces", "mode", "interval", "user", "passwordEnv", "tokenEnv", "create", "bootstrap")}, nil
+		}},
+	{name: "kdb_remove_peer", description: "Stop replicating with a peer that was added while the service ran. What was copied stays on both nodes. A peer named in the service's own configuration cannot be removed here.",
+		props: map[string]any{"peer": desc("The peer's name, from kdb_peers.")}, required: []string{"peer"}, write: true,
+		build: func(s *Server, a mcpArgs) (mcpCall, error) {
+			p, err := a.need("peer")
+			return mcpCall{method: http.MethodDelete, path: "/v1/peers/" + url.PathEscape(p)}, err
+		}},
+	{name: "kdb_replicate_namespace", description: "Start copying a namespace to an existing peer (stop=true stops it). The change is saved and survives a restart.",
 		props: map[string]any{"peer": pString, "namespace": desc("Namespace id or pattern, e.g. app/orders or app/*."),
 			"stop": map[string]any{"type": "boolean"}},
 		required: []string{"peer", "namespace"}, write: true,
@@ -321,15 +355,17 @@ var mcpTools = []mcpTool{
 		})},
 	{name: "kdb_trace_procedure", description: "Trial-run a conflict procedure against a sample conflict and see everything it did: the argument it received (including the computed list of differing fields), each kdb.get and kdb.query with its result and timing, kdb.log output, the value returned, and how the server reads that as a decision. Nothing is written and the decision is not applied. Give name for a stored procedure, or source to try new code (source needs a write grant).",
 		props: map[string]any{"namespace": pNS, "name": pString,
-			"source": desc("JavaScript defining function main(conflict) that returns one of {take:'local'|'remote'}, {doc:{...}}, {fork:{keep:'local'|'remote'}}, {delete:true}, {defer:true}."),
-			"mode":   map[string]any{"type": "string", "enum": []string{"read", "pure"}, "description": "read (default): may call kdb.get, kdb.query, kdb.log. pure: as inside a merge, no kdb object."},
-			"docId":  pString,
-			"base":   map[string]any{"type": "object", "description": "The document both sides last agreed on; omit if it did not exist."},
-			"local":  map[string]any{"type": "object", "description": "{doc, nodeId, commit, timestampMicros}; doc null means this side deleted it."},
-			"remote": map[string]any{"type": "object", "description": "{doc, nodeId, commit, timestampMicros}; doc null means this side deleted it."}},
+			"source":   desc("JavaScript defining function main(conflict) that returns one of {take:'local'|'remote'}, {doc:{...}}, {fork:{keep:'local'|'remote'}}, {delete:true}, {defer:true}."),
+			"mode":     map[string]any{"type": "string", "enum": []string{"read", "pure"}, "description": "read (default): may call kdb.get, kdb.query, kdb.log. pure: as inside a merge, no kdb object."},
+			"docId":    pString,
+			"base":     map[string]any{"type": "object", "description": "The document both sides last agreed on; omit if it did not exist."},
+			"local":    map[string]any{"type": "object", "description": "{doc, nodeId, commit, timestampMicros}; doc null means this side deleted it."},
+			"remote":   map[string]any{"type": "object", "description": "{doc, nodeId, commit, timestampMicros}; doc null means this side deleted it."},
+			"steps":    map[string]any{"type": "boolean", "description": "Also record every statement as it runs: its line, its source text, and the variables whose values changed. Use this to see why a procedure took the branch it did."},
+			"maxSteps": map[string]any{"type": "integer", "description": "How many steps to keep (default 500, at most 5000)."}},
 		build: func(s *Server, a mcpArgs) (mcpCall, error) {
 			return mcpCall{method: http.MethodPost, path: a.ns(s, "/procedures/trace"),
-				body: a.pick("name", "source", "mode", "docId", "base", "local", "remote")}, nil
+				body: a.pick("name", "source", "mode", "docId", "base", "local", "remote", "steps", "maxSteps")}, nil
 		}},
 
 	// --- users, roles, tokens ------------------------------------------------------------------

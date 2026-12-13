@@ -98,10 +98,48 @@ type Manifest struct {
 	Definitions json.RawMessage `json:"definitions,omitempty"`
 }
 
+// ErrNoLog is why a namespace nothing has been written to cannot be backed up: it has no log yet.
+var ErrNoLog = errors.New("no delta segments")
+
 // CreateOptions tunes CreateWithOptions.
 type CreateOptions struct {
 	// Definitions is stored verbatim in the manifest (Manifest.Definitions).
 	Definitions json.RawMessage
+	// Cut, when set, backs the log up as it stood at an earlier moment rather than as it stands
+	// now: nothing after the cut is included. It is how several namespaces that are still being
+	// written are captured as of one instant (CreateDatabaseOnline).
+	Cut *Cut
+}
+
+// Cut is a point in a namespace's log. The log only grows by appending, so everything before a
+// cut is unchanged later. It is named one of two ways.
+type Cut struct {
+	// Sequence and Bytes name it by position: the newest segment at some moment, and the length
+	// of that segment's verified prefix then. Reading it means reading that segment
+	// (CaptureCut), which suits a namespace nobody is writing to.
+	Sequence int64
+	Bytes    int
+	// Head, with ByHead set, names it by commit instead: the log up to and including the frame
+	// that holds this commit. A commit is logged after its parents, so that is the commit and
+	// its whole history. Reading a namespace's head is instant, which is what lets a namespace
+	// that is being written to be captured at all.
+	Head   codec.Hash
+	ByHead bool
+}
+
+// CaptureCut reads where namespaceID's log ends now. ok is false for a namespace with no log yet,
+// which has nothing to back up.
+func CaptureCut(shim storage.PlatformIOShim, namespaceID string) (cut Cut, ok bool, err error) {
+	seqs, err := integrity.ListSequencedSegments(shim, namespaceID)
+	if err != nil || len(seqs) == 0 {
+		return Cut{}, false, err
+	}
+	last := seqs[len(seqs)-1]
+	prefix, _, err := integrity.VerifiedSegmentPrefix(shim, namespaceID, last)
+	if err != nil {
+		return Cut{}, false, err
+	}
+	return Cut{Sequence: last, Bytes: len(prefix)}, true, nil
 }
 
 // ManifestKey returns the object key a backup's manifest lives at.
@@ -132,8 +170,18 @@ func CreateWithOptions(shim storage.PlatformIOShim, namespaceID string, store Ob
 	if err != nil {
 		return nil, err
 	}
+	if opts.Cut != nil && !opts.Cut.ByHead {
+		// Segments begun after the cut hold only what was written after it.
+		kept := seqs[:0:0]
+		for _, seq := range seqs {
+			if seq <= opts.Cut.Sequence {
+				kept = append(kept, seq)
+			}
+		}
+		seqs = kept
+	}
 	if len(seqs) == 0 {
-		return nil, fmt.Errorf("backup: namespace %s has no delta segments", namespaceID)
+		return nil, fmt.Errorf("backup: namespace %s has %w", namespaceID, ErrNoLog)
 	}
 
 	var base *Manifest
@@ -181,6 +229,8 @@ func CreateWithOptions(shim storage.PlatformIOShim, namespaceID string, store Ob
 	// and all, in memory for the length of the backup (plan bug 4).
 	heads := newLogTips()
 	prefixLen := make([]int, len(seqs))
+	byHead := opts.Cut != nil && opts.Cut.ByHead
+	headAt := -1
 	for i, seq := range seqs {
 		prefix, commits, err := integrity.VerifiedSegmentPrefix(shim, namespaceID, seq)
 		if err != nil {
@@ -195,9 +245,44 @@ func CreateWithOptions(shim storage.PlatformIOShim, namespaceID string, store Ob
 			return nil, fmt.Errorf("backup: segment %d: %w", seq, err)
 		}
 		prefixLen[i] = len(prefix)
+		if byHead {
+			for j, c := range commits {
+				if c.CommitHash != opts.Cut.Head {
+					continue
+				}
+				headAt = i
+				if j+1 < len(commits) {
+					// The next commit's frame is where this one's ends.
+					prefixLen[i] = commits[j+1].FrameOffset
+				}
+				break
+			}
+		} else if opts.Cut != nil && seq == opts.Cut.Sequence {
+			if len(prefix) < opts.Cut.Bytes {
+				return nil, fmt.Errorf("backup: segment %d is %d bytes, shorter than the %d it held when the backup's instant was taken",
+					seq, len(prefix), opts.Cut.Bytes)
+			}
+			// The cut is the end of a frame, so the frames before it are exactly the commits
+			// that existed then.
+			prefixLen[i] = opts.Cut.Bytes
+		}
 		for _, c := range commits {
+			if c.FrameOffset >= prefixLen[i] {
+				break
+			}
 			heads.add(c.CommitHash, c.Commit.ParentHashes)
 		}
+		if headAt == i {
+			break
+		}
+	}
+	if byHead {
+		if headAt < 0 {
+			return nil, fmt.Errorf("backup: commit %s, the head of %s when the backup's instant was taken, is not in its log",
+				opts.Cut.Head.Hex(), namespaceID)
+		}
+		// Segments after the one holding the head hold only what came later.
+		seqs, prefixLen = seqs[:headAt+1], prefixLen[:headAt+1]
 	}
 
 	// Every segment except the highest-sequence one is sealed (the writer only ever appends to

@@ -575,7 +575,15 @@ func (h *sqlWireConnHandler) dispatchRecovering(message wire.Message) (reply wir
 		)
 		reply = internalErrorReply(message)
 	}()
-	return h.dispatch(message)
+	stats := h.runtime.Operations
+	if stats == nil {
+		return h.dispatch(message)
+	}
+	start := time.Now()
+	reply = h.dispatch(message)
+	stats.record(opKindOf(message), time.Since(start), replyFailed(reply),
+		func() (string, string) { return slowDetail(message) })
+	return reply
 }
 
 // internalErrorReply builds the response for a request whose handler panicked, preserving the

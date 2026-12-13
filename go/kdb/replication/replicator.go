@@ -55,12 +55,16 @@ type Config struct {
 
 // Replicator runs one sync loop per configured peer.
 type Replicator struct {
-	cfg   Config
-	loops map[string]*peerLoop
-	order []string
-	wg    sync.WaitGroup
-	stop  chan struct{}
-	once  sync.Once
+	cfg Config
+	// peersMu guards loops, order and started: peers are added and removed while the replicator
+	// runs (AddPeer, RemovePeer). Everything else reads them through loop and loopList.
+	peersMu sync.RWMutex
+	loops   map[string]*peerLoop
+	order   []string
+	started bool
+	wg      sync.WaitGroup
+	stop    chan struct{}
+	once    sync.Once
 
 	// snapshotFirst is closed once every peer that bootstraps by snapshot has finished its first
 	// sync (see awaitSnapshotPeers); nil when no peer does. snapshotPending counts the ones still
@@ -107,15 +111,108 @@ func New(cfg Config) (*Replicator, error) {
 
 // Start runs every peer's loop. Each syncs once immediately.
 func (r *Replicator) Start() {
+	r.peersMu.Lock()
+	r.started = true
+	loops := make([]*peerLoop, 0, len(r.order))
 	for _, name := range r.order {
-		l := r.loops[name]
-		r.wg.Add(1)
-		go func() {
-			defer r.wg.Done()
-			l.run()
-		}()
-		l.kick()
+		loops = append(loops, r.loops[name])
 	}
+	r.peersMu.Unlock()
+	for _, l := range loops {
+		r.launch(l)
+	}
+}
+
+func (r *Replicator) launch(l *peerLoop) {
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		l.run()
+	}()
+	l.kick()
+}
+
+// loop is the named peer's loop.
+func (r *Replicator) loop(name string) (*peerLoop, bool) {
+	r.peersMu.RLock()
+	defer r.peersMu.RUnlock()
+	l, ok := r.loops[name]
+	return l, ok
+}
+
+// loopList is every peer's loop, by name.
+func (r *Replicator) loopList() []*peerLoop {
+	r.peersMu.RLock()
+	defer r.peersMu.RUnlock()
+	out := make([]*peerLoop, 0, len(r.order))
+	for _, name := range r.order {
+		out = append(out, r.loops[name])
+	}
+	return out
+}
+
+// AddPeer starts replicating with a peer that was not configured when the replicator was made.
+// It syncs at once if the replicator is running. A filtered peer is refused: its projection
+// namespace has to be configured before any namespace opens, which only startup can do.
+func (r *Replicator) AddPeer(p PeerConfig) error {
+	if p.Name == "" || p.Addr == "" {
+		return errors.New("replication: a peer needs a name and an address")
+	}
+	if p.Filter != "" {
+		return fmt.Errorf("replication: peer %q is filtered; a filtered peer can only be configured at startup", p.Name)
+	}
+	if len(p.Namespaces) == 0 {
+		return fmt.Errorf("replication: peer %q needs at least one namespace pattern", p.Name)
+	}
+	if p.Interval <= 0 {
+		p.Interval = DefaultInterval
+	}
+	select {
+	case <-r.stop:
+		return errors.New("replication: stopped")
+	default:
+	}
+	l := &peerLoop{r: r, peer: p, trigger: make(chan struct{}, 1), done: make(chan struct{}), late: true}
+	r.peersMu.Lock()
+	if _, dup := r.loops[p.Name]; dup {
+		r.peersMu.Unlock()
+		return fmt.Errorf("replication: a peer named %q already exists", p.Name)
+	}
+	r.loops[p.Name] = l
+	r.order = append(r.order, p.Name)
+	sort.Strings(r.order)
+	started := r.started
+	r.peersMu.Unlock()
+	if started {
+		r.launch(l)
+	}
+	return nil
+}
+
+// RemovePeer stops replicating with the named peer, waiting for a sync in flight to finish. What
+// was copied stays on both sides, and so does the progress recorded for it, so adding the peer
+// back resumes rather than starting over.
+func (r *Replicator) RemovePeer(name string) error {
+	r.peersMu.Lock()
+	l, ok := r.loops[name]
+	if !ok {
+		r.peersMu.Unlock()
+		return fmt.Errorf("replication: no peer named %q", name)
+	}
+	delete(r.loops, name)
+	kept := r.order[:0:0]
+	for _, n := range r.order {
+		if n != name {
+			kept = append(kept, n)
+		}
+	}
+	r.order = kept
+	r.peersMu.Unlock()
+	close(l.done)
+	// A cycle in flight holds cycleMu; taking it is how this waits for that cycle.
+	l.cycleMu.Lock()
+	l.cycleMu.Unlock() //nolint:staticcheck // taken only to wait
+	return nil
 }
 
 // Stop ends every loop, waiting for a sync in flight to finish rather than cutting it short.
@@ -126,8 +223,7 @@ func (r *Replicator) Stop() {
 
 // OnLocalCommit tells the replicator ns changed: every peer syncing ns syncs soon.
 func (r *Replicator) OnLocalCommit(ns string) {
-	for _, name := range r.order {
-		l := r.loops[name]
+	for _, l := range r.loopList() {
 		if len(peersync.SelectNamespaces(l.namespaces(), []string{ns})) == 1 {
 			l.kick()
 		}
@@ -140,7 +236,7 @@ func (r *Replicator) OnLocalCommit(ns string) {
 // whose working set changes at runtime (a user signing in, joining a match) follows it without
 // restarting replication and losing every peer's watermarks and backoff.
 func (r *Replicator) SetPeerNamespaces(name string, patterns []string) error {
-	l, ok := r.loops[name]
+	l, ok := r.loop(name)
 	if !ok {
 		return fmt.Errorf("replication: no peer named %q", name)
 	}
@@ -160,7 +256,7 @@ func (r *Replicator) SetPeerNamespaces(name string, patterns []string) error {
 // AddNamespaces adds namespaces (or patterns) to those synced with the named peer, skipping any
 // the peer's patterns already select, and syncs soon.
 func (r *Replicator) AddNamespaces(name string, namespaces ...string) error {
-	l, ok := r.loops[name]
+	l, ok := r.loop(name)
 	if !ok {
 		return fmt.Errorf("replication: no peer named %q", name)
 	}
@@ -186,7 +282,7 @@ func (r *Replicator) AddNamespaces(name string, namespaces ...string) error {
 // RemoveNamespaces stops syncing namespaces (exact patterns, as added) with the named peer. What
 // was synced stays local; only replication of it stops.
 func (r *Replicator) RemoveNamespaces(name string, namespaces ...string) error {
-	l, ok := r.loops[name]
+	l, ok := r.loop(name)
 	if !ok {
 		return fmt.Errorf("replication: no peer named %q", name)
 	}
@@ -220,7 +316,7 @@ func containsString(xs []string, x string) bool {
 
 // SyncNow runs one sync with the named peer and waits for it.
 func (r *Replicator) SyncNow(name string) (peersync.V2Result, error) {
-	l, ok := r.loops[name]
+	l, ok := r.loop(name)
 	if !ok {
 		return peersync.V2Result{}, fmt.Errorf("replication: no peer named %q", name)
 	}
@@ -242,9 +338,10 @@ type PeerStatus struct {
 
 // Status reports every peer, by name.
 func (r *Replicator) Status() []PeerStatus {
-	out := make([]PeerStatus, 0, len(r.order))
-	for _, name := range r.order {
-		l := r.loops[name]
+	loops := r.loopList()
+	out := make([]PeerStatus, 0, len(loops))
+	for _, l := range loops {
+		name := l.peer.Name
 		st, _ := r.cfg.State.Load(name)
 		l.mu.Lock()
 		next := l.nextAttempt
@@ -272,7 +369,11 @@ type peerLoop struct {
 	r       *Replicator
 	peer    PeerConfig
 	trigger chan struct{}
-	done    chan struct{}
+	// done is closed when the peer is removed (RemovePeer); its loop then ends.
+	done chan struct{}
+	// late marks a peer added after the replicator was made. It takes no part in ordering first
+	// syncs behind snapshot peers, which is settled among the peers known at startup.
+	late bool
 
 	cycleMu     sync.Mutex // one sync at a time per peer
 	mu          sync.Mutex
@@ -311,17 +412,21 @@ func (l *peerLoop) kick() {
 func (l *peerLoop) run() {
 	timer := time.NewTimer(l.peer.Interval)
 	defer timer.Stop()
-	first := true
+	first := !l.late
 	bySnapshot := bootstrapsBySnapshot(l.peerConfig())
 	for {
 		select {
 		case <-l.r.stop:
+			return
+		case <-l.done:
 			return
 		case <-l.trigger:
 			// Let a burst of commits settle into one sync.
 			select {
 			case <-time.After(l.r.cfg.Debounce):
 			case <-l.r.stop:
+				return
+			case <-l.done:
 				return
 			}
 			l.drainTrigger()
@@ -624,8 +729,8 @@ func (r *Replicator) WriteMetrics(b *strings.Builder) {
 func (r *Replicator) PeerFloor(ns string, grace time.Duration, now time.Time) (time.Time, bool) {
 	var floor time.Time
 	found := false
-	for _, name := range r.order {
-		l := r.loops[name]
+	for _, l := range r.loopList() {
+		name := l.peer.Name
 		if l.peer.Mode&peersync.SyncPush == 0 {
 			continue
 		}
@@ -702,7 +807,10 @@ func (r *Replicator) FetchBodies(ns string, wanted map[codec.UUID]codec.Hash, tr
 		if len(out) == len(wanted) {
 			break
 		}
-		l := r.loops[name]
+		l, ok := r.loop(name)
+		if !ok {
+			continue // removed since the list was taken
+		}
 		if l.peer.Filter != "" || len(peersync.SelectNamespaces(l.namespaces(), []string{ns})) == 0 {
 			continue
 		}
@@ -740,7 +848,7 @@ func (r *Replicator) FetchBodies(ns string, wanted map[codec.UUID]codec.Hash, tr
 // namespace ns, by Merkle diff (peersync.RepairSession.Diff). It returns the peer's tree compared
 // against.
 func (r *Replicator) Compare(name, ns string, local document.DocumentTree) (string, []document.TreeDifference, error) {
-	l, ok := r.loops[name]
+	l, ok := r.loop(name)
 	if !ok {
 		return "", nil, fmt.Errorf("replication: no peer %q", name)
 	}
@@ -759,8 +867,7 @@ func (r *Replicator) Compare(name, ns string, local document.DocumentTree) (stri
 // OpenDocSession connects to the filtered peer whose projection lives in projectionNS, for reading
 // source documents the projection does not hold (DOC_FETCH).
 func (r *Replicator) OpenDocSession(projectionNS string) (*peersync.RepairSession, string, error) {
-	for _, name := range r.order {
-		l := r.loops[name]
+	for _, l := range r.loopList() {
 		if l.peer.Filter == "" || peersync.ProjectionNamespace(l.namespaces()[0], l.peer.Filter) != projectionNS {
 			continue
 		}
@@ -828,7 +935,7 @@ func deepenAfter(ns peersync.NamespaceSyncResult) bool {
 // OpenRepairSessionTo connects to peer name for namespace ns - for deepen and other repairs asked
 // for by hand.
 func (r *Replicator) OpenRepairSessionTo(name, ns string) (*peersync.RepairSession, error) {
-	l, ok := r.loops[name]
+	l, ok := r.loop(name)
 	if !ok {
 		return nil, fmt.Errorf("replication: no peer %q", name)
 	}
@@ -849,8 +956,10 @@ func (r *Replicator) healthiestFirst() []string {
 		failures int
 		success  time.Time
 	}
-	peers := make([]ranked, 0, len(r.order))
-	for _, name := range r.order {
+	loops := r.loopList()
+	peers := make([]ranked, 0, len(loops))
+	for _, l := range loops {
+		name := l.peer.Name
 		st, err := r.cfg.State.Load(name)
 		if err != nil {
 			peers = append(peers, ranked{name: name, failures: 1 << 30})

@@ -102,6 +102,12 @@ func (r *Runtime) Call(ctx context.Context, source string, mode Mode, host Host,
 	if err != nil {
 		return Result{}, err
 	}
+	return r.run(ctx, prog, mode, host, argsJSON, nil)
+}
+
+// run is Call once the program is compiled. prepare, when set, is given the VM after the sandbox
+// and the call bridge are installed and before the procedure's source runs.
+func (r *Runtime) run(ctx context.Context, prog *goja.Program, mode Mode, host Host, argsJSON string, prepare func(*goja.Runtime) error) (Result, error) {
 	vm := goja.New()
 	logs := &logSink{max: r.limits.MaxLogBytes}
 	if mode == ModePure {
@@ -134,12 +140,17 @@ func (r *Runtime) Call(ctx context.Context, source string, mode Mode, host Host,
 		}
 	}()
 
+	if prepare != nil {
+		if err := prepare(vm); err != nil {
+			return Result{}, err
+		}
+	}
 	if _, err := vm.RunProgram(prog); err != nil {
-		return Result{}, callError(err, "running the procedure's source")
+		return Result{Logs: logs.lines}, callError(err, "running the procedure's source")
 	}
 	out, err := call(goja.Undefined(), vm.ToValue(argsJSON))
 	if err != nil {
-		return Result{}, callError(err, "calling main(args)")
+		return Result{Logs: logs.lines}, callError(err, "calling main(args)")
 	}
 	text := out.String()
 	if len(text) > r.limits.MaxOutputBytes {

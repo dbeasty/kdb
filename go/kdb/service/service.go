@@ -338,6 +338,8 @@ func Main() {
 	}
 
 	srv := server.NewKdbServerRuntime(rt)
+	// How long each wire request takes, for the control plane's Performance view.
+	srv.Operations = server.NewOpStats()
 	srv.SetMaxResultRows(cfg.MaxResultRows)
 	srv.SetSqlAutoCommit(cfg.SqlAutoCommit)
 	srv.CoalesceWrites = cfg.CoalesceWrites
@@ -789,6 +791,7 @@ func Main() {
 			Reopener: reopener,
 			// Resolved when asked: the replicator starts after the control plane does.
 			Replication: lazyReplication{node: node},
+			Operations:  srv.Operations,
 		})
 		if err != nil {
 			slog.Error("control listen failed", "error", err)
@@ -872,12 +875,17 @@ func Main() {
 	if dataDir != "" {
 		adoptRestoredDefinitions(dataDir, namespace, node.Meta())
 	}
+	if admin != nil {
+		// Read each time: a node started without peers gets its replicator when the first is added.
+		admin.SetExtraMetrics(func(b *strings.Builder) {
+			if r := node.Replicator(); r != nil {
+				r.WriteMetrics(b)
+			}
+		})
+	}
 	replicator := node.Replicator()
 	if replicator != nil {
-		if admin != nil {
-			admin.SetExtraMetrics(replicator.WriteMetrics)
-		}
-		replicationStatus = fmt.Sprintf("%d peer(s)", len(peers))
+		replicationStatus = fmt.Sprintf("%d peer(s)", len(replicator.Status()))
 	}
 
 	build := version.Get()
@@ -1227,19 +1235,20 @@ func (l lazyReplication) SyncNow(name string) (peersync.V2Result, error) {
 	return peersync.V2Result{}, fmt.Errorf("no replication peers are configured")
 }
 
+// The peer changes go through the node, not the replicator: the node saves them, so they hold
+// across a restart, and it makes the replicator when the first peer of a node started without
+// any is added.
 func (l lazyReplication) AddNamespaces(name string, namespaces ...string) error {
-	if r := l.node.Replicator(); r != nil {
-		return r.AddNamespaces(name, namespaces...)
-	}
-	return fmt.Errorf("no replication peers are configured")
+	return l.node.AddPeerNamespaces(name, namespaces...)
 }
 
 func (l lazyReplication) RemoveNamespaces(name string, namespaces ...string) error {
-	if r := l.node.Replicator(); r != nil {
-		return r.RemoveNamespaces(name, namespaces...)
-	}
-	return fmt.Errorf("no replication peers are configured")
+	return l.node.RemovePeerNamespaces(name, namespaces...)
 }
+
+func (l lazyReplication) AddPeer(spec string) (string, error) { return l.node.AddPeer(spec) }
+func (l lazyReplication) RemovePeer(name string) error        { return l.node.RemovePeer(name) }
+func (l lazyReplication) PeerOrigin(name string) string       { return l.node.PeerOrigin(name) }
 
 func (l lazyReplication) FetchBodies(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]document.Document, error) {
 	if r := l.node.Replicator(); r != nil {

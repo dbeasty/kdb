@@ -145,7 +145,8 @@ func (s *Server) handleOpsPerf(w http.ResponseWriter, _ *http.Request, _ auth.Pr
 	}
 	entries, total := s.queries.snapshot()
 	var lat []float64
-	slowest := append([]queryEntry(nil), entries...)
+	// Never nil: an empty list must reach the page as [], not null.
+	slowest := append([]queryEntry{}, entries...)
 	for _, e := range entries {
 		if e.Error == "" {
 			lat = append(lat, e.ElapsedMs)
@@ -181,10 +182,27 @@ func (s *Server) handleOpsPerf(w http.ResponseWriter, _ *http.Request, _ auth.Pr
 			"recent":  entries,
 			"slowest": slowest,
 			"note": "statements run through this control plane only (the SQL tab, the benchmark, " +
-				"and MCP tools). The server does not record per-statement latency for wire-protocol " +
-				"clients, so application traffic is not in this list.",
+				"and MCP tools). Application traffic is under \"wire\".",
 		},
+		"wire": s.wirePerf(),
 	})
+}
+
+// wirePerf is what wire-protocol clients - the application - have been doing: per kind of
+// request, how many, how many failed and how long they took, and the slowest recent ones.
+func (s *Server) wirePerf() map[string]any {
+	if s.opts.Operations == nil {
+		return map[string]any{"recorded": false,
+			"note": "this process does not record wire-protocol request latency"}
+	}
+	snap := s.opts.Operations.Snapshot()
+	return map[string]any{
+		"recorded": true, "since": snap.Since, "total": snap.Total, "kinds": snap.Kinds,
+		"slowThresholdMs": snap.SlowThresholdMs, "slowTotal": snap.SlowTotal, "slow": snap.Slow,
+		"note": "every request wire clients sent since the process started. Percentiles are read " +
+			"off a histogram whose buckets double in width, so each is good to within a factor of " +
+			"two; the mean and the maximum are exact. Statement parameters are never recorded.",
+	}
 }
 
 type benchRequest struct {
