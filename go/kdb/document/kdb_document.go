@@ -58,7 +58,7 @@ func (d Document) Merge(patchJSON string) (Document, error) {
 	if err != nil {
 		return Document{}, NewDecodeError("invalid patch json", &d.ID, err)
 	}
-	out, err := kdbjson.MergeValues(base, patch)
+	out, err := kdbjson.MergeValuesSized(base, patch, len(d.JSON)+len(patchJSON))
 	if err != nil {
 		return Document{}, NewDecodeError("merge failed", &d.ID, err)
 	}

@@ -3,6 +3,7 @@ package json
 import (
 	"math"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	kdberr "github.com/limidus/kdb/go/kdb/error"
@@ -216,7 +217,23 @@ func (p *parser) parseStringLit() (string, error) {
 	if err := p.expectCh('"'); err != nil {
 		return "", err
 	}
-	var sb []byte
+	// A string with no escape in it - nearly all of them - is its source text: found with one
+	// scan and copied once. (Copied, not sliced: a value that outlives its document must not
+	// keep the whole document's text alive.)
+	start := p.i
+	rest := p.s[start:]
+	end := strings.IndexByte(rest, '"')
+	if end < 0 {
+		return "", kdberr.NewJsonPathError("unclosed string", "$", nil)
+	}
+	if esc := strings.IndexByte(rest[:end], '\\'); esc < 0 {
+		p.i = start + end + 1
+		return strings.Clone(rest[:end]), nil
+	} else {
+		p.i = start + esc
+	}
+	sb := make([]byte, p.i-start, 2*(p.i-start)+16)
+	copy(sb, p.s[start:p.i])
 	for p.i < len(p.s) {
 		c := p.s[p.i]
 		p.i++

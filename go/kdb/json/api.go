@@ -99,13 +99,17 @@ func Merge(jsonText, patchJSON string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return MergeValues(base, patch)
+	return MergeValuesSized(base, patch, len(jsonText)+len(patchJSON))
 }
 
 // MergeValues is Merge on values already parsed: patch's root keys replace base's, keys base does
 // not have follow base's in patch's order (as Kotlin's merge orders them), and the result is the
 // canonical text of the merged object.
-func MergeValues(base, patch Value) (string, error) {
+func MergeValues(base, patch Value) (string, error) { return MergeValuesSized(base, patch, 0) }
+
+// MergeValuesSized is MergeValues told how long the result is likely to be - the two texts'
+// lengths together bound it for texts already canonical - so its buffer is allocated once.
+func MergeValuesSized(base, patch Value, sizeHint int) (string, error) {
 	bo, ok := base.(ObjectValue)
 	if !ok {
 		return "", kdberr.NewJsonPathError("left must be JSON object", "$", nil)
@@ -126,7 +130,7 @@ func MergeValues(base, patch Value) (string, error) {
 		}
 		out[k] = po.Fields[k]
 	}
-	return ToJSONString(newObject(out, keys)), nil
+	return writeValueSized(newObject(out, keys), sizeHint), nil
 }
 
 // Contains reports whether an array at path contains value.
