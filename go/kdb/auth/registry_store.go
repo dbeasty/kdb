@@ -3,6 +3,7 @@ package auth
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"sync"
 
 	"github.com/limidus/kdb/go/kdb/codec"
@@ -401,4 +402,54 @@ func removeAll(list []string, v string) []string {
 		}
 	}
 	return out
+}
+
+// ListUsers returns every user, by id. Token records share the users namespace (tokens.go) and
+// are skipped.
+func (s *RegistryAuthStore) ListUsers() ([]UserRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	treeHash, ok, err := s.currentTreeHash(s.userDag)
+	if err != nil || !ok {
+		return nil, err
+	}
+	var out []UserRecord
+	err = s.storage.ScanDocuments(UsersNamespace, treeHash, 256, func(batch []document.Document) error {
+		for _, d := range batch {
+			var rec struct {
+				UserRecord
+				Kind string `json:"kind"`
+			}
+			if err := json.Unmarshal([]byte(d.JSON), &rec); err != nil {
+				return err
+			}
+			if rec.Kind == "token" || rec.ID == "" {
+				continue
+			}
+			out = append(out, rec.UserRecord)
+		}
+		return nil
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, err
+}
+
+// SetPassword replaces id's password. The user's access tokens are left alone: they are separate
+// credentials, revoked one by one.
+func (s *RegistryAuthStore) SetPassword(id, password string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existing, err := s.readUser(id)
+	if err != nil {
+		return err
+	}
+	if existing == nil {
+		return fmt.Errorf("%w: %s", ErrUserNotFound, id)
+	}
+	hashHex, saltHex, err := HashPassword(password)
+	if err != nil {
+		return err
+	}
+	existing.PasswordHash, existing.PasswordSalt = hashHex, saltHex
+	return s.writeUser(*existing)
 }

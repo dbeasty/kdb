@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/limidus/kdb/go/kdb/auth"
 	"github.com/limidus/kdb/go/kdb/codec"
@@ -174,6 +175,10 @@ type sqlRequest struct {
 	At string `json:"at"`
 	// Limit caps returned rows; the server caps it again regardless.
 	Limit int `json:"limit"`
+	// ReadOnly refuses anything but a SELECT, whatever this control plane and the caller's grants
+	// would allow. For a client that wants a query tool which cannot write by mistake - the MCP
+	// query tool sets it.
+	ReadOnly bool `json:"readOnly"`
 }
 
 // handleSQL runs a statement.
@@ -216,6 +221,11 @@ func (s *Server) handleSQL(w http.ResponseWriter, r *http.Request, principal aut
 	}
 
 	kind := classify(stmt)
+	if kind != stmtSelect && req.ReadOnly {
+		writeError(w, http.StatusBadRequest, "select_only",
+			"this request was marked read-only, so it runs SELECT and EXPLAIN only")
+		return
+	}
 	if kind != stmtSelect {
 		if req.At != "" {
 			// The past is not writable, and a statement that says otherwise is a mistake worth
@@ -241,14 +251,37 @@ func (s *Server) handleSQL(w http.ResponseWriter, r *http.Request, principal aut
 		}
 	}
 
+	q := &queryEntry{Namespace: ns, User: principal.ID, SQL: req.SQL, started: time.Now()}
+	sw := &statusWriter{ResponseWriter: w}
 	switch kind {
 	case stmtSelect:
-		s.runSelect(w, req, ns, rt)
+		q.Kind = "select"
+		s.runSelect(sw, req, ns, rt, q)
 	case stmtDDL:
-		s.runDDL(w, req, params, ns, rt)
+		q.Kind = "ddl"
+		s.runDDL(sw, req, params, ns, rt, q)
 	default:
-		s.runDML(w, r, req, params, principal, ns, rt)
+		q.Kind = "dml"
+		s.runDML(sw, r, req, params, principal, ns, rt, q)
 	}
+	q.ElapsedMs = q.elapsed()
+	q.When = s.opts.Now().UTC().Format(time.RFC3339)
+	if sw.status >= 400 {
+		q.Error = http.StatusText(sw.status)
+	}
+	s.queries.record(*q)
+}
+
+// statusWriter remembers the status a handler answered with, so the caller can tell a failed
+// statement from a completed one without each handler reporting it separately.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
 }
 
 type stmtKind int
@@ -272,7 +305,7 @@ func classify(stmt sql.Statement) stmtKind {
 	}
 }
 
-func (s *Server) runSelect(w http.ResponseWriter, req sqlRequest, ns string, rt *serverRuntime) {
+func (s *Server) runSelect(w http.ResponseWriter, req sqlRequest, ns string, rt *serverRuntime, q *queryEntry) {
 	limit := req.Limit
 	if limit <= 0 || limit > 2000 {
 		limit = 500
@@ -306,6 +339,12 @@ func (s *Server) runSelect(w http.ResponseWriter, req sqlRequest, ns string, rt 
 		return
 	}
 
+	// Stopped here, before the rows are turned into JSON: the number is the engine's, and does
+	// not grow with how wide the result happens to be on the wire.
+	q.ElapsedMs = q.elapsed()
+	q.frozen = true
+	q.Rows, q.RowsExamined, q.Plan = len(result.Rows), stats.RowsExamined, result.Plan
+
 	columns := make([]string, 0, len(result.Columns))
 	for _, c := range result.Columns {
 		columns = append(columns, c.Name)
@@ -324,12 +363,16 @@ func (s *Server) runSelect(w http.ResponseWriter, req sqlRequest, ns string, rt 
 		"resolvedCommit": commitHash.Hex(),
 		"plan":           result.Plan,
 		"rowsExamined":   stats.RowsExamined,
+		"docsRead":       stats.DocsRead,
+		"docBytesRead":   stats.DocBytesRead,
+		"retainedBytes":  stats.RetainedBytes,
+		"elapsedMs":      q.elapsed(),
 	})
 }
 
 // runDDL applies schema change immediately. DDL is not buffered into a transaction - the engine
 // applies it through Execute, exactly as the wire layer does.
-func (s *Server) runDDL(w http.ResponseWriter, req sqlRequest, params []sql.Parameter, ns string, rt *serverRuntime) {
+func (s *Server) runDDL(w http.ResponseWriter, req sqlRequest, params []sql.Parameter, ns string, rt *serverRuntime, q *queryEntry) {
 	head, err := s.resolveRevisionFor(rt, "")
 	if err != nil {
 		s.writeRevisionError(w, err)
@@ -349,6 +392,7 @@ func (s *Server) runDDL(w http.ResponseWriter, req sqlRequest, params []sql.Para
 		"namespace": ns,
 		"kind":      "ddl",
 		"applied":   true,
+		"elapsedMs": q.elapsed(),
 	})
 }
 
@@ -360,7 +404,7 @@ func (s *Server) runDDL(w http.ResponseWriter, req sqlRequest, params []sql.Para
 // through KdbServerRuntime.Commit like every other write, which means the write gate, conflict
 // detection against the base version, unique-key enforcement, index maintenance, and a per-op
 // authorization check all still apply.
-func (s *Server) runDML(w http.ResponseWriter, r *http.Request, req sqlRequest, params []sql.Parameter, principal auth.Principal, ns string, rt *serverRuntime) {
+func (s *Server) runDML(w http.ResponseWriter, r *http.Request, req sqlRequest, params []sql.Parameter, principal auth.Principal, ns string, rt *serverRuntime, q *queryEntry) {
 	head, err := s.resolveRevisionFor(rt, "")
 	if err != nil {
 		s.writeRevisionError(w, err)
@@ -387,7 +431,8 @@ func (s *Server) runDML(w http.ResponseWriter, r *http.Request, req sqlRequest, 
 		// that changed nothing, which is noise in the one place noise is expensive.
 		writeJSON(w, http.StatusOK, map[string]any{
 			"namespace": ns, "kind": "dml", "rowsAffected": 0, "committed": false,
-			"note": "no rows matched, so nothing was committed",
+			"elapsedMs": q.elapsed(),
+			"note":      "no rows matched, so nothing was committed",
 		})
 		return
 	}
@@ -436,6 +481,7 @@ func (s *Server) runDML(w http.ResponseWriter, r *http.Request, req sqlRequest, 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"namespace":    ns,
 		"kind":         "dml",
+		"elapsedMs":    q.elapsed(),
 		"rowsAffected": planned.RowsAffected,
 		"generatedIds": planned.GeneratedIDs,
 		"committed":    true,

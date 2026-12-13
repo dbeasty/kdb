@@ -46,6 +46,7 @@ var fieldToKey = map[string]string{
 	"ControlAddr":            "control.addr",
 	"ControlWrite":           "control.write",
 	"ControlUI":              "control.ui",
+	"ControlMCP":             "control.mcp",
 	"ControlSettingsPersist": "control.settingsPersist",
 	"ControlPromote":         "control.promote",
 	"ControlBackupDir":       "control.backupDir",
@@ -113,7 +114,7 @@ func envProbeValue(key string) string {
 	switch key {
 	case "storage.memory", "auth.rbac", "tls.clientAuth", "control.write":
 		return "true"
-	case "control.settingsPersist", "control.promote", "storage.documentCopies":
+	case "control.settingsPersist", "control.promote", "control.mcp", "storage.documentCopies":
 		return "true"
 	case "control.ui", "governance.attachmentDeltas", "governance.sqlAutoCommit", "storage.coalesceWrites":
 		// Defaults to on, so "true" would be indistinguishable from nothing happening.

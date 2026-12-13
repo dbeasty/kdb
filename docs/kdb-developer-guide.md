@@ -1643,6 +1643,7 @@ Settings carry a mutability: *restart*, *live* (changeable through the control p
 | `--control-addr` | `KDB_CONTROL_ADDR` | `controlAddr` | off | restart | control-plane HTTP API + UI (authenticated) |
 | `--control-write` | `KDB_CONTROL_WRITE` | `controlWrite` | off | restart | allow mutating control endpoints |
 | `--control-ui` | `KDB_CONTROL_UI` | `controlUi` | on | restart | serve the embedded UI |
+| `--control-mcp` | `KDB_CONTROL_MCP` | `controlMcp` | off | restart | serve the control API as MCP tools at `/mcp`, for an AI assistant |
 | `--control-settings-persist` | `KDB_CONTROL_SETTINGS_PERSIST` | `controlSettingsPersist` | off | restart | write live changes back to the config file |
 | `--control-promote` | `KDB_CONTROL_PROMOTE` | `controlPromote` | off | restart | allow promoting a staged restore (ends in exit 75) |
 | `--control-backup-dir` `--control-staging-dir` | `KDB_CONTROL_BACKUP_DIR` `KDB_CONTROL_STAGING_DIR` | `controlBackupDir` `controlStagingDir` | - | restart | backup/restore locations; keep off the data volume |

@@ -41,7 +41,7 @@
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
   .dot.on { background: var(--added); }
   .dot.err { background: var(--removed); }
-  nav { display: flex; gap: 2px; padding: 0 12px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  nav { display: flex; flex-wrap: wrap; gap: 2px; padding: 0 12px; border-bottom: 1px solid var(--border); background: var(--panel); }
   nav button {
     background: none; border: none; border-bottom: 2px solid transparent; color: var(--muted);
     padding: 9px 12px; font: inherit; font-size: 13px; cursor: pointer;
@@ -149,6 +149,10 @@
   <button data-tab="retention" aria-selected="false">Retention</button>
   <button data-tab="ops" aria-selected="false">Ops</button>
   <button data-tab="recovery" aria-selected="false">Recovery</button>
+  <button data-tab="replication" aria-selected="false">Replication</button>
+  <button data-tab="procedures" aria-selected="false">Procedures</button>
+  <button data-tab="perf" aria-selected="false">Performance</button>
+  <button data-tab="access" aria-selected="false">Access</button>
 </nav>
 <div class="timebar" id="timebar" hidden>
   <span id="atmsg">Viewing at <strong id="atref"></strong> — this is a past state, and it is read-only.</span>
@@ -234,6 +238,10 @@ async function api(path, opts = {}) {
 function signOut(why) {
   token = ""; sessionStorage.removeItem(TOKEN_KEY);
   if (state.es) { state.es.close(); state.es = null; }
+  stopPolling();
+  // Nothing a previous sign-in looked at is kept for the next one.
+  state.newToken = null; state.perf = null; state.sqlResult = null; state.sqlBench = null;
+  sessionStorage.removeItem(SQL_HISTORY_KEY);
   renderGate(why);
 }
 
@@ -579,7 +587,12 @@ async function boot() {
   }
 }
 
+function stopPolling() {
+  if (state.perfTimer) { clearInterval(state.perfTimer); state.perfTimer = null; }
+}
+
 async function selectTab(tab) {
+  stopPolling();
   state.tab = tab;
   drawBanner();
   for (const b of $("tabs").children) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
@@ -594,6 +607,10 @@ async function selectTab(tab) {
     else if (tab === "retention") await renderRetention();
     else if (tab === "ops") await renderOps();
     else if (tab === "recovery") await renderRecovery();
+    else if (tab === "replication") await renderReplication();
+    else if (tab === "procedures") await renderProcedures();
+    else if (tab === "perf") await renderPerf();
+    else if (tab === "access") await renderAccess();
   } catch (e) {
     setMain(el("div", { class: "err", text: e.message }));
   }
@@ -978,87 +995,11 @@ async function restoreVersion(version) {
 
 function formatBytes(n) {
   if (typeof n !== "number") return "—";
-  return n < 1024 ? n + " B" : (n / 1024).toFixed(1) + " KB";
-}
-
-// ---- SQL console --------------------------------------------------------------------------
-
-async function renderSQL() {
-  const editor = el("textarea", { class: "sql", spellcheck: "false" });
-  editor.value = state.sqlText;
-  const run = async () => {
-    state.sqlText = editor.value;
-    state.sqlError = null;
-    try {
-      state.sqlResult = await api(nsPath("/sql"), {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sql: state.sqlText, at: state.at || undefined }),
-      });
-    } catch (e) {
-      state.sqlResult = null;
-      state.sqlError = e.message;
-    }
-    drawSQL(editor, run);
-  };
-  // Cmd/Ctrl+Enter runs, which is what every console does; plain Enter stays a newline.
-  editor.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); run(); }
-  });
-  drawSQL(editor, run);
-}
-
-function drawSQL(editor, run) {
-  const r = state.sqlResult;
-  // A write returns a commit rather than rows, so the two results are rendered differently: the
-  // useful thing about a write is what it changed and where that landed in history.
-  const results = state.sqlError
-    ? el("div", { class: "err", text: state.sqlError })
-    : r && r.kind === "ddl"
-      ? el("div", { class: "body" }, "Schema change applied.")
-    : r && r.kind === "dml"
-      ? el("div", { class: "body" },
-          r.committed
-            ? el("div", {},
-                el("div", {}, r.rowsAffected + " row" + (r.rowsAffected === 1 ? "" : "s") + " changed."),
-                el("div", { class: "muted", style: "margin-top:6px" },
-                  "Committed as ", el("code", { text: (r.commit || "").slice(0, 12) }),
-                  " — it is ordinary history, and can be reverted from the Commits tab."))
-            : el("div", { class: "muted", text: r.note || "Nothing was committed." }))
-    : r
-      ? el("div", {},
-          el("div", { class: "body muted" },
-            r.rowCount + " row" + (r.rowCount === 1 ? "" : "s"),
-            r.truncated ? el("span", { class: "chip modified", text: "truncated" }) : null,
-            el("span", { class: "chip", title: "the access path the executor chose", text: r.plan || "?" }),
-            typeof r.rowsExamined === "number"
-              ? el("span", { class: "chip", title: "rows examined, not returned", text: r.rowsExamined + " examined" })
-              : null),
-          r.rows.length
-            ? el("div", { class: "grid-wrap" }, el("table", {},
-                el("thead", {}, el("tr", {}, r.columns.map((c) => el("th", { text: c })))),
-                el("tbody", {}, r.rows.map((row) => el("tr", {},
-                  row.map((cell) => el("td", { class: "cell" },
-                    el("code", { text: renderCell(cell) }))))))))
-            : el("div", { class: "empty", text: "No rows." }))
-      : el("div", { class: "empty", text: "Run a query." });
-
-  setMain(
-    el("div", { class: "card" },
-      el("h2", { text: "Query" + (state.at ? " at " + state.at : "") }),
-      el("div", { class: "body" },
-        editor,
-        el("div", { style: "margin-top:8px;display:flex;gap:8px;align-items:center" },
-          el("button", { class: "act", text: "Run", onclick: run }),
-          el("span", { class: "muted", style: "font-size:12px",
-            text: state.canWrite
-              ? "⌘/Ctrl + Enter · writes are enabled and commit immediately"
-              : "⌘/Ctrl + Enter · this control plane is read-only, so SELECT only" }),
-          state.at
-            ? el("span", { class: "chip modified",
-                           text: "reading at " + state.at + " — writes not allowed here" })
-            : null))),
-    el("div", { style: "height:12px" }),
-    el("div", { class: "card" }, el("h2", { text: "Results" }), results));
+  if (n < 1024) return Math.round(n) + " B";
+  const units = ["KB", "MB", "GB", "TB"];
+  let v = n / 1024, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return v.toFixed(1) + " " + units[i];
 }
 
 // A JSON cell arrives as an object, not a string containing one, so it is stringified for display
@@ -1995,8 +1936,8 @@ async function restoreFromArchive() {
 }
 
 async function renderOps() {
-  const [health, ops, status, locks, metrics] = await Promise.all([
-    api("/v1/health"), api("/v1/ops/runtime"), api(nsPath("/status")),
+  const [health, ops, status, who, locks, metrics] = await Promise.all([
+    api("/v1/health"), api("/v1/ops/runtime"), api(nsPath("/status")), api("/v1/auth/whoami"),
     api("/v1/ops/locks").catch((e) => ({ error: e.message })),
     api("/v1/ops/metrics").catch((e) => ({ error: e.message })),
   ]);
@@ -2033,7 +1974,9 @@ async function renderOps() {
     el("div", { style: "height:12px" }),
     metricsSection(metrics),
     el("div", { style: "height:12px" }),
-    unavailableSection(ops.notAvailable));
+    unavailableSection(ops.notAvailable),
+    el("div", { style: "height:12px" }),
+    mcpSection(who));
 }
 
 // Which document is held, and by whom. A count answers a gauge; this answers the question an
@@ -2301,6 +2244,8 @@ async function renderRecovery() {
     integritySection(integrity),
     el("div", { style: "height:12px" }),
     backupSection(backups),
+    el("div", { style: "height:12px" }),
+    backupAllSection(backups),
     el("div", { style: "height:12px" }),
     checkpointSection(checkpoints),
     el("div", { style: "height:12px" }),
@@ -2613,6 +2558,837 @@ function maintenanceSection(data) {
       el("pre", { class: "doc", style: "margin:8px 0", text: (o.command || []).join(" ") }),
       el("div", { class: "muted", style: "font-size:12px", text: o.why }),
       el("div", { class: "warn", style: "font-size:12px", text: o.precondition })))));
+}
+
+// ---- Shared pieces for the admin tabs -----------------------------------------------------
+
+const jsonReq = (method, body) => ({
+  method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}),
+});
+const gap = () => el("div", { style: "height:12px" });
+const grid = (headers, rows) => el("div", { class: "grid-wrap" }, el("table", {},
+  el("thead", {}, el("tr", {}, headers.map((h) => el("th", { text: h })))),
+  el("tbody", {}, rows)));
+
+// attempt runs a change, redraws the tab, and reports the outcome above it. A refusal from the
+// server is an answer rather than a crash, so it is shown the same way a success is.
+async function attempt(change, redraw) {
+  let message;
+  try { message = await change(); } catch (e) { message = e.message; }
+  await redraw();
+  if (message) flash(message);
+}
+
+// ask opens a small form in a dialog and resolves to its values, or null if cancelled. Password
+// fields are real password inputs, which is the reason this exists: prompt() shows what is typed.
+function ask(title, fields, okLabel, intro) {
+  return new Promise((resolve) => {
+    const inputs = {};
+    const dlg = el("dialog", {});
+    const done = (values) => { dlg.close(); dlg.remove(); resolve(values); };
+    const submit = () => {
+      const out = {};
+      for (const f of fields) out[f.key] = f.type === "checks"
+        ? f.options.filter((o) => inputs[f.key][o].checked)
+        : inputs[f.key].value;
+      done(out);
+    };
+    const rows = fields.map((f) => {
+      let control;
+      if (f.type === "checks") {
+        inputs[f.key] = {};
+        control = el("div", { style: "display:flex;gap:10px;flex-wrap:wrap" },
+          f.options.length ? f.options.map((o) => {
+            const box = el("input", { type: "checkbox" });
+            inputs[f.key][o] = box;
+            return el("label", { style: "display:flex;gap:4px;align-items:center" }, box, el("code", { text: o }));
+          }) : el("span", { class: "muted", text: "none defined yet" }));
+      } else if (f.type === "select") {
+        control = el("select", { class: "ns" }, f.options.map((o) => el("option", { value: o[0], text: o[1] })));
+        inputs[f.key] = control;
+      } else {
+        control = el("input", { type: f.type || "text", placeholder: f.placeholder || "", style: "width:100%",
+                                autocomplete: f.type === "password" ? "new-password" : "off" });
+        if (f.value) control.value = f.value;
+        control.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+        inputs[f.key] = control;
+      }
+      return el("div", { style: "margin-bottom:10px" },
+        el("div", { class: "muted", style: "font-size:12px;margin-bottom:3px", text: f.label }), control,
+        f.hint ? el("div", { class: "muted", style: "font-size:11px;margin-top:3px", text: f.hint }) : null);
+    });
+    dlg.append(el("h3", { text: title }),
+      el("div", { class: "body" }, intro ? el("p", { class: "muted", style: "margin-top:0", text: intro }) : null, rows),
+      el("footer", {}, el("button", { class: "act", text: "Cancel", onclick: () => done(null) }),
+        el("button", { class: "act", text: okLabel || "Save", onclick: submit })));
+    dlg.addEventListener("cancel", () => { dlg.remove(); resolve(null); });
+    document.body.append(dlg);
+    dlg.showModal();
+  });
+}
+
+// spark draws one series as a small line. No axes: the number beside it is the reading, and the
+// line only says which way it has been going.
+function spark(values) {
+  const W = 220, H = 40;
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+  svg.setAttribute("style", "width:100%;height:40px;display:block;margin-top:6px");
+  if (values.length < 2) return svg;
+  const lo = Math.min(...values), hi = Math.max(...values), span = hi - lo || 1;
+  const pts = values.map((v, i) =>
+    (i * W / (values.length - 1)).toFixed(1) + "," + (H - 3 - (v - lo) * (H - 6) / span).toFixed(1));
+  const line = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+  line.setAttribute("points", pts.join(" "));
+  line.setAttribute("fill", "none");
+  line.setAttribute("stroke", "var(--accent)");
+  line.setAttribute("stroke-width", "1.5");
+  svg.append(line);
+  return svg;
+}
+
+// ---- SQL workbench ------------------------------------------------------------------------
+
+const SQL_HISTORY_KEY = "kdb.control.sqlHistory";
+function sqlHistory() {
+  try { return JSON.parse(sessionStorage.getItem(SQL_HISTORY_KEY) || "[]"); } catch { return []; }
+}
+function rememberSQL(entry) {
+  // Per tab and gone when it closes, like the credential: statements can carry data.
+  const kept = [entry, ...sqlHistory().filter((h) => h.sql !== entry.sql || h.ns !== entry.ns)].slice(0, 40);
+  try { sessionStorage.setItem(SQL_HISTORY_KEY, JSON.stringify(kept)); } catch { /* full: history is a convenience */ }
+}
+
+async function renderSQL() {
+  const editor = el("textarea", { class: "sql", spellcheck: "false" });
+  editor.value = state.sqlText;
+  const params = el("input", { type: "text", style: "flex:1;min-width:160px;font-family:var(--mono);font-size:12px",
+                               placeholder: 'parameters for ? placeholders, as a JSON array, e.g. ["ada", 42]' });
+  params.value = state.sqlParams || "";
+  const runs = el("input", { type: "number", min: "1", max: "200", value: String(state.sqlRuns || 20),
+                             style: "width:70px", title: "how many times Benchmark runs the query" });
+  const ui = { editor, params, runs };
+  const request = (prefix) => {
+    state.sqlText = editor.value; state.sqlParams = params.value; state.sqlRuns = Number(runs.value) || 20;
+    let bound;
+    if (params.value.trim()) {
+      bound = JSON.parse(params.value);
+      if (!Array.isArray(bound)) throw new Error("parameters must be a JSON array");
+    }
+    return { sql: (prefix || "") + state.sqlText, params: bound, at: state.at || undefined };
+  };
+  ui.run = async (prefix) => {
+    state.sqlError = null; state.sqlBench = null;
+    const started = performance.now();
+    try {
+      state.sqlResult = await api(nsPath("/sql"), jsonReq("POST", request(prefix)));
+      state.sqlResult.roundTripMs = performance.now() - started;
+      rememberSQL({ sql: state.sqlText, ns: state.ns, kind: prefix ? "explain" : state.sqlResult.kind,
+                    elapsedMs: state.sqlResult.elapsedMs, rows: state.sqlResult.rowCount, plan: state.sqlResult.plan });
+    } catch (e) {
+      state.sqlResult = null; state.sqlError = e.message;
+    }
+    drawSQL(ui);
+  };
+  ui.bench = async () => {
+    state.sqlError = null; state.sqlResult = null;
+    try {
+      const req = request(); req.runs = state.sqlRuns;
+      state.sqlBench = await api(nsPath("/sql/bench"), jsonReq("POST", req));
+      rememberSQL({ sql: state.sqlText, ns: state.ns, kind: "benchmark", elapsedMs: state.sqlBench.latency.p50Ms,
+                    rows: state.sqlBench.rowCount, plan: state.sqlBench.plan });
+    } catch (e) {
+      state.sqlBench = null; state.sqlError = e.message;
+    }
+    drawSQL(ui);
+  };
+  // Cmd/Ctrl+Enter runs, which is what every console does; plain Enter stays a newline.
+  editor.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); ui.run(); }
+  });
+  drawSQL(ui);
+}
+
+function csvOf(r) {
+  const cell = (v) => {
+    const s = v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+    return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  return [r.columns.map(cell).join(","), ...r.rows.map((row) => row.map(cell).join(","))].join("\r\n");
+}
+
+function downloadCSV(r) {
+  const a = el("a", { href: URL.createObjectURL(new Blob([csvOf(r)], { type: "text/csv" })),
+                      download: state.ns.replace(/[^\w.-]+/g, "_") + ".csv" });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function benchCard(b) {
+  const l = b.latency;
+  return el("div", { class: "card" }, el("h2", { text: "Benchmark" }),
+    el("div", { class: "body" },
+      el("div", { class: "muted", style: "margin-bottom:8px" },
+        b.runs + " run" + (b.runs === 1 ? "" : "s") + " on the server in " + formatMs(b.totalMs) + " ",
+        el("span", { class: "chip", title: "the access path the executor chose", text: b.plan || "?" }),
+        el("span", { class: "chip", text: b.rowCount + " rows" }),
+        el("span", { class: "chip", title: "rows examined, not returned", text: b.rowsExamined + " examined" }),
+        el("span", { class: "chip", title: "documents fetched from storage", text: b.docsRead + " docs read (" + formatBytes(b.docBytesRead) + ")" })),
+      grid(["Min", "Mean", "p50", "p95", "p99", "Max", "First run"], [el("tr", {},
+        [l.minMs, l.meanMs, l.p50Ms, l.p95Ms, l.p99Ms, l.maxMs, b.firstRunMs].map((v) => el("td", {}, formatMs(v))))]),
+      b.note ? el("div", { class: "warn", text: b.note }) : null,
+      el("div", { class: "muted", style: "font-size:12px;margin-top:8px", text:
+        "Timed inside the server, so the network and JSON encoding are not in these numbers. The " +
+        "first run is shown separately because it may have warmed a cache the later ones then used." })));
+}
+
+function drawSQL(ui) {
+  const r = state.sqlResult;
+  // A write returns a commit rather than rows, so the two results are rendered differently: the
+  // useful thing about a write is what it changed and where that landed in history.
+  const timing = r && typeof r.elapsedMs === "number"
+    ? [el("span", { class: "chip", title: "time inside the server's query engine", text: formatMs(r.elapsedMs) + " server" }),
+       el("span", { class: "chip", title: "as this browser saw it: server, network and JSON", text: formatMs(r.roundTripMs) + " round trip" })]
+    : null;
+  const results = state.sqlError
+    ? el("div", { class: "err", text: state.sqlError })
+    : state.sqlBench
+      ? null
+    : r && r.kind === "ddl"
+      ? el("div", { class: "body" }, "Schema change applied. ", timing)
+    : r && r.kind === "dml"
+      ? el("div", { class: "body" },
+          r.committed
+            ? el("div", {},
+                el("div", {}, r.rowsAffected + " row" + (r.rowsAffected === 1 ? "" : "s") + " changed. ", timing),
+                el("div", { class: "muted", style: "margin-top:6px" },
+                  "Committed as ", el("code", { text: (r.commit || "").slice(0, 12) }),
+                  " — it is ordinary history, and can be reverted from the Commits tab."))
+            : el("div", { class: "muted", text: r.note || "Nothing was committed." }))
+    : r
+      ? el("div", {},
+          el("div", { class: "body muted", style: "display:flex;gap:6px;align-items:center;flex-wrap:wrap" },
+            r.rowCount + " row" + (r.rowCount === 1 ? "" : "s"),
+            r.truncated ? el("span", { class: "chip modified", text: "truncated" }) : null,
+            el("span", { class: "chip", title: "the access path the executor chose", text: r.plan || "?" }),
+            typeof r.rowsExamined === "number"
+              ? el("span", { class: "chip", title: "rows examined, not returned", text: r.rowsExamined + " examined" })
+              : null,
+            typeof r.docsRead === "number"
+              ? el("span", { class: "chip", title: "documents fetched from storage", text: r.docsRead + " docs read (" + formatBytes(r.docBytesRead) + ")" })
+              : null,
+            timing,
+            el("span", { style: "flex:1" }),
+            r.rows.length ? el("button", { class: "act", text: "Export CSV", onclick: () => downloadCSV(r) }) : null),
+          r.rows.length
+            ? el("div", { class: "grid-wrap" }, el("table", {},
+                el("thead", {}, el("tr", {}, r.columns.map((c) => el("th", { text: c })))),
+                el("tbody", {}, r.rows.map((row) => el("tr", {},
+                  row.map((cell) => el("td", { class: "cell" },
+                    el("code", { text: renderCell(cell) }))))))))
+            : el("div", { class: "empty", text: "No rows." }))
+      : el("div", { class: "empty", text: "Run a query." });
+
+  const history = sqlHistory();
+  setMain(
+    el("div", { class: "card" },
+      el("h2", { text: "Query" + (state.at ? " at " + state.at : "") }),
+      el("div", { class: "body" },
+        ui.editor,
+        el("div", { style: "margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap" }, ui.params),
+        el("div", { style: "margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap" },
+          el("button", { class: "act", text: "Run", onclick: () => ui.run() }),
+          el("button", { class: "act", text: "Explain", title: "Show the access path and what it cost, without the rows",
+                         onclick: () => ui.run("EXPLAIN ") }),
+          el("button", { class: "act", text: "Benchmark", title: "Run this SELECT repeatedly on the server and time it",
+                         onclick: ui.bench }),
+          ui.runs, el("span", { class: "muted", style: "font-size:12px", text: "runs" }),
+          el("span", { class: "muted", style: "font-size:12px",
+            text: state.canWrite
+              ? "⌘/Ctrl + Enter · writes are enabled and commit immediately"
+              : "⌘/Ctrl + Enter · this control plane is read-only, so SELECT only" }),
+          state.at
+            ? el("span", { class: "chip modified",
+                           text: "reading at " + state.at + " — writes not allowed here" })
+            : null))),
+    gap(),
+    state.sqlBench && !state.sqlError ? benchCard(state.sqlBench) : null,
+    results ? el("div", { class: "card" }, el("h2", { text: "Results" }), results) : null,
+    gap(),
+    el("div", { class: "card" }, el("h2", { text: "History (this tab only)" }),
+      history.length
+        ? grid(["Statement", "Namespace", "Kind", "Server time", "Rows", "Plan"],
+            history.map((h) => el("tr", { class: "pick", title: "Load this statement",
+                onclick: () => { state.sqlText = h.sql; ui.editor.value = h.sql; ui.editor.focus(); } },
+              el("td", { class: "cell" }, el("code", { text: h.sql })),
+              el("td", { class: "muted" }, h.ns),
+              el("td", {}, el("span", { class: "chip", text: h.kind || "?" })),
+              el("td", {}, formatMs(h.elapsedMs)),
+              el("td", { class: "muted" }, h.rows === undefined ? "—" : String(h.rows)),
+              el("td", { class: "muted" }, h.plan || "—"))))
+        : el("div", { class: "empty", text: "Statements you run appear here, with how long each took." })));
+}
+
+// ---- Access: users, roles, tokens ---------------------------------------------------------
+
+async function renderAccess() {
+  const who = await api("/v1/auth/whoami");
+  const me = el("div", { class: "card" }, el("h2", { text: "Signed in" }),
+    el("div", { class: "body" }, el("dl", { class: "kv" },
+      el("dt", { text: "user" }), el("dd", {}, el("code", { text: who.id || "—" })),
+      el("dt", { text: "roles" }), el("dd", {}, who.roles.length ? who.roles.map((r) => el("span", { class: "chip ref", text: r })) : "—"),
+      el("dt", { text: "may read the dashboard" }), el("dd", { text: who.can.control ? "yes" : "no" }),
+      el("dt", { text: "may administer users" }), el("dd", { text: who.can.users ? "yes" : "no" }))));
+  if (!who.rbac) {
+    setMain(me, gap(), el("div", { class: "card" }, el("h2", { text: "Users" }),
+      el("div", { class: "body" }, el("div", { class: "warn" },
+        "This server runs without --rbac, so it has no users: every credential is accepted. " +
+        "Start it with --rbac to manage users, roles and access tokens here."))));
+    return;
+  }
+  if (!who.can.users) {
+    setMain(me, gap(), el("div", { class: "card" }, el("h2", { text: "Users" }),
+      el("div", { class: "body muted", text:
+        "Administering users needs the grant admin:users. Your roles do not include it; another " +
+        "administrator can add it to one of them." })));
+    return;
+  }
+  const [users, roles, tokens] = await Promise.all([
+    api("/v1/auth/users"), api("/v1/auth/roles"), api("/v1/auth/tokens")]);
+  const edit = who.writesEnabled;
+  const roleNames = roles.roles.map((r) => r.name);
+  const redraw = renderAccess;
+  const enc = encodeURIComponent;
+
+  const newUser = async () => {
+    const v = await ask("New user", [
+      { key: "id", label: "User id", hint: "Letters, digits and . _ - @" },
+      { key: "password", label: "Password", type: "password", hint: "At least 8 characters" },
+      { key: "roles", label: "Roles", type: "checks", options: roleNames }], "Create user");
+    if (!v) return;
+    await attempt(async () => {
+      await api("/v1/auth/users", jsonReq("POST", v));
+      return "User " + v.id + " created. They can sign in now.";
+    }, redraw);
+  };
+  const setPassword = async (id) => {
+    const v = await ask("Set password for " + id, [
+      { key: "password", label: "New password", type: "password", hint: "At least 8 characters" }], "Set password",
+      "The old password stops working at once. Access tokens are separate and are not affected.");
+    if (!v) return;
+    await attempt(async () => {
+      await api("/v1/auth/users/" + enc(id) + "/password", jsonReq("PUT", v));
+      return "Password for " + id + " changed.";
+    }, redraw);
+  };
+  const removeUser = async (id) => {
+    if (!confirm("Remove user " + id + "?\n\nTheir access tokens are revoked with them. Connections "
+        + "they already have open stay open until they close.")) return;
+    await attempt(async () => (await api("/v1/auth/users/" + enc(id), { method: "DELETE" })).note, redraw);
+  };
+  const newToken = async (user) => {
+    const v = await ask("New access token" + (user ? " for " + user : ""), [
+      ...(user ? [] : [{ key: "user", label: "User", type: "select", options: users.users.map((u) => [u.id, u.id]) }]),
+      { key: "label", label: "Label", placeholder: "which client will hold it, e.g. ci-runner" },
+      { key: "ttl", label: "Lifetime", type: "select", options: [["0", "Until revoked"], ["86400", "1 day"],
+          ["2592000", "30 days"], ["7776000", "90 days"], ["31536000", "1 year"]] }], "Create token");
+    if (!v) return;
+    try {
+      const made = await api("/v1/auth/tokens", jsonReq("POST",
+        { user: user || v.user, label: v.label, ttlSeconds: Number(v.ttl) }));
+      state.newToken = made;
+    } catch (e) { state.newToken = null; await redraw(); flash(e.message); return; }
+    await redraw();
+  };
+  const putRole = async (existing) => {
+    const v = await ask(existing ? "Grants of role " + existing.name : "New role", [
+      ...(existing ? [] : [{ key: "name", label: "Role name" }]),
+      { key: "grants", label: "Grants, comma-separated", value: existing ? existing.grants.join(", ") : "",
+        placeholder: "read:app/*, write:app/orders",
+        hint: "kind:pattern. Kinds: " + roles.grantKinds.join(", ") + ". A pattern is a namespace, or " +
+              "database/* for everything under it. admin:control reads this dashboard; admin:users administers users." }],
+      existing ? "Save grants" : "Create role");
+    if (!v) return;
+    const name = existing ? existing.name : v.name;
+    const grants = v.grants.split(",").map((g) => g.trim()).filter(Boolean);
+    await attempt(async () => {
+      await api("/v1/auth/roles/" + enc(name), jsonReq("PUT", { grants }));
+      return "Role " + name + " saved. It applies to the next request each of its users makes.";
+    }, redraw);
+  };
+
+  const shown = state.newToken; state.newToken = null;
+  const tokenBox = shown ? el("div", { class: "card" }, el("h2", { text: "New token — copy it now" }),
+    el("div", { class: "body" },
+      el("div", { class: "ok" }, "Token ", el("code", { text: shown.record.tokenId }), " for ",
+        el("code", { text: shown.record.user }), ". This is the only time it is shown; the server keeps a digest, not the token."),
+      el("pre", { class: "doc", style: "user-select:all;border:1px solid var(--border);border-radius:6px", text: shown.token }),
+      el("button", { class: "act", style: "margin-top:8px", text: "Copy",
+        onclick: (e) => navigator.clipboard.writeText(shown.token).then(() => { e.target.textContent = "Copied"; }) }))) : null;
+
+  setMain(
+    edit ? null : el("div", { class: "warn", text:
+      "This control plane is read-only, so users, roles and tokens can be viewed but not changed. " +
+      "Start the service with --control-write to change them." }),
+    tokenBox, tokenBox ? gap() : null,
+    me, gap(),
+    el("div", { class: "card" }, el("h2", { text: "Users" }),
+      grid(["User", "Roles", "Active tokens", ""], users.users.map((u) => el("tr", {},
+        el("td", {}, el("code", { text: u.id }), u.id === who.id ? el("span", { class: "chip", text: "you" }) : null),
+        el("td", {},
+          u.roles.map((r) => el("span", { class: "chip ref", style: "margin-right:4px" }, r,
+            edit ? el("a", { href: "#", title: "Revoke " + r + " from " + u.id, style: "margin-left:5px;color:inherit;text-decoration:none",
+              onclick: (e) => { e.preventDefault(); attempt(async () => {
+                await api("/v1/auth/users/" + enc(u.id) + "/roles/" + enc(r), { method: "DELETE" });
+              }, redraw); } }, "×") : null)),
+          edit && roleNames.some((r) => !u.roles.includes(r))
+            ? (() => {
+                const pick = el("select", { class: "ns", title: "Assign a role" },
+                  el("option", { value: "", text: "+ role" }),
+                  roleNames.filter((r) => !u.roles.includes(r)).map((r) => el("option", { value: r, text: r })));
+                pick.addEventListener("change", () => pick.value && attempt(async () => {
+                  await api("/v1/auth/users/" + enc(u.id) + "/roles/" + enc(pick.value), { method: "PUT" });
+                }, redraw));
+                return pick;
+              })() : null),
+        el("td", { class: "muted" }, String(u.activeTokens)),
+        el("td", { style: "white-space:nowrap;text-align:right" }, edit ? [
+          el("button", { class: "act", text: "New token", onclick: () => newToken(u.id) }), " ",
+          el("button", { class: "act", text: "Set password", onclick: () => setPassword(u.id) }), " ",
+          u.id === who.id ? null : el("button", { class: "act danger", text: "Remove", onclick: () => removeUser(u.id) }),
+        ] : null)))),
+      edit ? el("div", { class: "body" }, el("button", { class: "act", text: "New user…", onclick: newUser })) : null),
+    gap(),
+    el("div", { class: "card" }, el("h2", { text: "Roles" }),
+      roles.roles.length
+        ? grid(["Role", "Grants", "Held by", ""], roles.roles.map((r) => el("tr", {},
+            el("td", {}, el("code", { text: r.name })),
+            el("td", {}, r.grants.length ? r.grants.map((g) => el("span", { class: "chip", style: "margin-right:4px", text: g }))
+                                         : el("span", { class: "muted", text: "nothing" })),
+            el("td", { class: "muted" }, r.users.length ? r.users.join(", ") : "nobody"),
+            el("td", { style: "white-space:nowrap;text-align:right" }, edit ? [
+              el("button", { class: "act", text: "Edit grants", onclick: () => putRole(r) }), " ",
+              el("button", { class: "act danger", text: "Remove", onclick: () => {
+                if (confirm("Remove role " + r.name + "?")) attempt(async () => {
+                  await api("/v1/auth/roles/" + enc(r.name), { method: "DELETE" });
+                }, redraw);
+              } }),
+            ] : null))))
+        : el("div", { class: "empty", text: "No roles yet. A user with no role can sign in and do nothing." }),
+      edit ? el("div", { class: "body" }, el("button", { class: "act", text: "New role…", onclick: () => putRole(null) })) : null),
+    gap(),
+    el("div", { class: "card" }, el("h2", { text: "Access tokens" }),
+      tokens.tokens.length
+        ? grid(["Token id", "User", "Label", "Created", "Expires", "State", ""], tokens.tokens.map((t) => el("tr", {},
+            el("td", {}, el("code", { text: t.tokenId })),
+            el("td", {}, el("code", { text: t.user })),
+            el("td", { class: "muted" }, t.label || "—"),
+            el("td", { class: "muted" }, formatTime(t.createdAt)),
+            el("td", { class: "muted" }, t.expiresAt ? formatTime(t.expiresAt) : "never"),
+            el("td", {}, el("span", { class: "chip " + (t.state === "active" ? "added" : "removed"), text: t.state })),
+            el("td", { style: "text-align:right" }, edit && t.state === "active"
+              ? el("button", { class: "act danger", text: "Revoke", onclick: () => {
+                  if (confirm("Revoke token " + t.tokenId + "? Every later request presenting it is refused.")) attempt(async () => {
+                    await api("/v1/auth/tokens/" + enc(t.tokenId), { method: "DELETE" });
+                  }, redraw);
+                } }) : null))))
+        : el("div", { class: "empty", text: "No tokens. A token is a revocable credential for one client, used in place of a password." }),
+      edit && users.users.length
+        ? el("div", { class: "body" }, el("button", { class: "act", text: "New token…", onclick: () => newToken(null) })) : null));
+}
+
+// ---- Performance --------------------------------------------------------------------------
+
+const PERF_KEEP = 150;
+
+async function renderPerf() {
+  state.perf = state.perf || [];
+  const tick = async () => {
+    const [p, m] = await Promise.all([api("/v1/ops/perf"), api("/v1/ops/metrics").catch((e) => ({ error: e.message }))]);
+    state.perf.push({ t: Date.parse(p.at), heap: p.process.heapLiveBytes, mem: p.process.memoryTotalBytes,
+                      gor: p.process.goroutines, gc: p.process.gcCycles, alloc: p.process.allocatedBytes });
+    if (state.perf.length > PERF_KEEP) state.perf.shift();
+    if (state.tab === "perf") drawPerf(p, m);
+  };
+  await tick();
+  // Cleared by selectTab and signOut. A failed poll is skipped rather than reported: the next
+  // one says the same thing two seconds later, and a 401 has already signed the page out.
+  state.perfTimer = setInterval(() => { tick().catch(() => {}); }, 2000);
+}
+
+function drawPerf(p, metrics) {
+  const s = state.perf, last = s[s.length - 1];
+  // Rates come from differences between samples, so the first sample has none.
+  const rate = (key) => s.slice(1).map((x, i) => {
+    const dt = (x.t - s[i].t) / 1000;
+    return dt > 0 ? (x[key] - s[i][key]) / dt : 0;
+  });
+  const allocRate = rate("alloc"), gcRate = rate("gc").map((v) => v * 60);
+  const tile = (title, reading, series, hint) => el("div", { class: "col", style: "flex:1 1 200px" },
+    el("div", { class: "card", title: hint }, el("h2", { text: title }),
+      el("div", { class: "body" }, el("div", { style: "font-size:20px;font-weight:600", text: reading }), spark(series))));
+  const lastOf = (a) => a.length ? a[a.length - 1] : null;
+  const q = p.queries, l = q.latency;
+  const queryRows = (list) => list.map((e) => el("tr", { class: "pick", title: "Open in the SQL tab",
+      onclick: () => { state.sqlText = e.sql.replace(/…$/, ""); switchNamespace(e.namespace, "sql"); } },
+    el("td", { class: "cell" }, el("code", { text: e.sql })),
+    el("td", { class: "muted" }, e.namespace),
+    el("td", {}, el("span", { class: "chip" + (e.error ? " removed" : ""), text: e.error ? "failed" : e.kind })),
+    el("td", {}, formatMs(e.elapsedMs)),
+    el("td", { class: "muted" }, String(e.rows)),
+    el("td", { class: "muted" }, String(e.rowsExamined)),
+    el("td", { class: "muted" }, e.plan || "—"),
+    el("td", { class: "muted" }, formatTime(e.when))));
+  const queryHead = ["Statement", "Namespace", "Kind", "Server time", "Rows", "Examined", "Plan", "When"];
+
+  setMain(
+    el("div", { class: "row" },
+      tile("Live heap", formatBytes(last.heap), s.map((x) => x.heap), "Bytes held by live objects"),
+      tile("Memory in use", formatBytes(last.mem), s.map((x) => x.mem), "Everything the Go runtime has mapped and not released"),
+      tile("Goroutines", String(last.gor), s.map((x) => x.gor), "Each connection and background loop is at least one"),
+      tile("Allocation", lastOf(allocRate) === null ? "…" : formatBytes(lastOf(allocRate)) + "/s", allocRate, "How fast memory is being allocated; the GC's workload"),
+      tile("GC cycles", lastOf(gcRate) === null ? "…" : gcRate[gcRate.length - 1].toFixed(0) + "/min", gcRate, "Completed collections per minute")),
+    el("div", { class: "muted", style: "font-size:12px;margin:8px 2px 12px" },
+      "Sampled every 2 seconds while this tab is open; the last " + s.length + " sample" + (s.length === 1 ? "" : "s") +
+      " are drawn. " + p.process.cpus + " CPUs, GOMAXPROCS " + p.process.gomaxprocs + ", memory zone " +
+      p.process.memoryZone + ", up " + Math.floor(p.uptimeSeconds / 60) + " min."),
+    el("div", { class: "card" }, el("h2", { text: "Statements run through this control plane" }),
+      l.count
+        ? grid(["Remembered", "Min", "Mean", "p50", "p95", "p99", "Max"], [el("tr", {},
+            el("td", { class: "muted" }, l.count + " of " + q.total),
+            [l.minMs, l.meanMs, l.p50Ms, l.p95Ms, l.p99Ms, l.maxMs].map((v) => el("td", {}, formatMs(v))))])
+        : el("div", { class: "empty", text: "None yet. Run something in the SQL tab." }),
+      el("div", { class: "body muted", style: "font-size:12px", text: q.note })),
+    gap(),
+    q.slowest.length ? el("div", { class: "card" }, el("h2", { text: "Slowest" }), grid(queryHead, queryRows(q.slowest))) : null,
+    q.slowest.length ? gap() : null,
+    q.recent.length ? el("div", { class: "card" }, el("h2", { text: "Most recent" }), grid(queryHead, queryRows(q.recent))) : null,
+    q.recent.length ? gap() : null,
+    metricsSection(metrics));
+}
+
+// ---- Replication --------------------------------------------------------------------------
+
+async function renderReplication() {
+  const soft = (p) => p.catch((e) => ({ error: e.message }));
+  const [peers, placement, conflicts] = await Promise.all([
+    soft(api("/v1/peers")), soft(api("/v1/placement")), soft(api(nsPath("/conflicts")))]);
+  const redraw = renderReplication;
+  const enc = encodeURIComponent;
+
+  const peerCard = (p) => {
+    const st = p.State || {}, perNS = Object.entries(st.namespaces || {});
+    const covers = (p.Namespaces || []).includes(state.ns);
+    return el("div", { class: "card", style: "margin-bottom:12px" },
+      el("h2", {}, p.Name, " ", el("span", { class: "chip " + (p.Failing ? "removed" : "added"), text: p.Failing ? "failing" : "healthy" })),
+      el("div", { class: "body" },
+        el("dl", { class: "kv" },
+          el("dt", { text: "address" }), el("dd", {}, el("code", { text: p.Addr })),
+          el("dt", { text: "direction" }), el("dd", { text: p.Mode || "—" }),
+          el("dt", { text: "namespaces" }), el("dd", {}, (p.Namespaces || []).map((n) => el("span", { class: "chip", style: "margin-right:4px", text: n }))),
+          el("dt", { text: "last success" }), el("dd", { text: st.lastSuccess && !st.lastSuccess.startsWith("0001") ? formatTime(st.lastSuccess) : "never" }),
+          el("dt", { text: "next attempt" }), el("dd", { text: p.NextAttempt && !p.NextAttempt.startsWith("0001") ? formatTime(p.NextAttempt) : "—" }),
+          st.lastError ? el("dt", { text: "last error" }) : null,
+          st.lastError ? el("dd", {}, el("span", { class: "chip removed", text: st.consecutiveFailures + " in a row" }), " ", st.lastError) : null),
+        state.canWrite ? el("div", { style: "margin-top:10px;display:flex;gap:8px;flex-wrap:wrap" },
+          el("button", { class: "act", text: "Sync now", onclick: () => attempt(async () => {
+            const res = await api("/v1/peers/" + enc(p.Name) + "/sync", { method: "POST" });
+            return "Synced with " + p.Name + ": " + JSON.stringify(res).slice(0, 400);
+          }, redraw) }),
+          covers
+            ? el("button", { class: "act", text: "Stop copying " + state.ns, onclick: () => attempt(async () =>
+                (await api("/v1/peers/" + enc(p.Name) + "/namespaces/" + enc(state.ns), { method: "DELETE" })).note, redraw) })
+            : el("button", { class: "act", text: "Copy " + state.ns + " to this node", onclick: () => attempt(async () =>
+                (await api("/v1/peers/" + enc(p.Name) + "/namespaces/" + enc(state.ns), { method: "PUT" })).note, redraw) })) : null),
+      perNS.length ? grid(["Namespace", "Last sync", "Pulled", "Pushed", "Conflicts", "Here / there", "Error"],
+        perNS.map(([ns, n]) => el("tr", {},
+          el("td", {}, el("code", { text: ns })),
+          el("td", { class: "muted" }, n.lastSync && !n.lastSync.startsWith("0001") ? formatTime(n.lastSync) : "never"),
+          el("td", { class: "muted" }, String(n.pulled)), el("td", { class: "muted" }, String(n.pushed)),
+          el("td", {}, n.openConflicts ? el("span", { class: "chip removed", text: String(n.openConflicts) }) : "0"),
+          el("td", {}, el("code", { text: (n.localMain || "").slice(0, 8) || "—" }), " / ", el("code", { text: (n.remoteMain || "").slice(0, 8) || "—" }),
+            n.localMain && n.localMain === n.remoteMain ? el("span", { class: "chip added", style: "margin-left:6px", text: "in step" }) : null),
+          el("td", { class: "muted" }, n.lastError || "—")))) : null);
+  };
+
+  const homes = Object.entries((placement && placement.homes) || {});
+  const open = (conflicts && conflicts.conflicts) || [];
+  setMain(
+    peers.error ? el("div", { class: "err", text: peers.error })
+      : !(peers.peers || []).length
+        ? el("div", { class: "card" }, el("h2", { text: "Peers" }), el("div", { class: "body" },
+            el("div", { class: "muted" }, "This server replicates with no other node. A peer is named at startup:"),
+            el("pre", { class: "doc", text: "kdb-service ... --peer name=standby,addr=tcp://other-host:4242,namespaces=app/*,mode=push,interval=30s" }),
+            el("div", { class: "muted", style: "font-size:12px", text:
+              "Adding a peer while the service runs is not built yet. Once one is configured, this tab " +
+              "shows its progress and can copy further namespaces to it without a restart." })))
+        : peers.peers.map(peerCard),
+    gap(),
+    el("div", { class: "card" }, el("h2", { text: "Conflicts in " + state.ns }),
+      conflicts.error ? el("div", { class: "body muted", text: conflicts.error })
+        : open.length
+          ? el("div", { class: "body" }, el("div", { class: "warn", text: open.length + " open. Both sides changed the same document and the namespace's rules did not settle it." }),
+              open.map((c) => el("pre", { class: "doc", style: "border-top:1px solid var(--border)", text: JSON.stringify(c, null, 2).slice(0, 1500) })))
+          : el("div", { class: "empty", text: "No open conflicts." })),
+    gap(),
+    el("div", { class: "card" }, el("h2", { text: "Placement" }),
+      homes.length
+        ? grid(["Namespace", "Home node"], homes.map(([ns, home]) => el("tr", {},
+            el("td", {}, el("code", { text: ns })), el("td", {}, el("code", { text: typeof home === "string" ? home : JSON.stringify(home) })))))
+        : el("div", { class: "empty", text: "No namespace has a single home: every node holding a namespace accepts its writes." })),
+    gap(),
+    el("div", { class: "card" }, el("h2", { text: "Moving to another node" }),
+      el("div", { class: "body" },
+        el("div", { style: "font-weight:600", text: "With replication (no downtime)" }),
+        el("ol", { style: "margin:6px 0 14px;padding-left:20px" },
+          el("li", { text: "Start the new node with --peer-addr, and name it here with --peer ...,mode=push." }),
+          el("li", { text: "Watch this tab until every namespace shows “in step”." }),
+          el("li", { text: "Drain this server (Ops tab) so no new write lands here, and press Sync now once more." }),
+          el("li", { text: "Point clients at the new node." })),
+        el("div", { style: "font-weight:600", text: "With a backup (a copy at one instant)" }),
+        el("ol", { style: "margin:6px 0 0;padding-left:20px" },
+          el("li", { text: "Recovery tab: Back up every namespace. Verify each backup." }),
+          el("li", {}, "Copy the backup directory to the new host and restore each namespace there: ",
+            el("code", { text: "kdb-inspect restore --namespace NS --from-backup DIR --backup-id ID --out NEW_DATA_DIR" }), "."),
+          el("li", { text: "Start the service on the new host over that data directory." })))));
+}
+
+// ---- Stored procedures: read, try and trace -----------------------------------------------
+
+const SAMPLE_PROCEDURES = {
+  "Newest write wins": `// Keep whichever side was written last.
+function main(conflict) {
+  var local = conflict.origins.local.timestampMicros;
+  var remote = conflict.origins.remote.timestampMicros;
+  return { take: remote > local ? "remote" : "local" };
+}`,
+  "Merge field by field": `// Each side keeps the fields only it changed. A field both changed keeps the local value.
+function main(conflict) {
+  if (!conflict.local || !conflict.remote) return { defer: true };
+  var out = JSON.parse(JSON.stringify(conflict.local));
+  for (var i = 0; i < conflict.fields.length; i++) {
+    var f = conflict.fields[i];
+    var key = f.path.slice(1);
+    if (key.indexOf("/") >= 0) return { defer: true };   // nested change: leave it to the next rule
+    var localChanged = JSON.stringify(f.local) !== JSON.stringify(f.base);
+    if (localChanged) continue;
+    if (f.present.remote) out[key] = f.remote; else delete out[key];
+  }
+  return { doc: out };
+}`,
+  "A delete always wins": `// If either side deleted the document, it stays deleted. Otherwise no opinion.
+function main(conflict) {
+  if (conflict.local === null || conflict.remote === null) return { delete: true };
+  return { defer: true };
+}`,
+  "Keep both (fork)": `// Keep the local document where it is and write the remote one to a new document.
+function main(conflict) {
+  return { fork: { keep: "local" } };
+}`,
+  "Look something up first (read mode)": `// Reads the database before deciding, and logs what it saw. Read mode only:
+// inside a merge (pure mode) there is no kdb object.
+function main(conflict) {
+  kdb.log("fields in conflict: " + conflict.fields.map(function (f) { return f.path; }).join(", "));
+  var rows = kdb.query("SELECT * FROM __TABLE__ LIMIT 3");
+  kdb.log("looked at " + rows.length + " row(s)");
+  var existing = kdb.get(conflict.docId);
+  kdb.log(existing ? "the document exists here" : "the document does not exist here");
+  return { take: "local" };
+}`,
+};
+
+const SAMPLE_CONFLICT = {
+  base: '{\n  "name": "Ada",\n  "qty": 1,\n  "status": "open"\n}',
+  local: '{\n  "name": "Ada",\n  "qty": 2,\n  "status": "open"\n}',
+  remote: '{\n  "name": "Ada L.",\n  "qty": 1,\n  "status": "closed"\n}',
+};
+
+async function renderProcedures() {
+  const list = await api(nsPath("/procedures")).catch((e) => ({ error: e.message, procedures: [] }));
+  const pr = state.proc = state.proc || { source: SAMPLE_PROCEDURES["Newest write wins"], name: "", mode: "read",
+    ...SAMPLE_CONFLICT, localAt: "1000", remoteAt: "2000", result: null, error: null };
+  const area = (value, rows) => { const t = el("textarea", { class: "doc", spellcheck: "false", style: "min-height:" + rows * 18 + "px" }); t.value = value; return t; };
+  const source = area(pr.source, 14);
+  const base = area(pr.base, 6), local = area(pr.local, 6), remote = area(pr.remote, 6);
+  const localAt = el("input", { type: "number", value: pr.localAt, style: "width:110px" });
+  const remoteAt = el("input", { type: "number", value: pr.remoteAt, style: "width:110px" });
+  const mode = el("select", { class: "ns" },
+    el("option", { value: "read", text: "read mode — may read the database and log" }),
+    el("option", { value: "pure", text: "pure mode — as inside a merge" }));
+  mode.value = pr.mode;
+  const keep = () => Object.assign(pr, { source: source.value, base: base.value, local: local.value, remote: remote.value,
+                                         localAt: localAt.value, remoteAt: remoteAt.value, mode: mode.value });
+  const side = (text, at, who) => {
+    const t = text.trim();
+    return { doc: t === "" ? null : JSON.parse(t), timestampMicros: Number(at) || 0, nodeId: who, commit: who + "-sample" };
+  };
+  const trace = async () => {
+    keep(); pr.error = null; pr.result = null;
+    try {
+      const b = pr.base.trim();
+      pr.result = await api(nsPath("/procedures/trace"), jsonReq("POST", {
+        source: pr.source, mode: pr.mode, base: b === "" ? null : JSON.parse(b),
+        local: side(pr.local, pr.localAt, "node-local"), remote: side(pr.remote, pr.remoteAt, "node-remote") }));
+    } catch (e) { pr.error = e.message; }
+    await renderProcedures();
+  };
+  const load = async (name) => {
+    keep();
+    try { const p = await api(nsPath("/procedures/" + encodeURIComponent(name))); pr.source = p.source; pr.name = name; pr.result = null; }
+    catch (e) { pr.error = e.message; }
+    await renderProcedures();
+  };
+  const save = async () => {
+    keep();
+    const v = await ask("Store this procedure in " + state.ns, [{ key: "name", label: "Name", value: pr.name }], "Store",
+      "It is recorded as a replicated definition, so every node serving this namespace gets it. A " +
+      "resolution chain that calls a procedure pins the hash of its source.");
+    if (!v || !v.name) return;
+    await attempt(async () => {
+      const res = await api(nsPath("/procedures/" + encodeURIComponent(v.name)), jsonReq("PUT", { source: pr.source }));
+      pr.name = v.name;
+      return "Stored " + v.name + " (source hash " + (res.sourceHash || "").slice(0, 12) + ").";
+    }, renderProcedures);
+  };
+  const samples = el("select", { class: "ns" }, el("option", { value: "", text: "Load a sample…" }),
+    Object.keys(SAMPLE_PROCEDURES).map((n) => el("option", { value: n, text: n })));
+  samples.addEventListener("change", () => {
+    if (!samples.value) return;
+    keep(); pr.source = SAMPLE_PROCEDURES[samples.value].replace("__TABLE__", state.ns.split("/").pop()); pr.name = ""; pr.result = null; pr.error = null;
+    renderProcedures();
+  });
+
+  const r = pr.result;
+  const show = (v) => v === undefined ? "—" : JSON.stringify(v);
+  const resultCards = !r ? [] : [
+    el("div", { class: "card" }, el("h2", { text: "Outcome" }),
+      el("div", { class: "body" },
+        r.ok
+          ? el("div", { class: "ok" }, el("strong", { text: r.decision.kind }), " — ", r.decision.meaning, ".")
+          : el("div", { class: "err" }, el("strong", { text: r.error.kind + " error" }), " — ", r.error.message),
+        el("div", { class: "muted", style: "font-size:12px" },
+          "Ran in " + formatMs(r.elapsedMs) + " in " + r.mode + " mode. Nothing was written and the decision was not applied. ",
+          el("span", { class: "chip", title: "what a resolution chain would pin", text: "source " + (r.sourceHash || "").slice(0, 12) })),
+        r.note ? el("div", { class: "warn", text: r.note }) : null,
+        r.returned !== undefined ? el("div", { style: "margin-top:8px" }, el("div", { class: "muted", style: "font-size:12px", text: "main(conflict) returned" }),
+          el("pre", { class: "doc", text: JSON.stringify(r.returned, null, 2) })) : null)),
+    gap(),
+    el("div", { class: "card" }, el("h2", { text: "What it did, in order" }),
+      r.events.length
+        ? grid(["#", "At", "Call", "Took", "Came back"], r.events.map((e) => el("tr", {},
+            el("td", { class: "muted" }, String(e.seq)),
+            el("td", { class: "muted" }, "+" + formatMs(e.atMs)),
+            el("td", {}, el("span", { class: "chip ref", text: "kdb." + e.kind }), " ", el("code", { text: e.detail }),
+              e.params && e.params.length ? el("div", { class: "muted", style: "font-size:12px", text: "params " + JSON.stringify(e.params) }) : null),
+            el("td", {}, formatMs(e.elapsedMs)),
+            el("td", { class: "cell" }, e.error ? el("span", { class: "chip removed", text: e.error })
+              : el("code", { title: e.result, text: e.bytes ? e.result : "nothing (null)" })))))
+        : el("div", { class: "empty", text: "It made no database reads." }),
+      r.logs.length
+        ? el("div", { class: "body" }, el("div", { class: "muted", style: "font-size:12px;margin-bottom:4px", text: "kdb.log output" }),
+            el("pre", { class: "doc", style: "padding:0", text: r.logs.map((l, i) => (i + 1) + "  " + l).join("\n") }))
+        : null),
+    gap(),
+    el("div", { class: "card" }, el("h2", { text: "What it was handed: conflict.fields" }),
+      (r.args.fields || []).length
+        ? grid(["Path", "Kind", "Base", "Local", "Remote"], r.args.fields.map((f) => el("tr", {},
+            el("td", {}, el("code", { text: f.path })), el("td", {}, el("span", { class: "chip", text: f.kind })),
+            el("td", { class: "cell" }, el("code", { text: f.present.base ? show(f.base) : "absent" })),
+            el("td", { class: "cell" }, el("code", { text: f.present.local ? show(f.local) : "absent" })),
+            el("td", { class: "cell" }, el("code", { text: f.present.remote ? show(f.remote) : "absent" })))))
+        : el("div", { class: "empty", text: "The two sides do not differ in any field." }),
+      el("details", { style: "padding:8px 12px" }, el("summary", { class: "muted", style: "cursor:pointer;font-size:12px", text: "The whole argument" }),
+        el("pre", { class: "doc", text: JSON.stringify(r.args, null, 2) }))),
+    gap(),
+  ];
+
+  setMain(
+    pr.error ? el("div", { class: "err", text: pr.error }) : null,
+    el("div", { class: "row" },
+      el("div", { class: "col" }, el("div", { class: "card" },
+        el("h2", { text: "Procedure" + (pr.name ? ": " + pr.name : "") }),
+        el("div", { class: "body" },
+          el("div", { style: "display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;align-items:center" },
+            samples,
+            (list.procedures || []).map((p) => el("button", { class: "act", title: "Load the stored procedure " + p.name + " (" + (p.sourceHash || "").slice(0, 12) + ")",
+              text: p.name, onclick: () => load(p.name) })),
+            !(list.procedures || []).length ? el("span", { class: "muted", style: "font-size:12px", text: "No procedures are stored in " + state.ns + " yet." }) : null),
+          source,
+          el("div", { style: "margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center" },
+            el("button", { class: "act", text: "Trace", onclick: trace }), mode,
+            state.canWrite && !isStagedNs(state.ns) ? el("button", { class: "act", text: "Store…", onclick: save }) : null)))),
+      el("div", { class: "col" }, el("div", { class: "card" }, el("h2", { text: "Sample conflict" }),
+        el("div", { class: "body" },
+          el("div", { class: "muted", style: "font-size:12px", text: "Base — what both sides last agreed on (empty: the document did not exist)" }), base,
+          el("div", { class: "muted", style: "font-size:12px;margin-top:8px" }, "Local (side 0), written at ", localAt, " µs (empty: this side deleted it)"), local,
+          el("div", { class: "muted", style: "font-size:12px;margin-top:8px" }, "Remote (side 1), written at ", remoteAt, " µs (empty: this side deleted it)"), remote)))),
+    gap(),
+    resultCards,
+    el("div", { class: "card" }, el("h2", { text: "How this works" }),
+      el("div", { class: "body muted", style: "font-size:12px" },
+        "A stored procedure settles a replication conflict on one document. It defines main(conflict) and returns exactly one of ",
+        el("code", { text: '{take:"local"|"remote"}' }), ", ", el("code", { text: "{doc:{…}}" }), ", ",
+        el("code", { text: '{fork:{keep:"local"|"remote"}}' }), ", ", el("code", { text: "{delete:true}" }), " or ", el("code", { text: "{defer:true}" }),
+        ". Trace runs it here against the sample conflict and shows the argument it was given, every database read with its " +
+        "result and timing, what it logged, and how the server reads what it returned. Tracing source you typed needs a write " +
+        "grant on the namespace, the same grant that would let you store it.")));
+}
+
+// ---- Back up every namespace --------------------------------------------------------------
+
+function backupAllSection(backups) {
+  if (!state.canWrite || (backups && backups.unavailable) || state.at) return null;
+  const run = async () => {
+    const targets = state.namespaces.map((n) => n.id).filter((id) => !isStagedNs(id));
+    if (!confirm("Back up " + targets.length + " namespace" + (targets.length === 1 ? "" : "s") + "?\n\n"
+        + "A restore point is saved first, naming one instant across all of them, then each is backed up in turn.")) return;
+    const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
+    const lines = [];
+    try {
+      await api("/v1/restore-points", jsonReq("POST", { name: "backup-" + stamp, message: "before backing up every namespace" }));
+      lines.push("Restore point backup-" + stamp + " saved.");
+    } catch (e) { lines.push("No restore point was saved (" + e.message + "); the backups below are each consistent on their own."); }
+    let failed = 0, empty = 0;
+    for (const id of targets) {
+      try {
+        const made = await api("/v1/ns/" + encodeURIComponent(id) + "/backups", jsonReq("POST", {}));
+        lines.push(id + ": backup " + made.backupId.slice(0, 8) + ", " + formatBytes(made.sizeBytes));
+      } catch (e) {
+        // A namespace nothing has been written to has no log yet, so there is nothing to copy.
+        if (/has no delta segments/.test(e.message)) { empty++; lines.push(id + ": empty, nothing to back up"); }
+        else { failed++; lines.push(id + ": FAILED — " + e.message); }
+      }
+    }
+    await renderRecovery();
+    flash((failed ? failed + " of " + targets.length + " backups failed. "
+      : (targets.length - empty) + " namespace" + (targets.length - empty === 1 ? "" : "s") + " backed up. ") + lines.join(" · "));
+  };
+  return el("div", { class: "card" }, el("h2", { text: "Whole database" }),
+    el("div", { class: "body" },
+      el("button", { class: "act", text: "Back up every namespace…", onclick: run }),
+      el("div", { class: "muted", style: "font-size:12px;margin-top:8px", text:
+        "Saves a restore point, then backs up each of the " + state.namespaces.length + " namespaces this server has open. " +
+        "Each backup is consistent on its own; the restore point names the instant they belong to. Verify them afterwards — " +
+        "an unverified backup is a guess." })));
+}
+
+// ---- Connecting an AI assistant -----------------------------------------------------------
+
+function mcpSection(who) {
+  const url = location.origin + "/mcp";
+  return el("div", { class: "card" }, el("h2", { text: "Operate with Claude (MCP)" }),
+    el("div", { class: "body" }, who.mcpEnabled
+      ? [el("div", { class: "muted", style: "font-size:12px;margin-bottom:6px", text:
+            "This server offers its control API as MCP tools. Each tool call is made with the credential the assistant " +
+            "was given, so issue it a token for a user holding only the grants it should have (Access tab)." }),
+         el("pre", { class: "doc", style: "user-select:all;border:1px solid var(--border);border-radius:6px",
+           text: 'claude mcp add --transport http kdb ' + url + ' --header "Authorization: Bearer <token>"' }),
+         el("div", { class: "muted", style: "font-size:12px;margin-top:6px", text:
+            "Tools that change something still need --control-write. Restoring the database to a point, promoting a " +
+            "restore, draining, reverting and setting passwords are not offered as tools; they stay here." })]
+      : el("div", { class: "muted", style: "font-size:12px", text:
+          "Off. Start the service with --control-mcp to serve the control API as MCP tools at " + url +
+          ", so an assistant can query, benchmark, trace procedures, take backups and administer users with its own credential." })));
 }
 
 function formatValue(v) {

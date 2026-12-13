@@ -129,6 +129,9 @@ type ServiceSettings struct {
 	// a control plane with no UI is only useful to a script, but separable for a deployment that
 	// wants the API alone.
 	ControlUI bool
+	// ControlMCP serves the control API as Model Context Protocol tools at /mcp on the control
+	// listener, so an AI assistant can operate the database. Off by default.
+	ControlMCP bool
 	// ControlSettingsPersist lets a setting changed through the control plane also be written back
 	// to the config file. Off by default: that file belongs to whoever deploys, not to the server,
 	// and a change applied without this is still reported as drift so nothing is silently lost.
@@ -287,6 +290,7 @@ type ServiceFile struct {
 	ControlAddr            *string         `json:"controlAddr"`
 	ControlWrite           *bool           `json:"controlWrite"`
 	ControlUI              *bool           `json:"controlUi"`
+	ControlMCP             *bool           `json:"controlMcp"`
 	ControlSettingsPersist *bool           `json:"controlSettingsPersist"`
 	ControlPromote         *bool           `json:"controlPromote"`
 	ControlBackupDir       *string         `json:"controlBackupDir"`
@@ -412,6 +416,7 @@ func ResolveService(file *ServiceFile, lookupEnv func(string) (string, bool), fl
 		setIf(&s.ControlAddr, file.ControlAddr)
 		setIf(&s.ControlWrite, file.ControlWrite)
 		setIf(&s.ControlUI, file.ControlUI)
+		setIf(&s.ControlMCP, file.ControlMCP)
 		setIf(&s.ControlSettingsPersist, file.ControlSettingsPersist)
 		setIf(&s.ControlPromote, file.ControlPromote)
 		setIf(&s.ControlBackupDir, file.ControlBackupDir)
@@ -558,6 +563,9 @@ func ResolveService(file *ServiceFile, lookupEnv func(string) (string, bool), fl
 	if err := envBool("KDB_CONTROL_UI", &s.ControlUI); err != nil {
 		return s, err
 	}
+	if err := envBool("KDB_CONTROL_MCP", &s.ControlMCP); err != nil {
+		return s, err
+	}
 	if err := envBool("KDB_CONTROL_PROMOTE", &s.ControlPromote); err != nil {
 		return s, err
 	}
@@ -619,6 +627,7 @@ func ResolveService(file *ServiceFile, lookupEnv func(string) (string, bool), fl
 		{"control-addr", func() { s.ControlAddr = flags.ControlAddr }},
 		{"control-write", func() { s.ControlWrite = flags.ControlWrite }},
 		{"control-ui", func() { s.ControlUI = flags.ControlUI }},
+		{"control-mcp", func() { s.ControlMCP = flags.ControlMCP }},
 		{"control-settings-persist", func() { s.ControlSettingsPersist = flags.ControlSettingsPersist }},
 		{"control-promote", func() { s.ControlPromote = flags.ControlPromote }},
 		{"control-backup-dir", func() { s.ControlBackupDir = flags.ControlBackupDir }},
