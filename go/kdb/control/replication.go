@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/limidus/kdb/go/kdb/auth"
 	"github.com/limidus/kdb/go/kdb/codec"
@@ -477,4 +478,59 @@ func (s *Server) handleDeepen(w http.ResponseWriter, r *http.Request, _ auth.Pri
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"namespace": ns, "results": rows, "shallowRoots": rt.ShallowRoots()})
+}
+
+// PeerNamespaceEditor is a replicator whose peers' namespace sets can change while it runs. The
+// control plane asks for it by type assertion on Options.Replication, so a ReplicationSource that
+// cannot do this is still a valid one and the endpoints say it cannot.
+type PeerNamespaceEditor interface {
+	AddNamespaces(name string, namespaces ...string) error
+	RemoveNamespaces(name string, namespaces ...string) error
+}
+
+const peerNamespaceNote = "This lasts until the service restarts: the peer's namespaces are read " +
+	"from --peer at startup. Add the namespace to that flag (or the config file) to keep it."
+
+// PUT /v1/peers/{name}/namespaces/{ns} starts replicating a namespace (or pattern) with a peer
+// that is already configured, and DELETE stops it. This is how a namespace is copied to another
+// node without restarting: the peer's next cycle, started at once, syncs it.
+func (s *Server) handlePeerNamespace(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	if !s.opts.AllowWrites {
+		writeError(w, http.StatusForbidden, "read_only",
+			"this control plane is read-only; start the service with --control-write to enable mutating endpoints")
+		return
+	}
+	editor, ok := s.opts.Replication.(PeerNamespaceEditor)
+	if s.opts.Replication == nil || !ok {
+		writeError(w, http.StatusNotFound, "no_replication",
+			"this process has no replication peers configured; start it with --peer to name the node to copy to")
+		return
+	}
+	peer, ns := r.PathValue("name"), r.PathValue("ns")
+	if r.Method == http.MethodDelete {
+		if err := editor.RemoveNamespaces(peer, ns); err != nil {
+			writeError(w, http.StatusConflict, "peer_change_refused", err.Error())
+			return
+		}
+		s.logf("kdb: control: %s stopped replicating %s with peer %s", principal.ID, ns, peer)
+		writeJSON(w, http.StatusOK, map[string]any{"peer": peer, "namespace": ns, "replicating": false,
+			"note": "What was already copied stays on the peer; only replication of it stops. " + peerNamespaceNote})
+		return
+	}
+	// A literal namespace this server does not hold cannot be copied anywhere, and a peer asked to
+	// sync one fails its whole cycle on it. A pattern is different: it selects whatever exists.
+	if !strings.ContainsAny(ns, "*?") {
+		if _, found := s.namespaces().Runtime(ns); !found {
+			writeError(w, http.StatusNotFound, "unknown_namespace",
+				"this server does not serve a namespace called "+ns+", so there is nothing to copy")
+			return
+		}
+	}
+	if err := editor.AddNamespaces(peer, ns); err != nil {
+		writeError(w, http.StatusConflict, "peer_change_refused", err.Error())
+		return
+	}
+	s.logf("kdb: control: %s started replicating %s with peer %s", principal.ID, ns, peer)
+	writeJSON(w, http.StatusOK, map[string]any{"peer": peer, "namespace": ns, "replicating": true,
+		"note": "A sync with this peer has been started. " + peerNamespaceNote})
 }

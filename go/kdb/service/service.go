@@ -130,6 +130,7 @@ func Main() {
 	fs.IntVar(&flagVals.MaintenanceMaxDefer, "maintenance-max-defer", flagVals.MaintenanceMaxDefer, "how many consecutive ticks write load may postpone a due maintenance pass before it runs anyway; -1 never forces one through, which risks a busy server never reclaiming")
 	fs.StringVar(&flagVals.ControlAddr, "control-addr", flagVals.ControlAddr, "control-plane HTTP listen address (host:port) serving the JSON control API and, unless --control-ui=false, the embedded control UI: namespaces, commit history, per-commit diffs, schema, and the resolved configuration with provenance. Unlike --admin-addr it authenticates every request against the same auth engine the wire listeners use; without --rbac that engine accepts any credentials, so a non-loopback address is refused unless --control-open (empty to disable). With --rbac, issue clients revocable access tokens: kdb-service token create")
 	fs.BoolVar(&flagVals.ControlWrite, "control-write", flagVals.ControlWrite, "allow the control plane's mutating endpoints. Off by default: turning the control plane on is not, by itself, a decision to let a browser write to the database. Nothing mutating is implemented yet, so today this only decides whether such a request is refused as forbidden or reported as not-yet-built")
+	fs.BoolVar(&flagVals.ControlMCP, "control-mcp", flagVals.ControlMCP, "serve the control API as Model Context Protocol tools at /mcp on --control-addr, so an AI assistant (for example Claude) can operate the database: query and inspect data, benchmark queries, read performance data, trace stored procedures, take backups, and administer users. Every tool call is authenticated and authorized with the caller's own credentials, and tools that change something still need --control-write. Off by default")
 	fs.BoolVar(&flagVals.ControlUI, "control-ui", flagVals.ControlUI, "serve the embedded single-page control UI on --control-addr; false leaves the JSON API alone on that listener")
 	fs.StringVar(&flagVals.ControlBackupDir, "control-backup-dir", flagVals.ControlBackupDir, "directory the control plane writes backups to (empty disables backups through it). Keep it off the data volume: a backup that shares a disk with the thing it is backing up is not a backup")
 	fs.StringVar(&flagVals.ControlStagingDir, "control-staging-dir", flagVals.ControlStagingDir, "directory the control plane restores backups into for inspection (empty disables staged restores). A staged copy is opened read-only alongside the live namespace so it can be browsed before it is trusted; keep this off the data volume, since a restore is most needed exactly when that volume is the problem")
@@ -419,6 +420,9 @@ func Main() {
 	stopCertMapWatch := watchCertMap(certPolicy, certMap)
 	defer stopCertMapWatch()
 	rbacStatus := "disabled"
+	// The registry the control plane administers users through. nil without --rbac: there is then
+	// nothing to administer, and the control plane says so.
+	var userAdmin control.UserAdmin
 	if rbac {
 		if dataDir != "" {
 			// Durable registry (Phase 2.7): users/roles live in the reserved _system/users and
@@ -432,6 +436,7 @@ func Main() {
 			}
 			defer reg.Close()
 			srv.AuthEngine = auth.NewRegistryAuthEngine(reg.Store)
+			userAdmin = reg.Store
 			rbacStatus = "enabled (durable registry under --data-dir; bootstrap via `kdb-service user create`)"
 		} else {
 			usersDag, err := dag.NewInMemoryCommitDag(auth.UsersNamespace)
@@ -450,6 +455,7 @@ func Main() {
 				os.Exit(1)
 			}
 			srv.AuthEngine = auth.NewRegistryAuthEngine(store)
+			userAdmin = store
 			rbacStatus = "enabled (in-memory registry - users vanish on restart; use --data-dir for durability)"
 		}
 	}
@@ -749,6 +755,8 @@ func Main() {
 			AllowWrites: cfg.ControlWrite,
 			Version:     version.Get().Version,
 			ServeUI:     cfg.ControlUI,
+			ServeMCP:    cfg.ControlMCP,
+			Users:       userAdmin,
 			// The live level holder, so log.level is adjustable without a restart.
 			LogLevel:             logLevel,
 			AllowSettingsPersist: cfg.ControlSettingsPersist,
@@ -1215,6 +1223,20 @@ func (l lazyReplication) SyncNow(name string) (peersync.V2Result, error) {
 		return r.SyncNow(name)
 	}
 	return peersync.V2Result{}, fmt.Errorf("no replication peers are configured")
+}
+
+func (l lazyReplication) AddNamespaces(name string, namespaces ...string) error {
+	if r := l.node.Replicator(); r != nil {
+		return r.AddNamespaces(name, namespaces...)
+	}
+	return fmt.Errorf("no replication peers are configured")
+}
+
+func (l lazyReplication) RemoveNamespaces(name string, namespaces ...string) error {
+	if r := l.node.Replicator(); r != nil {
+		return r.RemoveNamespaces(name, namespaces...)
+	}
+	return fmt.Errorf("no replication peers are configured")
 }
 
 func (l lazyReplication) FetchBodies(ns string, wanted map[codec.UUID]codec.Hash, treeHex string) (map[codec.UUID]document.Document, error) {

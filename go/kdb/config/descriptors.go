@@ -386,6 +386,13 @@ func serviceSpecs() []settingSpec {
 			inFile: func(f *ServiceFile) bool { return f.ControlUI != nil },
 		},
 		{
+			key: "control.mcp", flag: "control-mcp", env: "KDB_CONTROL_MCP",
+			scope: ScopeProcess, mutability: MutabilityRestart,
+			help:   "serve the control API as Model Context Protocol tools at /mcp on the control listener, so an AI assistant can operate the database with the caller's own credentials. Off by default",
+			value:  yn(func(s ServiceSettings) bool { return s.ControlMCP }),
+			inFile: func(f *ServiceFile) bool { return f.ControlMCP != nil },
+		},
+		{
 			key: "control.settingsPersist", flag: "control-settings-persist", env: "KDB_CONTROL_SETTINGS_PERSIST",
 			scope: ScopeProcess, mutability: MutabilityRestart,
 			help:   "allow a setting changed through the control plane to be written back to the config file. Off by default: that file belongs to whoever deploys, not to the server",
