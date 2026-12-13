@@ -29,6 +29,9 @@ type conn struct {
 	// tx is the open transaction - begun through database/sql's BeginTx or by a BEGIN statement
 	// - or nil in autocommit.
 	tx *connTx
+	// manual is SET AUTOCOMMIT = OFF: a transaction is always open, the next one starting as
+	// soon as one ends, so every write waits for a COMMIT.
+	manual bool
 }
 
 var (
@@ -98,6 +101,7 @@ func (c *conn) ResetSession(ctx context.Context) error {
 		c.tx.release()
 		c.tx = nil
 	}
+	c.manual = false
 	return nil
 }
 
@@ -181,6 +185,9 @@ func (c *conn) endTx(tx *connTx, commit bool) error {
 		return errTxDone
 	}
 	c.tx = nil
+	if c.manual {
+		c.tx = newConnTx(c.db, false, false)
+	}
 	c.mu.Unlock()
 	defer tx.release()
 	if !commit {
@@ -240,9 +247,32 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 	return &rows{columns: cols, data: data}, nil
 }
 
-// execControl runs BEGIN, COMMIT and ROLLBACK sent as statements.
+// execControl runs BEGIN, COMMIT, ROLLBACK and SET AUTOCOMMIT sent as statements.
 func (c *conn) execControl(stmt sql.Statement) error {
-	switch stmt.(type) {
+	switch s := stmt.(type) {
+	case sql.StmtSetAutoCommit:
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !s.On {
+			c.manual = true
+			if c.tx == nil {
+				c.tx = newConnTx(c.db, false, false)
+			}
+			return nil
+		}
+		if c.tx != nil {
+			if c.tx.hasWrites() {
+				return errors.New("kdb driver: a transaction with pending writes is open; COMMIT or ROLLBACK it before SET AUTOCOMMIT = ON")
+			}
+			if c.manual {
+				// The standing transaction manual mode kept open; one BEGIN or BeginTx opened
+				// stays until it is ended.
+				c.tx.release()
+				c.tx = nil
+			}
+		}
+		c.manual = false
+		return nil
 	case sql.StmtBegin:
 		c.mu.Lock()
 		defer c.mu.Unlock()

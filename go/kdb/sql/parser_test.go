@@ -230,7 +230,10 @@ func TestParseTransactionControl(t *testing.T) {
 		"BEGIN": sql.StmtBegin{}, "begin work;": sql.StmtBegin{}, "BEGIN TRANSACTION": sql.StmtBegin{},
 		"START TRANSACTION": sql.StmtBegin{}, "COMMIT": sql.StmtCommit{}, "commit work": sql.StmtCommit{},
 		"END": sql.StmtCommit{}, "ROLLBACK": sql.StmtRollback{}, "ROLLBACK TRANSACTION;": sql.StmtRollback{},
-		"ABORT": sql.StmtRollback{},
+		"ABORT":               sql.StmtRollback{},
+		"SET AUTOCOMMIT = ON": sql.StmtSetAutoCommit{On: true}, "set autocommit=off;": sql.StmtSetAutoCommit{},
+		"SET AUTOCOMMIT TO TRUE": sql.StmtSetAutoCommit{On: true}, "SET AUTOCOMMIT FALSE": sql.StmtSetAutoCommit{},
+		"SET AUTOCOMMIT = 1": sql.StmtSetAutoCommit{On: true}, "SET AUTOCOMMIT = 0": sql.StmtSetAutoCommit{},
 	} {
 		got, err := p.Parse(sqlText)
 		if err != nil {
@@ -244,7 +247,7 @@ func TestParseTransactionControl(t *testing.T) {
 			t.Errorf("%q is not reported as transaction control", sqlText)
 		}
 	}
-	for _, bad := range []string{"START", "BEGIN NOW", "COMMIT everything"} {
+	for _, bad := range []string{"START", "BEGIN NOW", "COMMIT everything", "SET", "SET AUTOCOMMIT", "SET AUTOCOMMIT = MAYBE", "SET search_path = x", "SET AUTOCOMMIT = ON OFF"} {
 		if _, err := p.Parse(bad); err == nil {
 			t.Errorf("%q parsed", bad)
 		}

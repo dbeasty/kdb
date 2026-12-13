@@ -182,6 +182,12 @@ export interface SqlExecDto {
   pageSize?: number;
   /** Paged SELECT: the previous page's continuation token. */
   continuation?: string;
+  /**
+   * Asks the server to commit the session's transaction as part of this statement when it is DML:
+   * one round trip instead of sqlExec then txCommit. The reply then has readOnly set. A server
+   * that does not know the field leaves the write pending, which readOnly=false says.
+   */
+  autoCommit?: boolean;
 }
 
 export interface SqlResultDto {

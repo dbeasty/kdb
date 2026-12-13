@@ -20,6 +20,10 @@ public sealed class SqlStatement {
     public data object Commit : SqlStatement()
     public data object Rollback : SqlStatement()
 
+    /** SET AUTOCOMMIT [=|TO] ON|OFF (also TRUE|FALSE, 1|0). Session state, like the rest of
+     * transaction control: the session host acts on it. */
+    public data class SetAutoCommit(val on: Boolean) : SqlStatement()
+
     // RBAC admin statements (docs/kdb-rbac-plan.md phase 4). These carry only primitive fields —
     // no dependency on kdb-auth's ResourcePath — since kdb-sql has no dependency on the auth
     // modules; SqlWireHost (which does) resolves them against UserStore/RoleStore directly,

@@ -55,6 +55,7 @@ func appendBinaryBody(b []byte, message Message) ([]byte, bool) {
 		b = appendOptString(b, 4, m.ParametersJSON)
 		b = appendInt(b, 5, int64(m.PageSize))
 		b = appendString(b, 6, m.Continuation)
+		b = appendBool(b, 7, m.AutoCommit)
 	case SqlResultMessage:
 		b = appendSqlResult(b, m)
 	case TxCommitMessage:
@@ -278,6 +279,8 @@ func decodeBinaryBody(header Header, body []byte) (Message, error) {
 				m.PageSize = int(r.int(wt))
 			case 6:
 				m.Continuation = r.str(wt)
+			case 7:
+				m.AutoCommit = r.bool(wt)
 			default:
 				r.skip(wt)
 			}

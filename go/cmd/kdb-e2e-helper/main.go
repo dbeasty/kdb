@@ -231,9 +231,10 @@ func load(ctx context.Context, cf commonFlags, count int) error {
 	return nil
 }
 
-// txDrop opens a session, buffers one INSERT on it via SqlExec (which the Go server does not
-// persist until TxCommit), and then drops the TCP connection without committing - the
-// disconnect-mid-transaction scenario. The write must never become visible, and the server must
+// txDrop opens a session, BEGINs a transaction, buffers one INSERT in it via SqlExec (which the
+// Go server does not persist until COMMIT or TxCommit), and then drops the TCP connection without
+// committing - the disconnect-mid-transaction scenario. The BEGIN is what makes it a transaction:
+// a session starts in autocommit, where the INSERT alone would commit with its statement. The write must never become visible, and the server must
 // stay healthy for later clients.
 func txDrop(cf commonFlags, docID, jsonBody string) error {
 	if cf.addr == "" || cf.namespace == "" {
@@ -296,6 +297,15 @@ func txDrop(cf commonFlags, docID, jsonBody string) error {
 	if !ok || sb.SessionID == "" {
 		return fmt.Errorf("session begin rejected: %+v", sbReply)
 	}
+	beginReply, err := request(wire.SqlExecMessage{
+		H: nextHeader(wire.MsgSqlExec), Namespace: cf.namespace, SessionID: sb.SessionID, SQL: "BEGIN",
+	})
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	if r, ok := beginReply.(wire.SqlResultMessage); !ok || r.Error != nil {
+		return fmt.Errorf("begin refused: %+v", beginReply)
+	}
 	insert := fmt.Sprintf(`INSERT INTO t (_doc) VALUES ('%s')`, jsonBody)
 	sqlReply, err := request(wire.SqlExecMessage{
 		H: nextHeader(wire.MsgSqlExec), Namespace: cf.namespace, SessionID: sb.SessionID, SQL: insert,
@@ -305,6 +315,9 @@ func txDrop(cf commonFlags, docID, jsonBody string) error {
 	}
 	if r, ok := sqlReply.(wire.SqlResultMessage); ok && r.Error != nil {
 		return fmt.Errorf("insert buffered with error: %s", *r.Error)
+	} else if ok && r.ReadOnly {
+		// The server committed it: there is no transaction to drop, and the scenario proves nothing.
+		return fmt.Errorf("the insert was committed instead of buffered")
 	}
 	// The whole point: no TxCommit, no orderly goodbye - just a dead socket.
 	_ = conn.Close()

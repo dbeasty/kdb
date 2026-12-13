@@ -144,6 +144,7 @@ internal class DefaultSqlEngine(
             is SqlStatement.BeginTransaction,
             is SqlStatement.Commit,
             is SqlStatement.Rollback,
+            is SqlStatement.SetAutoCommit,
             -> throw SqlPlanningException("transaction control must be handled by the session host", sql)
             is SqlStatement.CreateRole,
             is SqlStatement.DropRole,

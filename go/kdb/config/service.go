@@ -101,6 +101,10 @@ type ServiceSettings struct {
 	// when that is worth it. Off, every version is kept as the original file, whole
 	// (embed.StorageOptions.DisableAttachmentDeltas). On by default.
 	AttachmentDeltas bool
+	// SqlAutoCommit has a SQL write outside a transaction committed by the request that carries
+	// it, instead of by a TX_COMMIT of the client's own (server.KdbServerRuntime.SetSqlAutoCommit).
+	// On by default.
+	SqlAutoCommit bool
 	// DocumentCopies trades disk for read CPU (embed.StorageOptions.DocumentCopies): on, document
 	// versions in bulk commits get a second, by-value copy so a read need not decompress the commit.
 	// Off by default; switchable on restart, the next open re-filing existing versions to match.
@@ -207,6 +211,7 @@ func DefaultServiceSettings() ServiceSettings {
 		// Comfortably above any upload->commit gap a client takes; see AttachmentUploadGrace.
 		AttachmentUploadGrace: time.Hour,
 		AttachmentDeltas:      true,
+		SqlAutoCommit:         true,
 		CoalesceWrites:        true,
 		MaintenanceMaxDefer:   6,
 		// Off by default: a browser-reachable control plane is a deliberate exposure decision,
@@ -274,6 +279,7 @@ type ServiceFile struct {
 	AttachmentDeltaStepMB  *int            `json:"attachmentDeltaStepMb"`
 	DocumentValueMaxKB     *int            `json:"documentValueMaxKb"`
 	AttachmentDeltas       *bool           `json:"attachmentDeltas"`
+	SqlAutoCommit          *bool           `json:"sqlAutoCommit"`
 	DocumentCopies         *bool           `json:"documentCopies"`
 	TLS                    *ServiceTLSFile `json:"tls"`
 	LogLevel               *string         `json:"logLevel"`
@@ -390,6 +396,7 @@ func ResolveService(file *ServiceFile, lookupEnv func(string) (string, bool), fl
 		setIf(&s.AttachmentDeltaStepMB, file.AttachmentDeltaStepMB)
 		setIf(&s.DocumentValueMaxKB, file.DocumentValueMaxKB)
 		setIf(&s.AttachmentDeltas, file.AttachmentDeltas)
+		setIf(&s.SqlAutoCommit, file.SqlAutoCommit)
 		setIf(&s.DocumentCopies, file.DocumentCopies)
 		if file.MaintenanceMaxDefer != nil {
 			s.MaintenanceMaxDefer = *file.MaintenanceMaxDefer
@@ -524,6 +531,9 @@ func ResolveService(file *ServiceFile, lookupEnv func(string) (string, bool), fl
 	if err := envInt("KDB_ATTACHMENT_DELTA_STEP_MB", &s.AttachmentDeltaStepMB); err != nil {
 		return s, err
 	}
+	if err := envBool("KDB_SQL_AUTOCOMMIT", &s.SqlAutoCommit); err != nil {
+		return s, err
+	}
 	if err := envBool("KDB_DOCUMENT_COPIES", &s.DocumentCopies); err != nil {
 		return s, err
 	}
@@ -599,6 +609,7 @@ func ResolveService(file *ServiceFile, lookupEnv func(string) (string, bool), fl
 		{"attachment-delta-step-mb", func() { s.AttachmentDeltaStepMB = flags.AttachmentDeltaStepMB }},
 		{"document-value-max-kb", func() { s.DocumentValueMaxKB = flags.DocumentValueMaxKB }},
 		{"attachment-deltas", func() { s.AttachmentDeltas = flags.AttachmentDeltas }},
+		{"sql-autocommit", func() { s.SqlAutoCommit = flags.SqlAutoCommit }},
 		{"document-copies", func() { s.DocumentCopies = flags.DocumentCopies }},
 		{"maintenance-max-defer", func() { s.MaintenanceMaxDefer = flags.MaintenanceMaxDefer }},
 		{"tls-cert", func() { s.TLSCert = flags.TLSCert }},

@@ -223,6 +223,12 @@ func TestConcurrentFramesSameSessionAreOrdered(t *testing.T) {
 		t.Fatalf("create: %+v", r)
 	}
 
+	// Manual mode, so the inserts wait for the commit that follows them.
+	manual := c.sendSqlExec(t, "app/data", session, `SET AUTOCOMMIT = OFF`)
+	if r, ok := c.await(t, manual, 2*time.Second).(wire.SqlResultMessage); !ok || r.Error != nil {
+		t.Fatalf("set autocommit off: %+v", r)
+	}
+
 	// Sent without waiting for any reply: all three are in flight at once.
 	first := c.sendSqlExec(t, "app/data", session, `INSERT INTO t (id, v) VALUES ('a', '1')`)
 	second := c.sendSqlExec(t, "app/data", session, `INSERT INTO t (id, v) VALUES ('b', '2')`)

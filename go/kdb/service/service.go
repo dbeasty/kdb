@@ -126,6 +126,7 @@ func Main() {
 	fs.IntVar(&flagVals.DocumentValueMaxKB, "document-value-max-kb", flagVals.DocumentValueMaxKB, "turn document values on and cap each at this many KiB (at most 256; 0: off). Marks every namespace opened, after which older builds must not open it")
 	fs.IntVar(&flagVals.AttachmentDeltaStepMB, "attachment-delta-step-mb", flagVals.AttachmentDeltaStepMB, "how many MiB one maintenance pass reads diffing replaced attachment versions into deltas; a larger version is diffed over several passes (0: 4096)")
 	fs.BoolVar(&flagVals.AttachmentDeltas, "attachment-deltas", flagVals.AttachmentDeltas, "re-store a replaced attachment version as a delta against its successor when that saves space; false keeps every version as the original file, whole, and maintenance turns deltas already stored back into whole files")
+	fs.BoolVar(&flagVals.SqlAutoCommit, "sql-autocommit", flagVals.SqlAutoCommit, "commit a SQL write outside a transaction in the request that carries it (a session starts in autocommit; SET AUTOCOMMIT = OFF is manual mode); false makes every write wait for COMMIT or the client's own TX_COMMIT. Explicit transactions are unaffected")
 	fs.BoolVar(&flagVals.DocumentCopies, "document-copies", flagVals.DocumentCopies, "trade disk for read CPU: give document versions in bulk commits (16 KiB or more of other bodies in the same commit, rather than 64 KiB) a by-value copy, so a read finds the document alone instead of decompressing its commit. Off by default. Switchable on restart: the next open re-files existing versions in the background, and turning it off gives the copies' disk back as the blob store merges")
 	fs.IntVar(&flagVals.MaintenanceMaxDefer, "maintenance-max-defer", flagVals.MaintenanceMaxDefer, "how many consecutive ticks write load may postpone a due maintenance pass before it runs anyway; -1 never forces one through, which risks a busy server never reclaiming")
 	fs.StringVar(&flagVals.ControlAddr, "control-addr", flagVals.ControlAddr, "control-plane HTTP listen address (host:port) serving the JSON control API and, unless --control-ui=false, the embedded control UI: namespaces, commit history, per-commit diffs, schema, and the resolved configuration with provenance. Unlike --admin-addr it authenticates every request against the same auth engine the wire listeners use; without --rbac that engine accepts any credentials, so a non-loopback address is refused unless --control-open (empty to disable). With --rbac, issue clients revocable access tokens: kdb-service token create")
@@ -337,6 +338,7 @@ func Main() {
 
 	srv := server.NewKdbServerRuntime(rt)
 	srv.SetMaxResultRows(cfg.MaxResultRows)
+	srv.SetSqlAutoCommit(cfg.SqlAutoCommit)
 	srv.CoalesceWrites = cfg.CoalesceWrites
 
 	switch peerConflictPolicy {

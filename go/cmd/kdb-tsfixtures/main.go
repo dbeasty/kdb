@@ -231,6 +231,7 @@ func buildBinaryFrames() []frameFixture {
 		{"sessionBeginAckError", wire.SessionBeginAckMessage{H: hdr(wire.MsgSessionBeginAck, 4), Namespace: "app/users", ReadConsistency: "READ_COMMITTED", Error: strptr("denied")}},
 		{"sqlExec", wire.SqlExecMessage{H: hdr(wire.MsgSqlExec, 5), Namespace: "app/users", SessionID: "sess-1", SQL: "SELECT * FROM users WHERE id = ?", ParametersJSON: strptr(`["u1"]`)}},
 		{"sqlExecPaged", wire.SqlExecMessage{H: hdr(wire.MsgSqlExec, 6), Namespace: "app/users", SessionID: "sess-1", SQL: "SELECT name FROM users", PageSize: 300, Continuation: "opaque-token"}},
+		{"sqlExecAutoCommit", wire.SqlExecMessage{H: hdr(wire.MsgSqlExec, 7), Namespace: "app/users", SessionID: "sess-1", SQL: "DELETE FROM users WHERE id = ?", ParametersJSON: strptr(`["u1"]`), AutoCommit: true}},
 		{"sqlResultRows", wire.SqlResultMessage{H: hdr(wire.MsgSqlResult, 5), Namespace: "app/users", SessionID: "sess-1", Columns: []string{"id", "name", "doc"}, Rows: [][]string{{"u1", "ada", docJSON}, {"u2", "", "é"}}, ReadOnly: true, ResolvedCommitHex: head, ContinuationToken: "next"}},
 		{"sqlResultWrite", wire.SqlResultMessage{H: hdr(wire.MsgSqlResult, 6), Namespace: "app/users", SessionID: "sess-1", RowsAffected: 2, GeneratedIDs: []string{docID, docID}}},
 		{"sqlResultError", wire.SqlResultMessage{H: hdr(wire.MsgSqlResult, 7), Namespace: "app/users", SessionID: "sess-1", Error: &sqlError, ErrorCode: &busy, RetryAfterMs: &retry}},

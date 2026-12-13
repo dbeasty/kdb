@@ -395,6 +395,12 @@ public sealed class WireMessage {
         val sessionId: String,
         val sql: String,
         val parametersJson: String?,
+        /** Asks the server to commit the session's transaction as part of this statement when it
+         * is DML: one round trip instead of SQL_EXEC then TX_COMMIT. The Go server then replies
+         * with readOnly set (nothing is left to commit); one that does not know the field leaves
+         * the write pending, which readOnly=false says. The Kotlin server commits autocommit DML
+         * itself either way. Left unset inside an explicit transaction. */
+        val autoCommit: Boolean = false,
     ) : WireMessage()
 
     public data class SqlResult(

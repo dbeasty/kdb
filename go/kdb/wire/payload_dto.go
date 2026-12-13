@@ -276,6 +276,7 @@ type sqlExecDto struct {
 	ParametersJSON *string `json:"parametersJson"`
 	PageSize       int     `json:"pageSize,omitempty"`
 	Continuation   string  `json:"continuation,omitempty"`
+	AutoCommit     bool    `json:"autoCommit,omitempty"`
 }
 
 type sqlResultDto struct {

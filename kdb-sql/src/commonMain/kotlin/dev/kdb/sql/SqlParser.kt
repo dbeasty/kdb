@@ -40,6 +40,7 @@ internal class RecursiveDescentSqlParser : SqlParser {
             matchKeyword("START") -> parseStartTransaction()
             matchKeyword("COMMIT") -> parseCommit()
             matchKeyword("ROLLBACK") -> parseRollback()
+            matchKeyword("SET") -> parseSetAutoCommit()
             matchKeyword("CREATE") -> parseCreate()
             matchKeyword("ALTER") -> parseAlter()
             matchKeyword("DROP") -> parseDrop()
@@ -71,6 +72,16 @@ internal class RecursiveDescentSqlParser : SqlParser {
     private fun parseRollback(): SqlStatement {
         if (matchKeyword("WORK")) { /* optional */ }
         return SqlStatement.Rollback
+    }
+
+    private fun parseSetAutoCommit(): SqlStatement {
+        expectKeyword("AUTOCOMMIT")
+        if (!matchChar('=')) matchKeyword("TO")
+        return when {
+            matchKeyword("ON") || matchKeyword("TRUE") || matchKeyword("1") -> SqlStatement.SetAutoCommit(true)
+            matchKeyword("OFF") || matchKeyword("FALSE") || matchKeyword("0") -> SqlStatement.SetAutoCommit(false)
+            else -> throw parseError("expected ON or OFF")
+        }
     }
 
     private fun parseCreate(): SqlStatement {
