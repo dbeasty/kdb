@@ -127,7 +127,10 @@ type IngestEnv struct {
 	// could not make one durable refuses it up front rather than after installing it.
 	CanInstallSnapshot func() error
 	// SnapshotInstalled makes an installed snapshot durable - see InstallSnapshot. nil leaves it
-	// in memory, which is all a memory runtime has.
+	// in memory, which is all a memory runtime has. It is called with the snapshot's root while
+	// main is still at genesis - the documents and the root are in storage and the DAG, but
+	// nothing is served from them until it returns - so it must take the root from its argument,
+	// not from the head, and record main as naming it.
 	SnapshotInstalled func(document.Commit) error
 	// ShallowRootsChanged records the namespace's shallow roots durably when Deepen changes them -
 	// see Deepen for the order it is called in. nil: nothing to record (memory runtimes).

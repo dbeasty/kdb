@@ -85,9 +85,17 @@ def test_new_node_bootstraps_from_a_snapshot_and_survives_kill9():
         wait_for("the snapshot to arrive", lambda: (get(joiner, docs[-1]) or {}).get("n") == len(docs) - 1)
 
         joiner.kill9()
+        # Back up without its peer first. A joiner that lost the snapshot fetches it again within
+        # milliseconds of starting, which made this pass on a node that had in fact come back
+        # empty - and fail only when the first read beat the second bootstrap. With no peer, what
+        # it serves is what the kill left on disk.
+        peer_args, joiner.extra_args = joiner.extra_args, []
         joiner.restart()
         for i, doc in enumerate(docs):
             assert (get(joiner, doc) or {}).get("n") == i, f"doc {doc} lost across kill -9:\n{joiner.logs()}"
+        joiner.stop()
+        joiner.extra_args = peer_args
+        joiner.restart()
 
         # And it keeps following the source commit by commit.
         put(source, DOC_B, {"id": DOC_B, "after": "bootstrap"})
