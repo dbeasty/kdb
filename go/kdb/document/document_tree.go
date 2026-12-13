@@ -159,8 +159,84 @@ func (t DocumentTree) WithAll(entries []TreeEntry) (DocumentTree, error) {
 			newSize++
 		}
 	}
-	nh := trieWithAll(h, items)
+	nh := trieWithAll(h, items, nil)
 	return DocumentTree{TreeHash: nh.rootHash(), size: newSize, trie: nh}, nil
+}
+
+// WithAllPrev is WithSpinePrev for each of entries in turn - the same tree, the same hash, the
+// same report of what each document's version was before - for entries naming distinct
+// documents, with each node they touch hashed once. Writes committed together (a coalesced
+// batch) all pass through the root and, between them, most of the level below it: one at a time
+// each of them hashed those nodes again, and placed a whole tree nobody would ever read.
+//
+// spines is nil, or holds beside each entry its version's hashes folded in advance (NewLeafSpine;
+// nil where there are none). prev[i] is what entries[i].DocID had in t. Entries that name a
+// document twice are applied one at a time instead, so the answer is always sequential With's.
+func (t DocumentTree) WithAllPrev(entries []TreeEntry, spines []*LeafSpine) (DocumentTree, []TreeEntryPrev, error) {
+	prev := make([]TreeEntryPrev, len(entries))
+	spineAt := func(i int) *LeafSpine {
+		if spines == nil {
+			return nil
+		}
+		return spines[i]
+	}
+	sequential := func() (DocumentTree, []TreeEntryPrev, error) {
+		out := t
+		for i, en := range entries {
+			next, h, had, err := out.WithSpinePrev(en.DocID, en.ContentHash, spineAt(i))
+			if err != nil {
+				return DocumentTree{}, nil, err
+			}
+			out, prev[i] = next, TreeEntryPrev{ContentHash: h, Existed: had}
+		}
+		return out, prev, nil
+	}
+	if len(entries) < 2 { // the ordinary commit: one document, nothing to share
+		return sequential()
+	}
+	order := make([]int, len(entries))
+	items := make([]trieItem, len(entries))
+	for i, en := range entries {
+		order[i] = i
+		items[i] = trieItem{key: uuidKey(en.DocID), hash: en.ContentHash}
+	}
+	sort.Slice(order, func(a, b int) bool { return bytes.Compare(items[order[a]].key[:], items[order[b]].key[:]) < 0 })
+	distinct := true
+	for i := 1; i < len(order); i++ {
+		if items[order[i-1]].key == items[order[i]].key {
+			distinct = false
+			break
+		}
+	}
+	if !distinct {
+		return sequential()
+	}
+	sorted := make([]trieItem, len(items))
+	var sortedSpines []*LeafSpine
+	if spines != nil {
+		sortedSpines = make([]*LeafSpine, len(items))
+	}
+	h := t.trieRootOrBuild()
+	newSize := t.Size()
+	for at, i := range order {
+		sorted[at] = items[i]
+		if spines != nil {
+			sortedSpines[at] = spines[i]
+		}
+		was, existed := h.get(entries[i].DocID)
+		prev[i] = TreeEntryPrev{ContentHash: was, Existed: existed}
+		if !existed {
+			newSize++
+		}
+	}
+	nh := trieWithAll(h, sorted, sortedSpines)
+	return DocumentTree{TreeHash: nh.rootHash(), size: newSize, trie: nh}, prev, nil
+}
+
+// TreeEntryPrev is what a document's entry was before an update: for DocumentTree.WithAllPrev.
+type TreeEntryPrev struct {
+	ContentHash codec.Hash
+	Existed     bool
 }
 
 // TreeEntry is one document's entry in a tree: for DocumentTree.WithAll.

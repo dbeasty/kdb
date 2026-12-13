@@ -199,8 +199,12 @@ func uuidAfter(a, b codec.UUID) bool {
 // the references they add. Records refer to each other by refLocal|index until placed.
 type trieEdit struct {
 	v     trieView
-	spine *LeafSpine      // trieWithSpine: the new leaf's hashes, worked out before the edit
-	keep  map[uint64]bool // translate: the segments a rebased tree may refer into
+	spine *LeafSpine // trieWithSpine: the new leaf's hashes, worked out before the edit
+	// trieWithAll: the batch's items (sorted by key) and, beside each, its version's hashes
+	// worked out before the edit - nil where there are none.
+	batch       []trieItem
+	batchSpines []*LeafSpine
+	keep        map[uint64]bool // translate: the segments a rebased tree may refer into
 	// Shared across the trees of one rebase (rebaseTrees), so a record several of them reach is
 	// translated, copied and placed once and then shared, as it was before.
 	memo, placed map[tref]tref
@@ -233,6 +237,7 @@ func getEdit(v trieView) *trieEdit {
 
 func putEdit(e *trieEdit) {
 	e.v, e.keep, e.memo, e.placed, e.spine = trieView{}, nil, nil, nil, nil
+	e.batch, e.batchSpines = nil, nil
 	if len(e.recs) > 1024 { // a large rebase: do not keep its buffer
 		e.recs = nil
 	}
@@ -285,11 +290,30 @@ func (e *trieEdit) newLeaf(key *[16]byte, content codec.Hash, depth int) tref {
 	var h [32]byte
 	if sp := e.spine; sp != nil && sp.id == *key && sp.content == content {
 		h = sp.at[depth]
+	} else if sp := e.batchSpine(key, content); sp != nil {
+		h = sp.at[depth]
 	} else {
 		h = foldLeaf(key[:], content, depth)
 	}
 	*rec = editRec{hash: h, id: *key, content: content, leaf: true}
 	return r
+}
+
+// batchSpine is the spine a batch carries for (key, content), or nil. A leaf an edit makes is not
+// always one of the batch's own - an entry already in the tree is made again a level down when
+// one of them lands beside it - so this looks the key up rather than assume.
+func (e *trieEdit) batchSpine(key *[16]byte, content codec.Hash) *LeafSpine {
+	if e.batchSpines == nil {
+		return nil
+	}
+	i := sort.Search(len(e.batch), func(i int) bool { return bytes.Compare(e.batch[i].key[:], key[:]) >= 0 })
+	if i == len(e.batch) || e.batch[i].key != *key {
+		return nil
+	}
+	if sp := e.batchSpines[i]; sp != nil && sp.id == *key && sp.content == content {
+		return sp
+	}
+	return nil
 }
 
 // LeafSpine is a document version's leaf hash folded up to every depth of the trie: at[d] is what
@@ -519,8 +543,9 @@ func trieWithSpine(h *trieTree, id codec.UUID, contentHash codec.Hash, spine *Le
 // trieWithAll is trieWith for a batch: items sorted by key, no key twice. Each node the batch
 // touches is hashed once, where inserting the items one at a time hashes the nodes near the root
 // once per item - which, building a large tree a page at a time, was most of the cost of
-// building it.
-func trieWithAll(h *trieTree, items []trieItem) *trieTree {
+// building it. spines, when not nil, holds beside each item its version's hashes worked out in
+// advance (nil where there are none): a leaf made for that item takes its hash from there.
+func trieWithAll(h *trieTree, items []trieItem, spines []*LeafSpine) *trieTree {
 	var s *trieSlab
 	var root tref
 	var gen uint32
@@ -537,6 +562,7 @@ func trieWithAll(h *trieTree, items []trieItem) *trieTree {
 	if want := 4*len(items) + 2*trieDepth + 4; len(e.recs) < want {
 		e.recs = make([]editRec, want)
 	}
+	e.batch, e.batchSpines = items, spines
 	nr := e.insertMany(root, items, 0)
 	out := h
 	if nr != root {

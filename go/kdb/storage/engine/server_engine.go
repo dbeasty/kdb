@@ -1073,23 +1073,33 @@ func (e *ServerEngine) commitTreeLocked(namespaceID string, parentTreeHash codec
 	}
 	baseTree := e.tree
 	changed := make([]TreeChange, 0, len(puts))
+	entries := make([]document.TreeEntry, 0, len(puts))
+	spines := make([]*document.LeafSpine, 0, len(puts))
 	for _, doc := range puts {
 		h, spine, err := e.versionHashes(doc)
 		if err != nil {
 			return document.DocumentTree{}, err
 		}
 		changed = append(changed, TreeChange{DocID: doc.ID, ContentHash: h})
+		entries = append(entries, document.TreeEntry{DocID: doc.ID, ContentHash: h})
+		spines = append(spines, spine)
+	}
+	// The tree is updated first, and for all of the commit's documents at once: they share the
+	// root and most of the level below it, which one update per document hashed again each time
+	// (46% of the write gate's CPU under coalesced writes). The walk that inserts a version also
+	// reports the one it replaces (W7). Nothing reads e.tree before it is published below, so
+	// the order is invisible to readers.
+	next, prevs, err := e.tree.WithAllPrev(entries, spines)
+	if err != nil {
+		return document.DocumentTree{}, err
+	}
+	e.tree = next
+	for i, doc := range puts {
+		h, prev, hadPrev := entries[i].ContentHash, prevs[i].ContentHash, prevs[i].Existed
 		// Under a mode that deletes delta segments, the log is not a home
 		// this version can rely on - but that home is filled in lazily, at
 		// PrepareForTruncation time, not here. See document_bodies.go.
 		//
-		// The tree is updated first: the walk that inserts the version also reports the one it
-		// replaces (W7), where a lookup before it walked the same path again. Nothing reads
-		// e.tree before it is published below, so the order is invisible to readers.
-		next, prev, hadPrev, err := e.tree.WithSpinePrev(doc.ID, h, spine)
-		if err != nil {
-			return document.DocumentTree{}, err
-		}
 		// Pin before Put, never after: Put evicts to stay within budget as
 		// part of the insert, so a version pinned afterwards can already be
 		// gone - and for a document larger than one shard's share of the
@@ -1114,7 +1124,6 @@ func (e *ServerEngine) commitTreeLocked(namespaceID string, parentTreeHash codec
 				e.docsByHash.Unpin(prev)
 			}
 		}
-		e.tree = next
 	}
 	if len(durable) > 0 {
 		e.durMu.Lock()
