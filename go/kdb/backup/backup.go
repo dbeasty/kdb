@@ -101,6 +101,11 @@ type Manifest struct {
 // ErrNoLog is why a namespace nothing has been written to cannot be backed up: it has no log yet.
 var ErrNoLog = errors.New("no delta segments")
 
+// ErrHeadNotLogged is returned for a Cut named by a head that never reached the log within
+// CreateOptions.HeadWait. Nothing is recorded: a backup cut anywhere else would not be of the
+// instant that was asked for.
+var ErrHeadNotLogged = errors.New("the head commit was not written to the log in time")
+
 // CreateOptions tunes CreateWithOptions.
 type CreateOptions struct {
 	// Definitions is stored verbatim in the manifest (Manifest.Definitions).
@@ -109,6 +114,70 @@ type CreateOptions struct {
 	// now: nothing after the cut is included. It is how several namespaces that are still being
 	// written are captured as of one instant (CreateDatabaseOnline).
 	Cut *Cut
+	// HeadWait bounds how long a Cut named by head waits for that commit to reach the log
+	// (awaitLogged); 0 means DefaultHeadWait.
+	HeadWait time.Duration
+}
+
+// DefaultHeadWait is how long a backup cut at a head waits for the head's frame to be written.
+const DefaultHeadWait = 10 * time.Second
+
+// awaitLogged returns once the commit head is in namespaceID's log.
+//
+// A namespace's head is not in its log the moment it becomes the head. A commit is made the head
+// under the DAG's lock and its record is then handed to the log writer, which frames and appends
+// it from its own goroutine (embed's commitLogWriter - that hand-off is what lets commits share a
+// sync). So for a moment the head is real and its frame is not yet in the file, and a backup cut
+// at that head that looked straight away did not find it. It always arrives, in commit order, so
+// this waits for it rather than failing.
+//
+// The first look is at the whole log, newest segment first: the head is usually there already,
+// near the end, but a backup of many namespaces can reach this one long after its head was read,
+// by when the frame may be several segments back. If it is nowhere, it has yet to be written and
+// can only land at the end of the log as it stands now or in a segment begun later, so the waits
+// after that read only those.
+func awaitLogged(shim storage.PlatformIOShim, namespaceID string, head codec.Hash, wait time.Duration) error {
+	if wait <= 0 {
+		wait = DefaultHeadWait
+	}
+	deadline := time.Now().Add(wait)
+	pause := time.Millisecond
+	// from is the oldest segment worth reading: every one on the first pass, and after it the
+	// one that was newest then, with whatever the writer has started since.
+	from, first := int64(-1), true
+	for {
+		seqs, err := integrity.ListSequencedSegments(shim, namespaceID)
+		if err != nil {
+			return err
+		}
+		newest := int64(-1)
+		if len(seqs) > 0 {
+			newest = seqs[len(seqs)-1]
+		}
+		for i := len(seqs) - 1; i >= 0 && seqs[i] >= from; i-- {
+			_, commits, err := integrity.VerifiedSegmentPrefix(shim, namespaceID, seqs[i])
+			if err != nil {
+				// Damage is for the backup's own pass to report, with what it knows.
+				return nil
+			}
+			for j := len(commits) - 1; j >= 0; j-- {
+				if commits[j].CommitHash == head {
+					return nil
+				}
+			}
+		}
+		if first {
+			from, first = newest, false
+		}
+		if time.Now().After(deadline) {
+			// The backup's own pass over the whole log reports it as missing (ErrHeadNotLogged).
+			return nil
+		}
+		time.Sleep(pause)
+		if pause < 50*time.Millisecond {
+			pause *= 2
+		}
+	}
 }
 
 // Cut is a point in a namespace's log. The log only grows by appending, so everything before a
@@ -227,9 +296,19 @@ func CreateWithOptions(shim storage.PlatformIOShim, namespaceID string, store Ob
 	// The commit count and the tips are worked out as the segments stream past (logTips), not
 	// from every commit of every segment held at once: that map held the whole log, operations
 	// and all, in memory for the length of the backup (plan bug 4).
+	byHead := opts.Cut != nil && opts.Cut.ByHead
+	if byHead {
+		if err := awaitLogged(shim, namespaceID, opts.Cut.Head, opts.HeadWait); err != nil {
+			return nil, err
+		}
+		// The wait may have outlasted a rotation: the head can be in a segment begun since the
+		// list above was taken.
+		if seqs, err = integrity.ListSequencedSegments(shim, namespaceID); err != nil {
+			return nil, err
+		}
+	}
 	heads := newLogTips()
 	prefixLen := make([]int, len(seqs))
-	byHead := opts.Cut != nil && opts.Cut.ByHead
 	headAt := -1
 	for i, seq := range seqs {
 		prefix, commits, err := integrity.VerifiedSegmentPrefix(shim, namespaceID, seq)
@@ -278,8 +357,8 @@ func CreateWithOptions(shim storage.PlatformIOShim, namespaceID string, store Ob
 	}
 	if byHead {
 		if headAt < 0 {
-			return nil, fmt.Errorf("backup: commit %s, the head of %s when the backup's instant was taken, is not in its log",
-				opts.Cut.Head.Hex(), namespaceID)
+			return nil, fmt.Errorf("backup: commit %s, the head of %s when the backup's instant was taken, is not in its log: %w",
+				opts.Cut.Head.Hex(), namespaceID, ErrHeadNotLogged)
 		}
 		// Segments after the one holding the head hold only what came later.
 		seqs, prefixLen = seqs[:headAt+1], prefixLen[:headAt+1]
