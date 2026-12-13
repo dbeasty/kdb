@@ -112,9 +112,9 @@ func envProbeValue(key string) string {
 	switch key {
 	case "storage.memory", "auth.rbac", "tls.clientAuth", "control.write":
 		return "true"
-	case "control.settingsPersist", "control.promote", "storage.documentCopies", "storage.coalesceWrites":
+	case "control.settingsPersist", "control.promote", "storage.documentCopies":
 		return "true"
-	case "control.ui", "governance.attachmentDeltas":
+	case "control.ui", "governance.attachmentDeltas", "storage.coalesceWrites":
 		// Defaults to on, so "true" would be indistinguishable from nothing happening.
 		return "false"
 	case "memory.budgetMB", "memory.limitMB", "memory.reserveMB", "memory.cacheMB",
@@ -348,5 +348,24 @@ func TestResolveServiceToleratesNilCallbacks(t *testing.T) {
 				t.Errorf("with nothing to consult, the result must be the defaults; got %+v", got)
 			}
 		})
+	}
+}
+
+// Coalesced writes are on unless turned off.
+func TestCoalesceWritesIsOnByDefault(t *testing.T) {
+	none := func(string) (string, bool) { return "", false }
+	resolved, err := ResolveService(nil, none, noFlags, ServiceSettings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resolved.CoalesceWrites {
+		t.Fatal("coalesced writes are off by default")
+	}
+	off := func(name string) (string, bool) { return "false", name == "KDB_COALESCE_WRITES" }
+	if resolved, err = ResolveService(nil, off, noFlags, ServiceSettings{}); err != nil {
+		t.Fatal(err)
+	}
+	if resolved.CoalesceWrites {
+		t.Fatal("KDB_COALESCE_WRITES=false left coalesced writes on")
 	}
 }

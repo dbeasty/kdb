@@ -17,8 +17,10 @@ workers (update 1.81x, insert 2.03x, fast) at the cost of 9-14% on cold point re
 commit graph's resident tier, unbounded between maintenance passes - and is now fixed (#356,
 [M1 - measured](#m1---measured)): the commit graph flushes by size and merges size-tiered, the
 container at this workload drops from 1.29 GB to 0.9 GB (MongoDB 7: 0.6-0.7 GB), write throughput
-unchanged. Nothing waits on the user: E2 is decided (option 3, built; below), and W8 is built, off
-by default - whether to turn it on by default is open.
+unchanged. Nothing waits on the user: E2 is decided (option 3, built; below), and W8 is built.
+**W8 is on by default in kdb-service since 2026-12-12** (user decision): batched versions are now
+filed by value past 4 KiB, which removed the read cost; `--coalesce-writes=false` turns it off.
+The W8 section below describes it as first built, off by default.
 **W9 (stale premerges) done:** an Upsert's premerge builds on the Upsert of the same document
 queued ahead of it - stale premerges at update@32 17.7% -> 0.9%, gate CPU per commit -25%,
 concurrent updates +17-19% under fast durability (below).
@@ -776,6 +778,13 @@ shared update.
   this; one that does not, and reads more than it writes, may want W8 off - which is the default.
   Filing batched versions by value (a second copy, as large commits already do) would remove the
   read cost at the price of the copy; not done.
+  **Done since (2026-12-12):** with coalescing on, the filing threshold is 4 KiB
+  (`storage.CoalescedWritesBodyBytes`), so a version committed beside 4 KiB or more of others is
+  read from the blob store alone - Cassandra's rule that a read never touches the commit log.
+  Same method, two passes: point reads after a batched load went from 0.82-0.92x of unbatched to
+  1.02-1.07x; update and insert at 32 workers gave back about 5-8% of the batching gain (still
+  1.5x and 1.8x of unbatched); the data directory went from 1.0 GB to 1.5 GB, against 1.4 GB
+  unbatched.
 
 With the 1 MiB first cut, for reference (same method, fast; the durable half was not run):
 
