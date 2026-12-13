@@ -87,16 +87,17 @@ func (r *EmbeddedKdbRuntime) PersistSnapshot(root document.Commit) error {
 	}); err != nil {
 		return err
 	}
-	meta, _ := readNamespaceMeta(s.dataRoot, s.namespaceID)
-	meta.NamespaceID = s.namespaceID
-	for _, existing := range meta.ShallowRoots {
-		if existing == root.Hash.Hex() {
-			return nil
+	return updateNamespaceMeta(s.dataRoot, s.namespaceID, func(meta *namespaceMeta, _ bool) (bool, error) {
+		meta.NamespaceID = s.namespaceID
+		for _, existing := range meta.ShallowRoots {
+			if existing == root.Hash.Hex() {
+				return false, nil
+			}
 		}
-	}
-	meta.ShallowRoots = append(meta.ShallowRoots, root.Hash.Hex())
-	meta.BodiesExternal = true
-	return writeNamespaceMeta(s.dataRoot, s.namespaceID, meta)
+		meta.ShallowRoots = append(meta.ShallowRoots, root.Hash.Hex())
+		meta.BodiesExternal = true
+		return true, nil
+	})
 }
 
 // RecordShallowRoots rewrites the namespace marker's shallow roots to roots: the history horizons
@@ -113,23 +114,24 @@ func (r *EmbeddedKdbRuntime) RecordShallowRoots(roots []codec.Hash) error {
 	if s == nil {
 		return nil // a memory runtime has no marker to keep
 	}
-	meta, _ := readNamespaceMeta(s.dataRoot, s.namespaceID)
-	meta.NamespaceID = s.namespaceID
-	grafts := map[string]bool{}
-	for _, h := range meta.GraftRoots {
-		grafts[h] = true
-	}
-	newAreGrafts := len(meta.ShallowRoots) == 0 && len(meta.GraftRoots) > 0
-	meta.ShallowRoots, meta.GraftRoots = nil, nil
-	for _, h := range roots {
-		if hex := h.Hex(); grafts[hex] || (newAreGrafts && !grafts[hex]) {
-			meta.GraftRoots = append(meta.GraftRoots, hex)
-		} else {
-			meta.ShallowRoots = append(meta.ShallowRoots, hex)
+	return updateNamespaceMeta(s.dataRoot, s.namespaceID, func(meta *namespaceMeta, _ bool) (bool, error) {
+		meta.NamespaceID = s.namespaceID
+		grafts := map[string]bool{}
+		for _, h := range meta.GraftRoots {
+			grafts[h] = true
 		}
-	}
-	meta.BodiesExternal = true
-	return writeNamespaceMeta(s.dataRoot, s.namespaceID, meta)
+		newAreGrafts := len(meta.ShallowRoots) == 0 && len(meta.GraftRoots) > 0
+		meta.ShallowRoots, meta.GraftRoots = nil, nil
+		for _, h := range roots {
+			if hex := h.Hex(); grafts[hex] || (newAreGrafts && !grafts[hex]) {
+				meta.GraftRoots = append(meta.GraftRoots, hex)
+			} else {
+				meta.ShallowRoots = append(meta.ShallowRoots, hex)
+			}
+		}
+		meta.BodiesExternal = true
+		return true, nil
+	})
 }
 
 // RecordGraft adds root to the namespace marker's grafted roots (peersync.Graft), before the root
@@ -139,19 +141,20 @@ func (r *EmbeddedKdbRuntime) RecordGraft(root codec.Hash) error {
 	if s == nil {
 		return nil
 	}
-	meta, _ := readNamespaceMeta(s.dataRoot, s.namespaceID)
-	meta.NamespaceID = s.namespaceID
-	meta.BodiesExternal = true
-	for _, existing := range meta.GraftRoots {
-		if existing == root.Hex() {
-			return writeNamespaceMeta(s.dataRoot, s.namespaceID, meta)
+	return updateNamespaceMeta(s.dataRoot, s.namespaceID, func(meta *namespaceMeta, _ bool) (bool, error) {
+		meta.NamespaceID = s.namespaceID
+		meta.BodiesExternal = true
+		for _, existing := range meta.GraftRoots {
+			if existing == root.Hex() {
+				return true, nil
+			}
 		}
-	}
-	meta.GraftRoots = append(meta.GraftRoots, root.Hex())
-	if eng, ok := s.store.(*engine.ServerEngine); ok {
-		eng.SetBodiesExternal(true)
-	}
-	return writeNamespaceMeta(s.dataRoot, s.namespaceID, meta)
+		meta.GraftRoots = append(meta.GraftRoots, root.Hex())
+		if eng, ok := s.store.(*engine.ServerEngine); ok {
+			eng.SetBodiesExternal(true)
+		}
+		return true, nil
+	})
 }
 
 // PersistSquash makes a squash catch-up durable (peersync.InstallSquash): root is now main's head
@@ -181,14 +184,15 @@ func (r *EmbeddedKdbRuntime) PersistSquash(root document.Commit, changed map[cod
 	if err := r.checkpointNow(); err != nil {
 		return err
 	}
-	meta, _ := readNamespaceMeta(s.dataRoot, s.namespaceID)
-	meta.NamespaceID = s.namespaceID
-	meta.BodiesExternal = true
-	for _, existing := range meta.ShallowRoots {
-		if existing == root.Hash.Hex() {
-			return writeNamespaceMeta(s.dataRoot, s.namespaceID, meta)
+	return updateNamespaceMeta(s.dataRoot, s.namespaceID, func(meta *namespaceMeta, _ bool) (bool, error) {
+		meta.NamespaceID = s.namespaceID
+		meta.BodiesExternal = true
+		for _, existing := range meta.ShallowRoots {
+			if existing == root.Hash.Hex() {
+				return true, nil
+			}
 		}
-	}
-	meta.ShallowRoots = append(meta.ShallowRoots, root.Hash.Hex())
-	return writeNamespaceMeta(s.dataRoot, s.namespaceID, meta)
+		meta.ShallowRoots = append(meta.ShallowRoots, root.Hash.Hex())
+		return true, nil
+	})
 }
