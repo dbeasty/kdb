@@ -461,9 +461,16 @@ func (s *KdbServerRuntime) RebuildUniqueKeys() error {
 	if !ok {
 		return nil
 	}
-	return s.UniqueKeys.Rebuild(
-		s.Runtime.DefaultNamespace, s.Runtime.Storage, commit.DocumentTreeHash, s.Schema(),
-	)
+	return s.rebuildUniqueKeysAt(commit.DocumentTreeHash)
+}
+
+// rebuildUniqueKeysAt is RebuildUniqueKeys from the documents of the tree treeHash rather than
+// the head's: for a snapshot bootstrap, whose documents are claimed before main names them.
+func (s *KdbServerRuntime) rebuildUniqueKeysAt(treeHash codec.Hash) error {
+	if s.UniqueKeys == nil {
+		return nil
+	}
+	return s.UniqueKeys.Rebuild(s.Runtime.DefaultNamespace, s.Runtime.Storage, treeHash, s.Schema())
 }
 
 // nextSessionOrdinal returns the next runtime-unique session ordinal.

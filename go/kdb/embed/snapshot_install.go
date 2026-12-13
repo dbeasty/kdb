@@ -51,9 +51,11 @@ func (r *EmbeddedKdbRuntime) CanInstallSnapshot() error {
 }
 
 // PersistSnapshot makes an installed snapshot durable. The documents and root commit are already
-// in storage and the DAG (peersync.InstallSnapshot put them there); this writes the documents'
-// bodies to the blob store, a checkpoint claiming them as the state before the log's first
-// segment, and the namespace marker that makes open refuse to proceed without that checkpoint.
+// in storage and the DAG (peersync.InstallSnapshot put them there), with main not yet moved to
+// root - this is called before that, so the snapshot is served only once it has returned. It
+// writes the documents' bodies to the blob store, a checkpoint claiming them as the state before
+// the log's first segment, and the namespace marker that makes open refuse to proceed without
+// that checkpoint.
 //
 // In that order: a crash before the checkpoint leaves a namespace that opens empty and can be
 // bootstrapped again; after it, one that opens bootstrapped.
@@ -77,11 +79,20 @@ func (r *EmbeddedKdbRuntime) PersistSnapshot(root document.Commit) error {
 			}
 		}
 	}
+	// Main is recorded at the root although it is not there yet: the caller moves it only after
+	// this returns, so that nothing reads the snapshot before it is durable. A crash between the
+	// two opens the namespace bootstrapped, which is what the checkpoint says it is.
+	state := s.dag.CheckpointSnapshot()
+	for i := range state.Branches {
+		if state.Branches[i].Name == "main" {
+			state.Branches[i].HeadHash = root.Hash
+		}
+	}
 	if err := writeCheckpoint(s.shim, namespaceCheckpoint{
 		NamespaceID:     s.namespaceID,
 		ThroughSequence: -1, // the snapshot is the state before the first segment
 		FloorSequence:   0,
-		State:           s.dag.CheckpointSnapshot(),
+		State:           state,
 		LiveTree:        eng.LiveTree(),
 		HeadCommits:     heads,
 	}); err != nil {
