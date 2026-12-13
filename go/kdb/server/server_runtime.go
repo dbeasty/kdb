@@ -126,7 +126,8 @@ type KdbServerRuntime struct {
 	writeGate *writeGate
 	// CoalesceWrites commits the last-write-wins single-document writes (Upsert, Replace, Delete)
 	// queued at the write gate together, several per commit, never two to one document (W8; see
-	// write_batch.go). Off by default: with it off every write is its own commit, as always.
+	// write_batch.go). Off in a runtime built directly; kdb-service turns it on by default. With it
+	// off every write is its own commit.
 	CoalesceWrites bool
 	batcher        writeBatcher
 

@@ -123,8 +123,8 @@ type StorageEngineConfig struct {
 	// only). A location costs a cold read the whole frame - one 4 MiB import commit decompressed
 	// to return one 16 KiB document - so a bulk write's documents are filed by value, at the cost
 	// of a second copy of their bytes. Cold reads that still meet such a frame through a location
-	// file what they decoded the same way. Zero takes the threshold DocumentCopies picks; negative
-	// never files bodies; a positive value overrides DocumentCopies.
+	// file what they decoded the same way. Zero takes the threshold DocumentCopies and CoalescedWrites
+	// pick; negative never files bodies; a positive value overrides both.
 	LargeCommitBodyBytes int64
 	// DocumentCopies trades disk for read CPU: on, a version is filed by value once its frame
 	// holds DocumentCopiesBodyBytes (16 KiB) besides it, instead of DefaultLargeCommitBodyBytes
@@ -132,6 +132,13 @@ type StorageEngineConfig struct {
 	// for the other threshold re-files its existing versions in the background (engine
 	// RefileVersions), so turning it off gives the copies' disk back once the blob store merges.
 	DocumentCopies bool
+	// CoalescedWrites says the namespace's single-document writes are committed several per
+	// commit (the server's CoalesceWrites): a version is then filed by value once its frame holds
+	// CoalescedWritesBodyBytes (4 KiB) besides it. A batch's frame holds up to 16 KiB of other
+	// writers' documents, and a read through a location decompresses all of it to return one of
+	// them - which took 13-18% off point reads after a batched load. Like DocumentCopies it can
+	// change between opens, and the next writable open re-files in the background.
+	CoalescedWrites bool
 }
 
 // DefaultLargeCommitBodyBytes is the filing threshold with DocumentCopies off: a version whose
@@ -147,12 +154,22 @@ const DefaultLargeCommitBodyBytes = 64 << 10
 // 954 to 1467 MiB.
 const DocumentCopiesBodyBytes = 16 << 10
 
+// CoalescedWritesBodyBytes is the filing threshold with CoalescedWrites on. A read of a version
+// left on its frame decompresses at most this much besides the version; a batch of five or more
+// 1 KB writes is past it and is read from the blob store alone, as Cassandra reads a row from
+// its SSTable and never from the commit log. Measured (rwcompare, 100k 1 KB documents): point
+// reads after a batched load 0.82-0.92x of unbatched at 64 KiB, 1.02-1.07x at 4 KiB; a threshold
+// of one byte read no faster and took 13% more disk.
+const CoalescedWritesBodyBytes = 4 << 10
+
 // ResolvedLargeCommitBodyBytes is the large-commit threshold in force, or 0 when bodies are never
 // filed by value.
 func (c StorageEngineConfig) ResolvedLargeCommitBodyBytes() int64 {
 	switch {
 	case c.LargeCommitBodyBytes < 0:
 		return 0
+	case c.LargeCommitBodyBytes == 0 && c.CoalescedWrites:
+		return CoalescedWritesBodyBytes // the lowest of the switches' thresholds
 	case c.LargeCommitBodyBytes == 0 && c.DocumentCopies:
 		return DocumentCopiesBodyBytes
 	case c.LargeCommitBodyBytes == 0:

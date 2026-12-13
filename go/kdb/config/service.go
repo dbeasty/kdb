@@ -161,8 +161,8 @@ type ServiceSettings struct {
 	// open namespace up front. On by default on Linux, off elsewhere - see defaultSyncPath.
 	PreallocateSegments bool
 	// CoalesceWrites commits the last-write-wins single-document writes queued at a namespace's
-	// write gate together, several per commit (server.KdbServerRuntime.CoalesceWrites). Off by
-	// default.
+	// write gate together, several per commit (server.KdbServerRuntime.CoalesceWrites). On by
+	// default since the read cost of a batch was removed (storage.CoalescedWritesBodyBytes).
 	CoalesceWrites bool
 }
 
@@ -207,6 +207,7 @@ func DefaultServiceSettings() ServiceSettings {
 		// Comfortably above any upload->commit gap a client takes; see AttachmentUploadGrace.
 		AttachmentUploadGrace: time.Hour,
 		AttachmentDeltas:      true,
+		CoalesceWrites:        true,
 		MaintenanceMaxDefer:   6,
 		// Off by default: a browser-reachable control plane is a deliberate exposure decision,
 		// exactly as WSAddr is.

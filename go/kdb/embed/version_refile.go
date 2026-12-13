@@ -37,8 +37,8 @@ type versionRefile struct {
 }
 
 // startVersionRefile re-files eng's versions in the background when the filing threshold in force
-// differs from the one the namespace's marker records - StorageOptions.DocumentCopies changed
-// since the last open - and records the new threshold once every version is filed for it. Returns
+// differs from the one the namespace's marker records - StorageOptions.DocumentCopies or
+// CoalescedWrites changed since the last open - and records the new threshold once every version is filed for it. Returns
 // nil, having started nothing, when they agree or the namespace has no records of this kind.
 //
 // Until the pass finishes the records are a mix of both thresholds, every one of them correct; new

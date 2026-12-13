@@ -124,6 +124,7 @@ func (h *Host) openNamespace(
 		BoundedLiveBodies:     opts.Storage.BoundedLiveBodies,
 		LargeCommitBodyBytes:  opts.Storage.LargeCommitBodyBytes,
 		DocumentCopies:        opts.Storage.DocumentCopies,
+		CoalescedWrites:       opts.Storage.CoalescedWrites,
 		CommitOpsBytes:        opts.Storage.CommitOpsBytes,
 		DeltaMaxSegmentBytes:  opts.Storage.DeltaMaxSegmentBytes,
 		TreeChainLimit:        opts.Storage.TreeChainLimit,

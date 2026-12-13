@@ -134,6 +134,10 @@ type StorageOptions struct {
 	// DocumentCopies: see storage.StorageEngineConfig.DocumentCopies - trade disk for read CPU,
 	// switchable between opens. FileRuntimeOptionsFromEnv reads KDB_DOCUMENT_COPIES (on/off).
 	DocumentCopies bool
+	// CoalescedWrites: see storage.StorageEngineConfig.CoalescedWrites. Set it with the server
+	// runtime's CoalesceWrites, so documents written in batches are read without their batch.
+	// FileRuntimeOptionsFromEnv reads KDB_COALESCE_WRITES, the service's own switch.
+	CoalescedWrites bool
 	// CommitOpsBytes caps how many bytes of commit operations the DAG
 	// keeps resident. Zero takes a quarter of the hot-tier budget.
 	CommitOpsBytes int64
@@ -294,6 +298,7 @@ func FileRuntimeOptionsFromEnv() FileRuntimeOptions {
 	// read as fast as pinned ones. KDB_BOUNDED_LIVE_BODIES=off keeps every live version resident.
 	opts.Storage.BoundedLiveBodies = envBoolDefault("KDB_BOUNDED_LIVE_BODIES", true)
 	opts.Storage.DocumentCopies = envBool("KDB_DOCUMENT_COPIES")
+	opts.Storage.CoalescedWrites = envBool("KDB_COALESCE_WRITES")
 	if v, ok := os.LookupEnv("KDB_LARGE_COMMIT_BODY_BYTES"); ok {
 		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
 			opts.Storage.LargeCommitBodyBytes = n

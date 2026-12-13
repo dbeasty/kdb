@@ -63,6 +63,10 @@ func Open(dir, namespace string, opts Options) (*DB, error) {
 	if opts.Schema != nil {
 		sch = *opts.Schema
 	}
+	if opts.CoalesceWrites {
+		// Documents written in batches are filed so that a read does not decompress the batch.
+		opts.Runtime.Storage.CoalescedWrites = true
+	}
 	rt, err := embed.OpenFileRuntimeWithOptions(dir, catalog, namespace, sch, opts.Runtime)
 	if err != nil {
 		return nil, err
