@@ -396,3 +396,46 @@ func TestSQLOpenAcceptsTheFullURL(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// SET AUTOCOMMIT = OFF keeps a transaction open on the connection: every write waits for a
+// COMMIT, and the next transaction starts by itself. ON goes back to a commit per statement.
+func TestSetAutoCommitAsStatement(t *testing.T) {
+	db := memDB(t, "shop/items")
+	ctx := context.Background()
+	c, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	exec := func(q string) {
+		t.Helper()
+		if _, err := c.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	visible := func() int { return count(t, db, "SELECT COUNT(*) FROM items") }
+
+	exec("SET AUTOCOMMIT = OFF")
+	exec("INSERT INTO items (n) VALUES (1)")
+	if n := visible(); n != 0 {
+		t.Fatalf("visible before COMMIT: %d", n)
+	}
+	if _, err := c.ExecContext(ctx, "SET AUTOCOMMIT = ON"); err == nil {
+		t.Fatal("SET AUTOCOMMIT = ON with pending writes was accepted")
+	}
+	exec("COMMIT")
+	if n := visible(); n != 1 {
+		t.Fatalf("after COMMIT: %d", n)
+	}
+	// Still manual: the next write opens the next transaction.
+	exec("INSERT INTO items (n) VALUES (2)")
+	exec("ROLLBACK")
+	if n := visible(); n != 1 {
+		t.Fatalf("after ROLLBACK: %d", n)
+	}
+	exec("SET AUTOCOMMIT = ON")
+	exec("INSERT INTO items (n) VALUES (3)")
+	if n := visible(); n != 2 {
+		t.Fatalf("autocommitted write not visible: %d", n)
+	}
+}

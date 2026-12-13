@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/limidus/kdb/go/kdb/auth"
 	"github.com/limidus/kdb/go/kdb/codec"
@@ -31,6 +32,14 @@ type KdbSession struct {
 	ReadConsistency ReadConsistency
 	Pending         *transaction.Builder
 	Principal       auth.Principal
+
+	// autoCommit is the session's SET AUTOCOMMIT mode: on, a DML statement outside an explicit
+	// transaction is committed by its own request, whether or not the request asked
+	// (wire.SqlExecMessage.AutoCommit). Off, the default, only a request that asks is.
+	autoCommit atomic.Bool
+	// explicitTx is set from BEGIN until the transaction ends. Statements inside it buffer
+	// whatever the session's autocommit mode is.
+	explicitTx atomic.Bool
 
 	// runtime serves this session's namespace: the runtime its SQL runs against, its commits land
 	// in and its leases are held on. The listener's own runtime unless the session was opened on

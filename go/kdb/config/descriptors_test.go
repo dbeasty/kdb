@@ -36,6 +36,7 @@ var fieldToKey = map[string]string{
 	"AttachmentDeltaStepMB":  "governance.attachmentDeltaStepMB",
 	"DocumentValueMaxKB":     "storage.documentValueMaxKB",
 	"AttachmentDeltas":       "governance.attachmentDeltas",
+	"SqlAutoCommit":          "governance.sqlAutoCommit",
 	"DocumentCopies":         "storage.documentCopies",
 	"MaintenanceMaxDefer":    "governance.maintenanceMaxDefer",
 	"TLSCert":                "tls.certFile",
@@ -114,7 +115,7 @@ func envProbeValue(key string) string {
 		return "true"
 	case "control.settingsPersist", "control.promote", "storage.documentCopies":
 		return "true"
-	case "control.ui", "governance.attachmentDeltas", "storage.coalesceWrites":
+	case "control.ui", "governance.attachmentDeltas", "governance.sqlAutoCommit", "storage.coalesceWrites":
 		// Defaults to on, so "true" would be indistinguishable from nothing happening.
 		return "false"
 	case "memory.budgetMB", "memory.limitMB", "memory.reserveMB", "memory.cacheMB",

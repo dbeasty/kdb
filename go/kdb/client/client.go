@@ -286,6 +286,11 @@ type Client struct {
 	encoder      atomic.Pointer[wire.DefaultCodec]
 	features     []string
 	authorNodeID codec.UUID
+	// sqlAutoCommit: Exec asks the server to commit a write in the statement's own request
+	// (off with ConnectOptions.DisableSqlAutoCommit). sqlAutoCommitAcked: the server said it
+	// will (wire.WireFeatureSqlAutoCommit), so Exec need not hold the session for a TX_COMMIT.
+	sqlAutoCommit      bool
+	sqlAutoCommitAcked bool
 
 	mu          sync.Mutex
 	correlation int
@@ -303,7 +308,8 @@ type Client struct {
 
 type namespaceState struct {
 	// dml keeps the session's single pending transaction coherent. Exec takes it exclusively
-	// (its SQL_EXEC and the empty TX_COMMIT that follows must reach the server back to back),
+	// unless the server commits the statement in its own request (Client.sqlAutoCommitAcked;
+	// otherwise its SQL_EXEC and the empty TX_COMMIT that follows must reach the server back to back),
 	// and a byte-carrying commit takes it shared (each is self-contained, but the server clears
 	// the pending transaction as one lands, so it must not land inside an Exec). Without it two
 	// concurrent Execs interleave and the second fails with "no pending transaction to commit"
@@ -348,6 +354,13 @@ type ConnectOptions struct {
 	// so neither side sends binary frames. For comparing the two encodings, and as a way out
 	// should the binary one ever misbehave against a particular server.
 	JSONOnly bool
+
+	// DisableSqlAutoCommit makes Exec and ExecReturning commit a SQL write with a TX_COMMIT of
+	// their own after the statement, two round trips, instead of asking the server to commit it
+	// in the statement's own request. The outcome is the same; this is the way back to the older
+	// exchange, for comparing the two or should server-side autocommit ever misbehave. The
+	// server has the same switch for every client at once (--sql-autocommit=false).
+	DisableSqlAutoCommit bool
 }
 
 // Connect dials addr (host:port, or a tcp://... wire URI) and performs the wire handshake.
@@ -388,12 +401,13 @@ func ConnectWithOptions(ctx context.Context, addr string, token string, opts Con
 		return nil, err
 	}
 	c := &Client{
-		conn:         conn,
-		codec:        wire.NewCodec(wire.EncodingJSON),
-		authorNodeID: authorNodeID,
-		pending:      make(map[int]chan wire.Message),
-		namespaces:   make(map[string]*namespaceState),
-		correlation:  1,
+		conn:          conn,
+		codec:         wire.NewCodec(wire.EncodingJSON),
+		authorNodeID:  authorNodeID,
+		sqlAutoCommit: !opts.DisableSqlAutoCommit,
+		pending:       make(map[int]chan wire.Message),
+		namespaces:    make(map[string]*namespaceState),
+		correlation:   1,
 	}
 	c.encoder.Store(c.codec)
 	go c.readLoop()
@@ -428,6 +442,7 @@ func ConnectWithOptions(ctx context.Context, addr string, token string, opts Con
 	// connection stays on JSON.
 	if features := wire.NegotiateWireFeatures(ack.Response.WireFeatures); len(features) > 0 {
 		c.features = features
+		c.sqlAutoCommitAcked = c.sqlAutoCommit && slices.Contains(features, wire.WireFeatureSqlAutoCommit)
 		c.encoder.Store(c.codec.WithWireFeatures(features))
 	}
 	return c, nil

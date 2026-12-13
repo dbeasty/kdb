@@ -137,16 +137,23 @@ func (c *Client) ExecReturning(ctx context.Context, ns string, sqlText string, a
 	return result.Columns, rows, err
 }
 
-// execAutoCommit sends one statement and, when the server left writes pending on the session for
-// it, commits them.
+// execAutoCommit runs one statement as its own unit of work. It asks the server to commit a
+// write in the statement's request (wire.SqlExecMessage.AutoCommit), one round trip; when the
+// server left the write pending on the session instead - an older server, one with SQL
+// autocommit off, or ConnectOptions.DisableSqlAutoCommit - it commits with a TX_COMMIT.
 func (c *Client) execAutoCommit(ctx context.Context, ns string, sqlText string, args []any) (sqlExecResult, error) {
 	st, err := c.ensureNamespace(ctx, ns)
 	if err != nil {
 		return sqlExecResult{}, err
 	}
-	st.dml.Lock()
-	defer st.dml.Unlock()
-	result, err := c.execSqlOnSession(ctx, ns, st.sessionID, sqlText, args)
+	if !c.sqlAutoCommitAcked {
+		// The statement and the TX_COMMIT after it must reach the server back to back. A server
+		// that acked autocommit makes them one request, which it orders against the session's
+		// others by itself, so concurrent Execs go out together instead of queueing here.
+		st.dml.Lock()
+		defer st.dml.Unlock()
+	}
+	result, err := c.execSqlRequest(ctx, ns, st.sessionID, sqlText, args, 0, "", c.sqlAutoCommit)
 	if err != nil {
 		return sqlExecResult{}, err
 	}
@@ -271,6 +278,12 @@ func (c *Client) execSqlOnSession(ctx context.Context, ns, sessionID string, sql
 }
 
 func (c *Client) execSqlPaged(ctx context.Context, ns, sessionID string, sqlText string, args []any, pageSize int, continuation string) (sqlExecResult, error) {
+	return c.execSqlRequest(ctx, ns, sessionID, sqlText, args, pageSize, continuation, false)
+}
+
+// execSqlRequest sends one SQL_EXEC. autoCommit asks the server to commit the statement's writes
+// in the same request (wire.SqlExecMessage.AutoCommit).
+func (c *Client) execSqlRequest(ctx context.Context, ns, sessionID string, sqlText string, args []any, pageSize int, continuation string, autoCommit bool) (sqlExecResult, error) {
 	var paramsJSON *string
 	if len(args) > 0 {
 		b, err := json.Marshal(args)
@@ -288,10 +301,15 @@ func (c *Client) execSqlPaged(ctx context.Context, ns, sessionID string, sqlText
 		ParametersJSON: paramsJSON,
 		PageSize:       pageSize,
 		Continuation:   continuation,
+		AutoCommit:     autoCommit,
 	}
 	reply, err := c.request(ctx, msg)
 	if err != nil {
 		return sqlExecResult{}, err
+	}
+	if conflict, ok := reply.(wire.ConflictReportMessage); ok {
+		// An autocommitted statement whose commit conflicted, as TX_COMMIT reports one.
+		return sqlExecResult{}, decodeConflictError(conflict.ReportBytes, conflict.RetryAfterMs)
 	}
 	result, ok := reply.(wire.SqlResultMessage)
 	if !ok {

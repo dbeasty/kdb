@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -166,9 +167,12 @@ type sqlWireConnHandler struct {
 	// replies are encoded with; nil keeps them on codec. Incoming frames are decoded by codec
 	// either way, since decoding goes by each frame's own encoding tag.
 	negotiated atomic.Pointer[wire.DefaultCodec]
-	runtime    *KdbServerRuntime
-	sessions   *SessionManager
-	parser     sql.Parser
+	// sqlAutoCommit is whether this connection's SQL_EXECs may ask for autocommit
+	// (wire.SqlExecMessage.AutoCommit): the runtime's setting as the handshake found it.
+	sqlAutoCommit atomic.Bool
+	runtime       *KdbServerRuntime
+	sessions      *SessionManager
+	parser        sql.Parser
 
 	// principal is set once, by a successful Handshake, and reused for every SessionBegin on
 	// this connection - there is no per-connection ConnectionContext side channel to
@@ -703,8 +707,15 @@ func (h *sqlWireConnHandler) handleHandshake(msg wire.HandshakeMessage) wire.Mes
 	// Wire features are agreed only on an accepted handshake, and only with a codec that can
 	// produce them. The ack itself is a JSON frame either way (a handshake has no binary form),
 	// so a client reads it before it has switched anything.
+	// Decided once per connection, so a feature this handshake acks stays true for as long as the
+	// client relies on it.
+	h.sqlAutoCommit.Store(h.runtime.SqlAutoCommit())
 	if dc, ok := h.codec.(*wire.DefaultCodec); ok {
-		if features := wire.NegotiateWireFeatures(msg.Request.WireFeatures); len(features) > 0 {
+		features := wire.NegotiateWireFeatures(msg.Request.WireFeatures)
+		if !h.sqlAutoCommit.Load() {
+			features = slices.DeleteFunc(features, func(f string) bool { return f == wire.WireFeatureSqlAutoCommit })
+		}
+		if len(features) > 0 {
 			ack.Response.WireFeatures = features
 			h.negotiated.Store(dc.WithWireFeatures(features))
 		}
@@ -866,7 +877,48 @@ func (h *sqlWireConnHandler) handleSqlExec(msg wire.SqlExecMessage) wire.Message
 				return immediateOutcome{out.DML, out.Commit, out.Committed, out.Head}, err
 			})
 	}
-	return h.execDML(msg, sess, target, params)
+	reply := h.execDML(msg, sess, target, params)
+	// Asked for by the request, or by the session (SET AUTOCOMMIT = ON) outside a transaction it
+	// opened with BEGIN.
+	wanted := msg.AutoCommit || (sess.autoCommit.Load() && !sess.explicitTx.Load())
+	if wanted && h.sqlAutoCommit.Load() {
+		return h.autoCommit(msg, sess, reply)
+	}
+	return reply
+}
+
+// autoCommit finishes a DML statement sent with SqlExecMessage.AutoCommit, or on a session in
+// SET AUTOCOMMIT = ON outside a transaction: buffered is execDML's
+// reply, and the session's transaction - this statement, and anything the session had already
+// buffered, exactly what the TX_COMMIT the client would otherwise send next commits - is
+// committed before replying. One round trip instead of two, and nothing for another request on
+// the session to land between: frames naming one session are dispatched in order
+// (sessionTicket), so the statement and its commit are one step to every other request.
+//
+// The reply is the statement's own - its row count and generated ids - with the commit in
+// ResolvedCommitHex and ReadOnly set, as an immediate statement's is, because nothing is left
+// for the client to commit. A statement that failed commits nothing. A commit that failed
+// (a conflict, a lease someone else holds) is returned as TX_COMMIT would return it, and the
+// statement's writes are dropped rather than left pending for a later statement to commit by
+// accident: the client was told this one did not happen.
+func (h *sqlWireConnHandler) autoCommit(msg wire.SqlExecMessage, sess *KdbSession, buffered wire.Message) wire.Message {
+	res, ok := buffered.(wire.SqlResultMessage)
+	if !ok || res.Error != nil {
+		return buffered
+	}
+	committed := h.commitSession(msg.H.CorrelationID, msg.Namespace, sess, nil, nil)
+	if c, ok := committed.(wire.SqlResultMessage); ok && c.Error == nil {
+		res.ResolvedCommitHex = c.ResolvedCommitHex
+		res.ReadOnly = true
+		return res
+	}
+	if sess.hasPendingWrites() {
+		// Refused before the commit ran, which is the one case commitSession leaves the
+		// transaction buffered. Leases the client took explicitly stay its own.
+		h.sessions.ClearPending(sess)
+		sess.clearCross()
+	}
+	return committed
 }
 
 // immediateOutcome is what an immediate statement did, for its reply.
@@ -1241,6 +1293,13 @@ func (h *sqlWireConnHandler) handleTxCommit(msg wire.TxCommitMessage) wire.Messa
 // When the transaction also buffered writes in other namespaces (SQL naming another namespace's
 // table), every namespace commits together or none does, through NamespaceSet.CommitAcross.
 func (h *sqlWireConnHandler) commitSession(correlationID int, namespace string, sess *KdbSession, encoded []byte, opValues []wire.TxOpValue) wire.Message {
+	// Whatever BEGIN opened ends here, unless the commit was refused before it ran and the
+	// transaction is still there to retry or roll back.
+	defer func() {
+		if !sess.hasPendingWrites() {
+			sess.explicitTx.Store(false)
+		}
+	}()
 	srv := h.sessionRuntime(sess)
 	var tx *document.Transaction
 	if len(encoded) > 0 {
@@ -1397,6 +1456,7 @@ func (h *sqlWireConnHandler) rollbackSession(correlationID int, namespace, sessi
 	sess.ClearLeases()
 	h.sessions.ClearPending(sess)
 	sess.clearCross()
+	sess.explicitTx.Store(false)
 	// Rollback ends the transaction too, so the next one starts from the current head rather
 	// than from the abandoned transaction's snapshot.
 	if headErr == nil {
@@ -1411,7 +1471,7 @@ func (h *sqlWireConnHandler) rollbackSession(correlationID int, namespace, sessi
 	}
 }
 
-// execTransactionControl runs BEGIN, COMMIT and ROLLBACK sent as SQL text.
+// execTransactionControl runs BEGIN, COMMIT, ROLLBACK and SET AUTOCOMMIT sent as SQL text.
 //
 // The wire session has always had an implicit transaction - DML buffers until TX_COMMIT - so
 // COMMIT and ROLLBACK are exactly TX_COMMIT and TX_ROLLBACK. BEGIN starts the next transaction
@@ -1420,11 +1480,13 @@ func (h *sqlWireConnHandler) rollbackSession(correlationID int, namespace, sessi
 // transaction that reads several of them sees them all as of one instant.
 func (h *sqlWireConnHandler) execTransactionControl(msg wire.SqlExecMessage, sess *KdbSession, stmt sql.Statement) wire.Message {
 	srv := h.sessionRuntime(sess)
-	switch stmt.(type) {
+	switch s := stmt.(type) {
 	case sql.StmtCommit:
 		return h.commitSession(msg.H.CorrelationID, msg.Namespace, sess, nil, nil)
 	case sql.StmtRollback:
 		return h.rollbackSession(msg.H.CorrelationID, msg.Namespace, msg.SessionID)
+	case sql.StmtSetAutoCommit:
+		return h.setSessionAutoCommit(msg, sess, s.On)
 	}
 	if sess.hasPendingWrites() {
 		// Not an implicit COMMIT (MySQL) and not a warning that is easy to miss (PostgreSQL):
@@ -1449,6 +1511,7 @@ func (h *sqlWireConnHandler) execTransactionControl(msg wire.SqlExecMessage, ses
 		}
 	}
 	sess.startTransactionAt(head)
+	sess.explicitTx.Store(true)
 	if heads != nil {
 		sess.crossMu.Lock()
 		sess.snapshotHeads = heads
@@ -1459,6 +1522,38 @@ func (h *sqlWireConnHandler) execTransactionControl(msg wire.SqlExecMessage, ses
 		Namespace:         msg.Namespace,
 		SessionID:         msg.SessionID,
 		ResolvedCommitHex: head.Hex(),
+		ReadOnly:          true,
+	}
+}
+
+// setSessionAutoCommit runs SET AUTOCOMMIT. ON makes every later DML statement on the session
+// commit in its own request, except between BEGIN and the COMMIT or ROLLBACK that ends it - the
+// mode a client that cannot set wire.SqlExecMessage.AutoCommit (a SQL console, an older driver)
+// asks for in SQL. OFF returns to the default: a statement is buffered until COMMIT unless its
+// request asks otherwise.
+func (h *sqlWireConnHandler) setSessionAutoCommit(msg wire.SqlExecMessage, sess *KdbSession, on bool) wire.Message {
+	if on {
+		if !h.sqlAutoCommit.Load() {
+			return sqlResultError(msg.H.CorrelationID, msg.Namespace, msg.SessionID,
+				"SQL autocommit is switched off on this server (--sql-autocommit=false)")
+		}
+		if sess.hasPendingWrites() {
+			// As BEGIN refuses: neither committing nor keeping writes the client may have
+			// forgotten is right without being told which.
+			return sqlResultError(msg.H.CorrelationID, msg.Namespace, msg.SessionID,
+				"a transaction with pending writes is open; COMMIT or ROLLBACK it before SET AUTOCOMMIT = ON")
+		}
+	}
+	sess.autoCommit.Store(on)
+	headHex := ""
+	if head, err := h.sessionRuntime(sess).Runtime.DAG.Head(); err == nil {
+		headHex = head.Hex()
+	}
+	return wire.SqlResultMessage{
+		H:                 header(msg.H.CorrelationID, wire.MsgSqlResult),
+		Namespace:         msg.Namespace,
+		SessionID:         msg.SessionID,
+		ResolvedCommitHex: headHex,
 		ReadOnly:          true,
 	}
 }

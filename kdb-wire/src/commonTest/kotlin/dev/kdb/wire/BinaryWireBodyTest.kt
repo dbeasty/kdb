@@ -101,6 +101,22 @@ class BinaryWireBodyTest {
         assertEquals(docId, up.docId)
     }
 
+    /** SqlExec's autoCommit (field 7, the Go message's AutoCommit) survives both encodings, and a
+     * message without it encodes exactly as before. */
+    @Test
+    fun sqlExecAutoCommitRoundTrips() {
+        val plain = WireMessage.SqlExec(hdr(WireMessageType.SQL_EXEC, 5, sqlExec), "app/users", "sess-1", "SELECT * FROM users WHERE id = ?", """["u1"]""")
+        val asked = plain.copy(sql = "DELETE FROM users", parametersJson = null, autoCommit = true)
+        for (codec in listOf(json, binary)) {
+            assertTrue((codec.decode(codec.encode(asked)) as WireMessage.SqlExec).autoCommit)
+            assertTrue(!(codec.decode(codec.encode(plain)) as WireMessage.SqlExec).autoCommit)
+        }
+        assertEquals(sqlExec, toHex(binary.encode(plain)))
+        assertTrue("autoCommit" !in json.encode(plain).decodeToString())
+        // Tag 0x38 is field 7 as a varint.
+        assertTrue(toHex(binary.encode(asked)).endsWith("3801"))
+    }
+
     @Test
     fun jsonCodecNeverWritesBinaryAndBinaryKeepsJsonForOtherTypes() {
         val (_, msg) = exact().first()

@@ -814,6 +814,13 @@ type SqlExecMessage struct {
 	// answers as it always did, and without them nothing changes.
 	PageSize     int
 	Continuation string
+	// AutoCommit asks the server to commit the session's transaction as part of this statement
+	// when it is DML, so a write is one round trip instead of SQL_EXEC then TX_COMMIT. The reply
+	// then has ReadOnly set (nothing is left to commit) and carries the commit in
+	// ResolvedCommitHex. Additive: a server without WireFeatureSqlAutoCommit ignores it and
+	// leaves the write pending, which its reply's ReadOnly=false says. A client leaves it unset
+	// inside an explicit transaction.
+	AutoCommit bool
 }
 
 func (m SqlExecMessage) Header() Header { return m.H }

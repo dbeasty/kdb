@@ -195,6 +195,10 @@ public class KdbRemoteConnection(
                     sessionId = sessionId,
                     sql = sql,
                     parametersJson = parametersJson,
+                    // In autocommit the Go server commits the write in this request; its reply's
+                    // readOnly then says nothing is pending. An older one ignores the field and
+                    // commitBufferedDml below commits as before.
+                    autoCommit = goDialect && autoCommit && !isTransactionControl(sql),
                 ),
             )
         return when (reply) {
@@ -233,10 +237,12 @@ public class KdbRemoteConnection(
     }
 
     /**
-     * The Go server buffers a session's DML until TX_COMMIT (its own client commits after every
-     * Exec); the Kotlin server commits autocommit DML itself. Without this, an autocommit INSERT
-     * against Go reported its row count and was never committed. Keyed on [goDialect], the switch
-     * the parameter encoding uses.
+     * The Go server buffers a session's DML until TX_COMMIT unless the statement asked for
+     * autocommit ([WireMessage.SqlExec.autoCommit]) and the server honours it; the Kotlin server
+     * commits autocommit DML itself. This is the commit for a Go server that left the write
+     * pending - one older than the field, or with --sql-autocommit=false. Without it an
+     * autocommit INSERT against such a server reported its row count and was never committed.
+     * Keyed on [goDialect], the switch the parameter encoding uses.
      */
     private suspend fun commitBufferedDml(): String {
         val reply =

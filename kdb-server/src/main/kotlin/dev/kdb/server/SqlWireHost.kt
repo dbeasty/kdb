@@ -545,7 +545,9 @@ public class SqlWireHost(
                 rows = json.rows.map { row -> row.map { cellToString(it) } },
                 rowsAffected = result.result.rowsAffected,
                 resolvedCommitHex = resolvedCommitHex,
-                readOnly = json.readOnly,
+                // A client that asked for the commit (SqlExec.autoCommit) is told, as the Go
+                // server tells it, that nothing is left for it to commit.
+                readOnly = json.readOnly || (autocommitDml && msg.autoCommit),
                 error = null,
                 generatedIds = result.result.generatedIds,
                 cellKinds = cellKindsOf(result.result.rows),
@@ -680,6 +682,17 @@ public class SqlWireHost(
                     resolvedCommitHex = server.runtime.dag.head().toHex(),
                 )
             }
+            // The session's autocommit mode is what BEGIN switches off; this sets it directly, and
+            // is the way back on (COMMIT and ROLLBACK leave the session in manual mode).
+            is SqlStatement.SetAutoCommit ->
+                when {
+                    stmt.on && session.pending != null ->
+                        sqlError(msg, "a transaction with pending writes is open; COMMIT or ROLLBACK it before SET AUTOCOMMIT = ON")
+                    else -> {
+                        session.autoCommit = stmt.on
+                        sqlSuccess(msg, session, resolvedCommitHex = server.runtime.dag.head().toHex())
+                    }
+                }
             else -> sqlError(msg, "unsupported transaction statement")
         }
 

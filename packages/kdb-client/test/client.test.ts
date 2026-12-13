@@ -643,6 +643,48 @@ describe("SQL", () => {
     assert.equal(server.requests.filter((r) => r.kind === "txCommit").length, 1);
   });
 
+  it("asks the server to commit a write, and sends no txCommit when it did", async () => {
+    // A server that honours autoCommit: the write's reply is readOnly, nothing left to commit.
+    const server = new FakeServer((request) => {
+      if (request.kind === "sessionBegin") return sessionAck(NS);
+      if (request.kind === "sqlExec") {
+        // BEGIN, like a read, leaves nothing to commit.
+        return sqlOk(NS, HEAD_ONE, request.payload["autoCommit"] === true || request.payload["sql"] !== "INSERT INTO users VALUES (1)");
+      }
+      return sqlOk(NS, HEAD_ONE);
+    });
+    const client = new Client(server);
+
+    await client.exec(NS, "INSERT INTO users VALUES (1)");
+    await client.exec(NS, "BEGIN");
+    const execs = server.requests.filter((r) => r.kind === "sqlExec");
+    assert.equal(execs[0]!.payload["autoCommit"], true);
+    assert.equal(execs[1]!.payload["autoCommit"], undefined, "transaction control never asks");
+    assert.equal(
+      server.requests.filter((r) => r.kind === "txCommit").length,
+      0,
+      "the server committed the write; a txCommit would find nothing pending",
+    );
+
+    await client.query(NS, "SELECT 1");
+    const read = server.requests.filter((r) => r.kind === "sqlExec").at(-1)!;
+    assert.equal(read.payload["autoCommit"], undefined, "a read never asks");
+  });
+
+  it("keeps the two-step exchange with sqlAutoCommit off", async () => {
+    const server = new FakeServer((request) => {
+      if (request.kind === "sessionBegin") return sessionAck(NS);
+      if (request.kind === "sqlExec") return sqlOk(NS, HEAD_ONE, request.payload["autoCommit"] === true);
+      return sqlOk(NS, HEAD_ONE);
+    });
+    const client = new Client(server, { sqlAutoCommit: false });
+
+    await client.exec(NS, "INSERT INTO users VALUES (1)");
+    const exec = server.requests.find((r) => r.kind === "sqlExec")!;
+    assert.equal(exec.payload["autoCommit"], undefined);
+    assert.equal(server.requests.filter((r) => r.kind === "txCommit").length, 1);
+  });
+
   it("returns typed RETURNING rows from execReturning without a commit of its own", async () => {
     const HEAD_CLAIM = "22".repeat(32);
     const server = new FakeServer((request) => {

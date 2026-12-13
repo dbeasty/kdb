@@ -44,6 +44,9 @@ type KdbServerRuntime struct {
 	maxResultRows atomic.Int64
 	// maxResultBytes is the most encoded row bytes one SQL reply may carry (see MaxResultBytes).
 	maxResultBytes atomic.Int64
+	// sqlAutoCommitOff switches SQL autocommit off (see SqlAutoCommit). Inverted so the zero
+	// value is the default, on.
+	sqlAutoCommitOff atomic.Bool
 
 	TransactionEngine transaction.Engine
 	// UpsertEngine commits with ConflictPolicyLastWrite, backing Upsert below - component 40
@@ -1491,6 +1494,16 @@ type ProjectionReadOnlyError struct {
 func (e *ProjectionReadOnlyError) Error() string {
 	return fmt.Sprintf("namespace %s is a read-only projection of %s; write to %s instead", e.Namespace, e.Source, e.Source)
 }
+
+// SqlAutoCommit reports whether a SQL_EXEC that asks for it (wire.SqlExecMessage.AutoCommit) has
+// its DML committed by the same request. On by default. Off, the flag is ignored and
+// wire.WireFeatureSqlAutoCommit is not acked, so every client falls back to SQL_EXEC followed by
+// TX_COMMIT - the behaviour before the flag existed.
+func (s *KdbServerRuntime) SqlAutoCommit() bool { return !s.sqlAutoCommitOff.Load() }
+
+// SetSqlAutoCommit switches SQL autocommit on or off for connections that handshake from then
+// on. A connection already open keeps what its handshake agreed, since its client relies on it.
+func (s *KdbServerRuntime) SetSqlAutoCommit(on bool) { s.sqlAutoCommitOff.Store(!on) }
 
 // DefaultMaxResultRows is the default bound on rows in one SQL reply.
 const DefaultMaxResultRows = 10_000

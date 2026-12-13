@@ -263,6 +263,7 @@ internal data class SqlExecDto(
     val sessionId: String,
     val sql: String,
     val parametersJson: String? = null,
+    val autoCommit: Boolean = false,
 )
 
 @Serializable

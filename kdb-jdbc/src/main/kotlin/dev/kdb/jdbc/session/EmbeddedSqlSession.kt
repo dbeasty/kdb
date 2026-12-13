@@ -120,6 +120,10 @@ internal class EmbeddedSqlSession(
                 rollback()
                 TransactionControlResult(head())
             }
+            is SqlStatement.SetAutoCommit -> {
+                if (stmt.on) setAutoCommit(true) else if (autoCommit) begin()
+                TransactionControlResult(base())
+            }
             else -> throw IllegalArgumentException("not transaction control: $stmt")
         }
 }

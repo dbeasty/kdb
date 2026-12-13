@@ -233,6 +233,14 @@ export interface ConnectOptions {
    */
   jsonOnly?: boolean;
   /**
+   * Whether exec and execReturning ask the server to commit a SQL write in the statement's own
+   * request, one round trip, instead of sending a txCommit after it. On by default; the outcome
+   * is the same either way, and a server that does not commit the write itself (an older one, or
+   * one run with --sql-autocommit=false) still gets the txCommit. Set false for the older
+   * exchange.
+   */
+  sqlAutoCommit?: boolean;
+  /**
    * Whether the server may zstd-compress the frames it sends. "auto" (the default) declines it on
    * a loopback address - 127.0.0.0/8, ::1, localhost - where compressing costs the server CPU and
    * saves no network, and accepts it anywhere else, as Cassandra leaves compression to each
@@ -265,7 +273,7 @@ interface SessionPool {
 
 /** Whether sql is transaction control, which only the namespace's own session may carry. */
 function isTransactionControl(sql: string): boolean {
-  return /^\s*(BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|END)\b/i.test(sql);
+  return /^\s*(BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|END|SET\s+AUTOCOMMIT)\b/i.test(sql);
 }
 
 /**
@@ -357,6 +365,7 @@ export class Client implements KdbOperations {
   readonly #sessionsInFlight = new Map<string, Promise<NamespaceState>>();
   readonly #sessionLocks = new Map<string, SessionLock>();
   readonly #maxSessions: number;
+  readonly #sqlAutoCommit: boolean;
   readonly #pools = new Map<string, SessionPool>();
   /** The documents this client holds a lease on, per namespace. */
   readonly #leases = new Map<string, Set<string>>();
@@ -371,6 +380,7 @@ export class Client implements KdbOperations {
   constructor(transport: Transport, options: ConnectOptions = {}, uri?: string) {
     this.#transport = transport;
     this.#uri = uri;
+    this.#sqlAutoCommit = options.sqlAutoCommit ?? true;
     this.#maxSessions = Math.max(1, Math.floor(options.sessionsPerNamespace ?? DEFAULT_SESSIONS_PER_NAMESPACE));
     this.#maxFrameBytes = options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES;
     this.#requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
@@ -972,7 +982,11 @@ export class Client implements KdbOperations {
     };
   }
 
-  /** exec and execReturning: one statement, and its commit when the server left one pending. */
+  /**
+   * exec and execReturning: one statement as its own unit of work. It asks the server to commit a
+   * write in the statement's request (SqlExecDto.autoCommit); when the server left the write
+   * pending instead, it commits with a txCommit.
+   */
   async #execAutoCommit(
     ns: string,
     sql: string,
@@ -983,7 +997,8 @@ export class Client implements KdbOperations {
     // pending transaction, so nothing else may use that session between them: a pooled session
     // is this unit's alone, the namespace's own is held exclusively (see SessionLock).
     return this.#withWriteSession(ns, options, "exclusive", !isTransactionControl(sql), async (sessionId) => {
-      const result = await this.#execSql(ns, sql, args, options, undefined, sessionId);
+      const autoCommit = this.#sqlAutoCommit && !isTransactionControl(sql);
+      const result = await this.#execSql(ns, sql, args, options, undefined, sessionId, autoCommit);
       if (result.readOnly) {
         if (result.rowsAffected > 0 && result.resolvedCommitHex) {
           // A write the server committed on its own (an UPDATE with ORDER BY, LIMIT or
@@ -1579,6 +1594,7 @@ export class Client implements KdbOperations {
     options: CallOptions,
     paging?: { pageSize: number; continuation?: string },
     sessionId?: string,
+    autoCommit = false,
   ): Promise<{
     columns: string[];
     rows: string[][];
@@ -1602,9 +1618,14 @@ export class Client implements KdbOperations {
               ...(paging.continuation ? { continuation: paging.continuation } : {}),
             }
           : {}),
+        ...(autoCommit ? { autoCommit: true } : {}),
       },
       options,
     );
+    if (reply.kind === "conflictReport") {
+      // An autocommitted statement whose commit conflicted, as a txCommit reports one.
+      throw decodeConflictError(reply.payload as ConflictReportDto);
+    }
     const result = this.#expect<SqlResultDto>(reply, "sqlResult");
     this.#throwIfError(result.error, result.errorCode, result.retryAfterMs);
     return {

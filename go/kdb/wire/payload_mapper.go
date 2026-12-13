@@ -258,6 +258,7 @@ func messageToEnvelope(msg Message) (PayloadEnvelope, error) {
 				ParametersJSON: m.ParametersJSON,
 				PageSize:       m.PageSize,
 				Continuation:   m.Continuation,
+				AutoCommit:     m.AutoCommit,
 			},
 		}, nil
 	case SqlResultMessage:
@@ -625,7 +626,7 @@ func envelopeToMessage(header Header, env payloadEnvelope) (Message, error) {
 		return SqlExecMessage{
 			H: header, Namespace: s.Namespace, SessionID: s.SessionID,
 			SQL: s.SQL, ParametersJSON: s.ParametersJSON,
-			PageSize: s.PageSize, Continuation: s.Continuation,
+			PageSize: s.PageSize, Continuation: s.Continuation, AutoCommit: s.AutoCommit,
 		}, nil
 	case "sqlResult":
 		s := env.SqlResult

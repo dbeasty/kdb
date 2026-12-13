@@ -857,6 +857,27 @@ COMMIT;
 
 Optional `WORK` after `BEGIN`, `COMMIT`, or `ROLLBACK` is accepted (`BEGIN WORK`, `COMMIT WORK`, …).
 
+**Autocommit.** A write outside a transaction is committed with its statement. The Go client
+(`Exec`), the TypeScript client (`exec`) and the JDBC driver (`autoCommit=true`) ask the Go server
+to make that commit in the statement's own request, one round trip; against a server that does
+not (an older one, or one run with `--sql-autocommit=false`) they send the commit themselves, as
+before. The clients' own switches are `ConnectOptions.DisableSqlAutoCommit` (Go) and
+`sqlAutoCommit: false` (TypeScript). In SQL the session's mode is set with:
+
+```sql
+SET AUTOCOMMIT = ON;   -- every later write commits with its statement, except inside BEGIN ... COMMIT
+SET AUTOCOMMIT = OFF;  -- writes wait for COMMIT
+```
+
+`TO` may replace `=`, and `TRUE`/`FALSE` or `1`/`0` the value. `SET AUTOCOMMIT = ON` is refused
+while the session has uncommitted writes. On the Go server a wire session starts with it off -
+writes wait for `COMMIT` unless the request asks otherwise, which the clients above do - and
+`BEGIN` opens a transaction that ends at `COMMIT` or `ROLLBACK`. Go's embedded `database/sql`
+driver starts with it on, and `BEGIN` there likewise ends at `COMMIT` or `ROLLBACK`. On the Kotlin
+server and in the embedded JDBC driver a session starts with it on, and `BEGIN` there is
+`SET AUTOCOMMIT = OFF`: the session stays in manual mode after `COMMIT` until
+`SET AUTOCOMMIT = ON`.
+
 **JDBC (embedded or network):**
 
 ```java

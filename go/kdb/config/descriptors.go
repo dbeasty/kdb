@@ -322,6 +322,13 @@ func serviceSpecs() []settingSpec {
 			inFile: func(f *ServiceFile) bool { return f.AttachmentDeltas != nil },
 		},
 		{
+			key: "governance.sqlAutoCommit", flag: "sql-autocommit", env: "KDB_SQL_AUTOCOMMIT",
+			scope: ScopeProcess, mutability: MutabilityRestart,
+			help:   "commit a SQL write in the request that carries it when the client asks (the default for the Go client), one round trip instead of two. Off, every write waits for the client's own TX_COMMIT, as before the option existed. Explicit transactions (BEGIN ... COMMIT) are unaffected either way",
+			value:  yn(func(s ServiceSettings) bool { return s.SqlAutoCommit }),
+			inFile: func(f *ServiceFile) bool { return f.SqlAutoCommit != nil },
+		},
+		{
 			key: "storage.documentCopies", flag: "document-copies", env: "KDB_DOCUMENT_COPIES",
 			scope: ScopeProcess, mutability: MutabilityRestart,
 			help:   "trade disk for read CPU: document versions in bulk commits get a by-value copy, so a read need not decompress the commit. Takes effect on restart; the next open re-files existing versions in the background, and turning it off gives the copies' disk back as the blob store merges",
