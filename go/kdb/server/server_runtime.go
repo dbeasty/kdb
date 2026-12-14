@@ -221,8 +221,11 @@ type KdbServerRuntime struct {
 	// because silently degrading a correctness guarantee is worse than the violation itself.
 	UniqueKeyRebuildError error
 
-	// changes is which documents recent commits wrote, for immediate UPDATEs (change_log.go).
-	changes changeLog
+	// changes is which documents recent commits wrote, for immediate UPDATEs (change_log.go). Kept
+	// from the first one on: changesWanted is set before it reads the head it starts from, so
+	// every commit it can ask about is recorded, and a namespace that never runs one keeps none.
+	changes       changeLog
+	changesWanted atomic.Bool
 
 	// sweeperState holds document-expiry configuration and the sweeper goroutine (expiry.go).
 	sweeperState
@@ -1184,7 +1187,9 @@ func (s *KdbServerRuntime) commitAtGateFront(tx document.Transaction, call func(
 	switch r := result.(type) {
 	case transaction.ResultSuccess:
 		// Which documents it wrote, for the immediate UPDATEs queued behind it (changeLog).
-		s.changes.record(r.Commit)
+		if s.changesWanted.Load() {
+			s.changes.record(r.Commit)
+		}
 		// Applied under the gate so index state advances in commit order. The hints ride along
 		// on the commit for replication.
 		if indexProvider != nil {

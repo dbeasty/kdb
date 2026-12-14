@@ -2,6 +2,7 @@ package engine
 
 import (
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/limidus/kdb/go/kdb/codec"
@@ -13,11 +14,12 @@ import (
 // parallel instead of serializing behind one mutex.
 const docHashShardCount = 64
 
-// minDocHashShardBudgetBytes keeps a shard able to hold something even
-// when the configured budget divided 64 ways rounds to almost nothing. A
+// minDocHashShardBudgetBytes keeps a shard able to hold something. A
 // shard that can hold no entries at all would evict every version the
 // instant it was written, turning every read of live data into a cold
-// load - far worse than slightly overshooting a very small budget.
+// load. A budget too small to give every shard this much is divided over
+// fewer shards (docShardsFor), so only a budget below one shard's minimum
+// is ever overshot.
 const minDocHashShardBudgetBytes int64 = 64 << 10
 
 // Arena geometry. A shard's bodies live in chunks that start small and double up to
@@ -93,6 +95,12 @@ const docHashEntryOverhead = bodyRecBytes + docIndexEntryBytes
 
 type docHashShard struct {
 	mu sync.Mutex
+	docShardState
+}
+
+// docShardState is everything a shard holds, guarded by its lock: apart from the lock so that
+// resharding can replace it whole.
+type docShardState struct {
 	// index maps a content hash to its slot, and holds no pointers. See slotIndex.
 	index     slotIndex
 	slots     []bodyRec
@@ -163,8 +171,18 @@ type docHashShard struct {
 // append-only byte arena and everything else in pointer-free records, so the collector's cost
 // for this store no longer grows with the number of versions it holds. The resident set is the
 // same set it always was; only its representation changed.
+//
+// How many of the shards are in use follows the budget (docShardsFor): shards exist to keep
+// concurrent readers and writers apart, and each costs a partly filled chunk and a minimum
+// budget, which a namespace given a few hundred kilobytes cannot afford 64 times over. Every
+// version is in the shard its hash selects among those in use, at all times.
 type shardedDocByHashStore struct {
 	shards [docHashShardCount]*docHashShard
+	// inUse is how many shards hold versions, a power of two: shards[:inUse]. Written only with
+	// every shard's lock held, so a holder of any one of them sees it stay put.
+	inUse atomic.Uint32
+	// resizeMu serializes SetBudget.
+	resizeMu sync.Mutex
 }
 
 // newShardedDocByHashStore returns a store bounded to budgetBytes in
@@ -172,37 +190,69 @@ type shardedDocByHashStore struct {
 // which is the pre-existing behavior and what in-memory targets with no
 // delta log to fall back on still need.
 func newShardedDocByHashStore(budgetBytes int64) *shardedDocByHashStore {
-	perShard := perShardDocBudget(budgetBytes)
+	n := docShardsFor(budgetBytes, 1)
+	perShard := perShardDocBudget(budgetBytes, n)
 	s := &shardedDocByHashStore{}
 	for i := range s.shards {
-		s.shards[i] = &docHashShard{
-			pinned:    make(map[codec.Hash]int32),
-			freeHead:  noSlot,
-			head:      noSlot,
-			cur:       -1,
-			nextChunk: bodyArenaMinChunk,
-			budget:    perShard,
-		}
+		s.shards[i] = &docHashShard{docShardState: newDocShardState(perShard)}
 	}
+	s.inUse.Store(uint32(n))
 	return s
 }
 
-func perShardDocBudget(budgetBytes int64) int64 {
+func newDocShardState(budget int64) docShardState {
+	return docShardState{
+		pinned:    make(map[codec.Hash]int32),
+		freeHead:  noSlot,
+		head:      noSlot,
+		cur:       -1,
+		nextChunk: bodyArenaMinChunk,
+		budget:    budget,
+	}
+}
+
+// docShardsFor is how many shards a budget is divided over: the largest power of two that gives
+// each at least minDocHashShardBudgetBytes, at most docHashShardCount, which is also what an
+// unbounded store uses. A store with inUse shards takes more only once the budget is half as much
+// again as they need, so a share that hovers around a power of two does not move every version
+// back and forth.
+func docShardsFor(budgetBytes int64, inUse int) int {
+	if budgetBytes <= 0 {
+		return docHashShardCount
+	}
+	n := 1
+	for n < docHashShardCount && budgetBytes >= int64(2*n)*minDocHashShardBudgetBytes {
+		n *= 2
+	}
+	if n > inUse && budgetBytes < int64(n)*minDocHashShardBudgetBytes*3/2 {
+		n /= 2
+	}
+	return n
+}
+
+func perShardDocBudget(budgetBytes int64, shards int) int64 {
 	if budgetBytes <= 0 {
 		return 0
 	}
-	perShard := budgetBytes / docHashShardCount
-	if perShard < minDocHashShardBudgetBytes {
-		perShard = minDocHashShardBudgetBytes
-	}
-	return perShard
+	return max(budgetBytes/int64(shards), minDocHashShardBudgetBytes)
 }
 
-func (s *shardedDocByHashStore) shardFor(h codec.Hash) *docHashShard {
-	// Content hashes are SHA256 output, already uniformly distributed - any
-	// byte works as a cheap shard selector (mirrors mem/blob_shard.go).
-	idx := int(h.Bytes[0]) % docHashShardCount
-	return s.shards[idx]
+// shardOf is which of n shards h belongs to. Content hashes are SHA256 output, already uniformly
+// distributed - any byte works as a cheap shard selector (mirrors mem/blob_shard.go).
+func shardOf(h *codec.Hash, n uint32) uint32 { return uint32(h.Bytes[0]) & (n - 1) }
+
+// lockShard returns h's shard, locked. The shard is chosen before its lock is held, so a reshard
+// may have moved h in between: the choice is made again until it holds.
+func (s *shardedDocByHashStore) lockShard(h *codec.Hash) *docHashShard {
+	for {
+		n := s.inUse.Load()
+		sh := s.shards[shardOf(h, n)]
+		sh.mu.Lock()
+		if s.inUse.Load() == n {
+			return sh
+		}
+		sh.mu.Unlock()
+	}
 }
 
 // entrySizeBytes is what the budget charges one resident version: its body and the fixed cost
@@ -215,8 +265,7 @@ func entrySizeBytes(doc document.Document) int64 {
 // Put stores doc under h, copying its body into the shard's arena. A version already resident
 // is only promoted.
 func (s *shardedDocByHashStore) Put(h codec.Hash, doc document.Document) {
-	sh := s.shardFor(h)
-	sh.mu.Lock()
+	sh := s.lockShard(&h)
 	defer sh.mu.Unlock()
 	if i, ok := sh.index.find(sh.slots, &h); ok {
 		if sh.slots[i].pins == 0 {
@@ -258,7 +307,7 @@ func (s *shardedDocByHashStore) Put(h codec.Hash, doc document.Document) {
 // budget because everything in the shard is pinned is deliberate: pinned
 // versions are the live tree, and dropping one would lose data that no
 // other tier holds yet.
-func (sh *docHashShard) evictLocked() {
+func (sh *docShardState) evictLocked() {
 	if sh.budget <= 0 {
 		return
 	}
@@ -282,7 +331,7 @@ func (sh *docHashShard) evictLocked() {
 
 // removeSlot drops a resident, unpinned version entirely: off the ring, out of the index, its
 // body counted dead, its record back on the free list.
-func (sh *docHashShard) removeSlot(i uint32) {
+func (sh *docShardState) removeSlot(i uint32) {
 	r := &sh.slots[i]
 	sh.lruRemove(i)
 	sh.index.remove(sh.slots, &r.hash)
@@ -296,8 +345,7 @@ func (sh *docHashShard) removeSlot(i uint32) {
 // Get returns the version stored under h. See docArenaReturnsAlias for what the returned body
 // string refers to.
 func (s *shardedDocByHashStore) Get(h codec.Hash) (document.Document, bool) {
-	sh := s.shardFor(h)
-	sh.mu.Lock()
+	sh := s.lockShard(&h)
 	i, ok := sh.index.find(sh.slots, &h)
 	if !ok {
 		sh.mu.Unlock()
@@ -317,8 +365,7 @@ func (s *shardedDocByHashStore) Get(h codec.Hash) (document.Document, bool) {
 
 // Contains reports whether h is resident, without touching its recency or reading its body.
 func (s *shardedDocByHashStore) Contains(h codec.Hash) bool {
-	sh := s.shardFor(h)
-	sh.mu.Lock()
+	sh := s.lockShard(&h)
 	_, ok := sh.index.find(sh.slots, &h)
 	sh.mu.Unlock()
 	return ok
@@ -345,7 +392,7 @@ func (s *shardedDocByHashStore) Contains(h codec.Hash) bool {
 const docArenaReturnsAlias = true
 
 // bodyString returns the body at (chunk, off, n). Caller holds sh.mu.
-func (sh *docHashShard) bodyString(chunk, off, n uint32) string {
+func (sh *docShardState) bodyString(chunk, off, n uint32) string {
 	if n == 0 {
 		return ""
 	}
@@ -361,8 +408,7 @@ func (sh *docHashShard) bodyString(chunk, off, n uint32) string {
 // their content is identical, and one of them being overwritten must not
 // unpin the others.
 func (s *shardedDocByHashStore) Pin(h codec.Hash) {
-	sh := s.shardFor(h)
-	sh.mu.Lock()
+	sh := s.lockShard(&h)
 	if len(sh.demoted) > 0 {
 		delete(sh.demoted, h) // live again
 	}
@@ -385,15 +431,14 @@ func (s *shardedDocByHashStore) Pin(h codec.Hash) {
 // eviction.
 //
 // Evicting here rather than waiting for the next Put matters more than it
-// looks: a shard only sees an insert every docHashShardCount writes, so an
+// looks: of 64 shards one sees an insert every 64 writes, so an
 // entry that became evictable right after the last insert into its shard
 // would simply stay resident. With one document rewritten many times that
 // left one large version stranded in each of the 64 shards - 81MB against
 // a 32MB budget, still growing with history, which is exactly the failure
 // the budget exists to prevent.
 func (s *shardedDocByHashStore) Unpin(h codec.Hash) {
-	sh := s.shardFor(h)
-	sh.mu.Lock()
+	sh := s.lockShard(&h)
 	if i, ok := sh.index.find(sh.slots, &h); ok && sh.slots[i].pins > 0 {
 		r := &sh.slots[i]
 		r.pins--
@@ -431,8 +476,7 @@ func (s *shardedDocByHashStore) Unpin(h codec.Hash) {
 // A content hash can be shared by documents with identical bodies, so demoting one may make
 // another live document's version the next to go; that costs it a cold read, never its data.
 func (s *shardedDocByHashStore) Demote(h codec.Hash) {
-	sh := s.shardFor(h)
-	sh.mu.Lock()
+	sh := s.lockShard(&h)
 	defer sh.mu.Unlock()
 	i, ok := sh.index.find(sh.slots, &h)
 	if !ok {
@@ -469,7 +513,7 @@ func (s *shardedDocByHashStore) ResidentBytes() int64 {
 	return total
 }
 
-func (sh *docHashShard) footprintLocked() int64 {
+func (sh *docShardState) footprintLocked() int64 {
 	return sh.arenaCap +
 		int64(cap(sh.slots))*bodyRecBytes +
 		int64(cap(sh.chunks))*int64(unsafe.Sizeof([]byte(nil))) +
@@ -534,7 +578,22 @@ func (s *shardedDocByHashStore) Stats() DocArenaStats {
 // the sole caller, which installs the delta-log fallback and the budget
 // together.
 func (s *shardedDocByHashStore) SetBudget(budgetBytes int64) {
-	perShard := perShardDocBudget(budgetBytes)
+	s.resizeMu.Lock()
+	defer s.resizeMu.Unlock()
+	from := int(s.inUse.Load())
+	to := docShardsFor(budgetBytes, from)
+	if to == from {
+		s.setShardBudgets(perShardDocBudget(budgetBytes, from))
+		return
+	}
+	if to < from {
+		// Evict before moving, so that what is moved fits the new budget.
+		s.setShardBudgets(max(budgetBytes/int64(from), 1))
+	}
+	s.reshard(from, to, perShardDocBudget(budgetBytes, to))
+}
+
+func (s *shardedDocByHashStore) setShardBudgets(perShard int64) {
 	for _, sh := range s.shards {
 		sh.mu.Lock()
 		sh.budget = perShard
@@ -543,9 +602,107 @@ func (s *shardedDocByHashStore) SetBudget(budgetBytes int64) {
 	}
 }
 
+// reshard moves every version from the shards in use to the first `to` of them, keeping pins,
+// second chances and the order versions would be evicted in. Every shard is locked throughout:
+// rare (the budget has to change by a factor), and bounded by what the budget lets the store hold.
+func (s *shardedDocByHashStore) reshard(from, to int, perShard int64) {
+	for _, sh := range s.shards {
+		sh.mu.Lock()
+	}
+	next := make([]docShardState, to)
+	for i := range next {
+		next[i] = newDocShardState(perShard)
+	}
+	target := func(h *codec.Hash) *docShardState { return &next[shardOf(h, uint32(to))] }
+
+	// rings[i] is shard i's evictable versions, most recently used first.
+	rings := make([][]uint32, from)
+	longest := 0
+	for i, sh := range s.shards[:from] {
+		for h, n := range sh.pinned {
+			target(&h).addPlaceholder(h, n)
+		}
+		for h := range sh.demoted {
+			t := target(&h)
+			if t.demoted == nil {
+				t.demoted = make(map[codec.Hash]struct{})
+			}
+			t.demoted[h] = struct{}{}
+		}
+		for j := range sh.slots {
+			if r := &sh.slots[j]; r.chunk != slotFree && r.pins > 0 {
+				target(&r.hash).adopt(&sh.docShardState, r)
+			}
+		}
+		if sh.head != noSlot {
+			ring := make([]uint32, 0, sh.lruLen)
+			for j := sh.head; len(ring) < sh.lruLen; j = sh.slots[j].next {
+				ring = append(ring, j)
+			}
+			rings[i] = ring
+			longest = max(longest, len(ring))
+		}
+	}
+	// Least recently used first, the shards in step: a version's place in its shard's ring is the
+	// best there is to compare versions of different shards by.
+	for rank := longest - 1; rank >= 0; rank-- {
+		for i, ring := range rings {
+			if rank < len(ring) {
+				r := &s.shards[i].slots[ring[rank]]
+				t := target(&r.hash)
+				t.lruPushFront(t.adopt(&s.shards[i].docShardState, r))
+			}
+		}
+	}
+	for i := 0; i < from; i++ {
+		next[i%to].compacted += s.shards[i].compacted
+	}
+	for i, sh := range s.shards {
+		if i < to {
+			sh.docShardState = next[i]
+		} else {
+			sh.docShardState = newDocShardState(perShard)
+		}
+	}
+	s.inUse.Store(uint32(to))
+	for i, sh := range s.shards {
+		if i < to {
+			sh.evictLocked()
+		}
+		sh.mu.Unlock()
+	}
+}
+
+// adopt stores another shard's resident version, with its pins and second chance, and returns its
+// slot, which is on no ring yet. A body in a chunk of its own brings the chunk; any other is
+// copied.
+func (sh *docShardState) adopt(from *docShardState, r *bodyRec) uint32 {
+	var chunk, off uint32
+	if r.n > bodyArenaLargeBody {
+		c := sh.adoptChunk(from.chunks[r.chunk])
+		sh.chunkLive[c] = int64(r.n)
+		sh.arenaLive += int64(r.n)
+		chunk = uint32(c)
+	} else {
+		chunk, off = sh.appendBody(from.bodyString(r.chunk, r.off&^slotReferenced, r.n))
+	}
+	i := sh.allocSlot()
+	sh.slots[i] = bodyRec{hash: r.hash, id: r.id, chunk: chunk, off: off | r.off&slotReferenced,
+		n: r.n, pins: r.pins, prev: noSlot, next: noSlot}
+	sh.index.insert(sh.slots, &r.hash, i)
+	sh.bytes += int64(r.n) + docHashEntryOverhead
+	return i
+}
+
+// addPlaceholder records n pins on a version that is not resident.
+func (sh *docShardState) addPlaceholder(h codec.Hash, n int32) {
+	sh.pinned[h] += n
+	sh.pinnedPeak = max(sh.pinnedPeak, len(sh.pinned))
+}
+
 // --- slots and the recency ring ---------------------------------------------------------------
 
-func (sh *docHashShard) allocSlot() uint32 {
+func (sh *docShardState) allocSlot() uint32 {
 	sh.usedSlots++
 	if sh.freeHead != noSlot {
 		i := sh.freeHead
@@ -556,7 +713,7 @@ func (sh *docHashShard) allocSlot() uint32 {
 	return uint32(len(sh.slots) - 1)
 }
 
-func (sh *docHashShard) lruPushFront(i uint32) {
+func (sh *docShardState) lruPushFront(i uint32) {
 	r := &sh.slots[i]
 	if sh.head == noSlot {
 		r.prev, r.next = i, i
@@ -574,7 +731,7 @@ func (sh *docHashShard) lruPushFront(i uint32) {
 
 // lruRemove takes i off the ring if it is on it (an entry is on the ring exactly when it is
 // resident and unpinned).
-func (sh *docHashShard) lruRemove(i uint32) {
+func (sh *docShardState) lruRemove(i uint32) {
 	r := &sh.slots[i]
 	if r.next == noSlot {
 		return
@@ -593,7 +750,7 @@ func (sh *docHashShard) lruRemove(i uint32) {
 }
 
 // lruPushBack puts i on the ring at its tail, the next entry the evictor reaches.
-func (sh *docHashShard) lruPushBack(i uint32) {
+func (sh *docShardState) lruPushBack(i uint32) {
 	head := sh.head
 	sh.lruPushFront(i)
 	if head != noSlot {
@@ -601,7 +758,7 @@ func (sh *docHashShard) lruPushBack(i uint32) {
 	}
 }
 
-func (sh *docHashShard) lruMoveToFront(i uint32) {
+func (sh *docShardState) lruMoveToFront(i uint32) {
 	if sh.head == i {
 		return
 	}
@@ -612,7 +769,7 @@ func (sh *docHashShard) lruMoveToFront(i uint32) {
 // --- the arena --------------------------------------------------------------------------------
 
 // appendBody copies body into the arena and returns where it landed.
-func (sh *docHashShard) appendBody(body string) (chunk, off uint32) {
+func (sh *docShardState) appendBody(body string) (chunk, off uint32) {
 	n := len(body)
 	if n == 0 {
 		return 0, 0
@@ -643,7 +800,7 @@ func (sh *docHashShard) appendBody(body string) (chunk, off uint32) {
 	return uint32(sh.cur), uint32(o)
 }
 
-func (sh *docHashShard) accountAppend(c, n int) {
+func (sh *docShardState) accountAppend(c, n int) {
 	sh.chunkLive[c] += int64(n)
 	sh.arenaUsed += int64(n)
 	sh.arenaLive += int64(n)
@@ -656,7 +813,7 @@ func (sh *docHashShard) accountAppend(c, n int) {
 // chunk; at a small budget (64 KiB a shard under a 4 MiB namespace budget) 128 KiB chunks left
 // the arena holding several times what the budget allowed - the version store's heap grew with
 // writes past its bound, which a CI runner caught as 4x the writes costing 2.8x the memory.
-func (sh *docHashShard) maxChunk() int {
+func (sh *docShardState) maxChunk() int {
 	if sh.budget <= 0 {
 		return bodyArenaMaxChunk
 	}
@@ -665,18 +822,18 @@ func (sh *docHashShard) maxChunk() int {
 
 // compactMin is the smallest arena this shard compacts: bodyArenaCompactMin, but no more than half
 // the shard's budget, so a small shard sheds dead bodies before they amount to its whole budget.
-func (sh *docHashShard) compactMin() int64 {
+func (sh *docShardState) compactMin() int64 {
 	if sh.budget <= 0 {
 		return bodyArenaCompactMin
 	}
 	return min(int64(bodyArenaCompactMin), max(int64(bodyArenaMinChunk), sh.budget/2))
 }
 
-func (sh *docHashShard) newChunk(size int) int {
+func (sh *docShardState) newChunk(size int) int {
 	return sh.adoptChunk(make([]byte, 0, size))
 }
 
-func (sh *docHashShard) adoptChunk(b []byte) int {
+func (sh *docShardState) adoptChunk(b []byte) int {
 	sh.arenaCap += int64(cap(b))
 	sh.arenaUsed += int64(len(b))
 	for c := range sh.chunks {
@@ -693,7 +850,7 @@ func (sh *docHashShard) adoptChunk(b []byte) int {
 
 // releaseBody marks n bytes of chunk dead, and releases the chunk if that was its last live
 // body and nothing will append to it again.
-func (sh *docHashShard) releaseBody(chunk, n uint32) {
+func (sh *docShardState) releaseBody(chunk, n uint32) {
 	if n == 0 {
 		return
 	}
@@ -706,7 +863,7 @@ func (sh *docHashShard) releaseBody(chunk, n uint32) {
 
 // dropChunk forgets a chunk with no live bodies. Its memory is reclaimed by the collector once
 // no reader still holds a body that aliases it.
-func (sh *docHashShard) dropChunk(c int) {
+func (sh *docShardState) dropChunk(c int) {
 	sh.arenaCap -= int64(cap(sh.chunks[c]))
 	sh.arenaUsed -= int64(len(sh.chunks[c]))
 	sh.chunks[c] = nil
@@ -717,7 +874,7 @@ func (sh *docHashShard) dropChunk(c int) {
 }
 
 // maybeCompactLocked compacts the shard once enough of its arena is dead.
-func (sh *docHashShard) maybeCompactLocked() {
+func (sh *docShardState) maybeCompactLocked() {
 	dead := sh.arenaUsed - sh.arenaLive
 	if sh.arenaUsed >= sh.compactMin() && float64(dead) >= bodyArenaDeadFraction*float64(sh.arenaUsed) {
 		sh.compactLocked()
@@ -732,7 +889,7 @@ func (sh *docHashShard) maybeCompactLocked() {
 // each large body's dedicated chunk across as it is, and drops the old chunks. Old chunks are
 // never written to: a reader that was handed a body aliasing one keeps it intact (see
 // docArenaReturnsAlias).
-func (sh *docHashShard) compactLocked() {
+func (sh *docShardState) compactLocked() {
 	oldChunks := sh.chunks
 	sh.chunks = nil
 	sh.chunkLive = nil
@@ -776,7 +933,7 @@ const docShrinkMinEntries = 256
 // maybeShrinkIndexesLocked rebuilds the slot array and the placeholder map when they are mostly
 // empty (the slot index shrinks by itself). Go maps and slices never give memory back on their own, so a shard that once held a
 // million versions and now holds a thousand would otherwise keep the million's footprint.
-func (sh *docHashShard) maybeShrinkIndexesLocked() {
+func (sh *docShardState) maybeShrinkIndexesLocked() {
 	if sh.pinnedPeak > docShrinkMinEntries && len(sh.pinned)*2 < sh.pinnedPeak {
 		sh.shrinkPinnedLocked()
 	}
@@ -787,7 +944,7 @@ func (sh *docHashShard) maybeShrinkIndexesLocked() {
 
 // shrinkPinnedLocked rebuilds the placeholder map at its current size. Amortised O(1): it runs
 // only after the map has halved since the last rebuild.
-func (sh *docHashShard) shrinkPinnedLocked() {
+func (sh *docShardState) shrinkPinnedLocked() {
 	m := make(map[codec.Hash]int32, len(sh.pinned))
 	for k, v := range sh.pinned {
 		m[k] = v
@@ -798,7 +955,7 @@ func (sh *docHashShard) shrinkPinnedLocked() {
 
 // repackSlotsLocked moves the used slot records to the front of a right-sized array, keeping
 // every record's recency position.
-func (sh *docHashShard) repackSlotsLocked() {
+func (sh *docShardState) repackSlotsLocked() {
 	remap := make([]uint32, len(sh.slots))
 	packed := make([]bodyRec, 0, sh.usedSlots)
 	for i := range sh.slots {

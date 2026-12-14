@@ -126,10 +126,32 @@ type namespaceBudget struct {
 	// sub-budgets from its config; the DAG has no config to consult, so the fact is carried
 	// here instead. See ServerEngine.SetMemoryBudgetBytes.
 	pinnedOps bool
+	// pinnedGraph is the same for GraphSettings.RebuildCommits.
+	pinnedGraph bool
+}
+
+// The commit graph's resident tier is counted in commits, and by default writes itself out at
+// dag.DefaultGraphRebuildCommits: about 20 MB, whatever the namespace's share, which is nothing to
+// a store of a few namespaces and more than all of the memory behind a thousand small ones. A
+// namespace whose share is smaller than MinDefaultMemoryBudgetBytes, the least a store of one is
+// given, holds proportionally fewer.
+const (
+	shareBytesPerResidentCommit = MinDefaultMemoryBudgetBytes / dag.DefaultGraphRebuildCommits
+	// minResidentCommits (about 400 KB) keeps a small namespace from writing a segment, which
+	// costs a few syncs, for every handful of commits.
+	minResidentCommits = 1024
+)
+
+// residentCommitLimit is how many commits a namespace with a share of b bytes keeps resident.
+func residentCommitLimit(b int64) int {
+	return int(min(max(b/shareBytesPerResidentCommit, minResidentCommits), dag.DefaultGraphRebuildCommits))
 }
 
 func (n namespaceBudget) SetBudgetBytes(b int64) {
 	n.eng.SetMemoryBudgetBytes(b)
+	if !n.pinnedGraph {
+		n.dag.SetResidentCommitLimit(residentCommitLimit(b))
+	}
 	if n.pinnedOps {
 		return
 	}

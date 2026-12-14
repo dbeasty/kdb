@@ -66,7 +66,7 @@ func TestDocHashPinsAcrossPlaceholderAndLoad(t *testing.T) {
 		t.Fatal("a placeholder is visible to Get")
 	}
 	s.Put(h, document.Document{JSON: "{}"})
-	sh := s.shardFor(h)
+	sh := s.shards[shardOf(&h, s.inUse.Load())]
 	if e := sh.slots[mustFind(t, sh, h)]; e.pins != 2 || e.next != noSlot {
 		t.Fatalf("stored version lost its pins: %+v", e)
 	}
@@ -83,7 +83,7 @@ func TestDocHashPinsAcrossPlaceholderAndLoad(t *testing.T) {
 	p.Bytes[0] = 10
 	s.Pin(p)
 	s.Unpin(p)
-	if _, left := s.shardFor(p).pinned[p]; left {
+	if _, left := s.shards[shardOf(&p, s.inUse.Load())].pinned[p]; left {
 		t.Fatal("released placeholder still held")
 	}
 }

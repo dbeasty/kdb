@@ -218,11 +218,33 @@ func (d *InMemoryCommitDag) StopGraphWork() {
 	d.graphFlushMu.Unlock()
 }
 
+// SetResidentCommitLimit lowers how many commits the resident tier holds before it is written to a
+// segment: for a BudgetArbiter handing this namespace a share too small for
+// GraphSettings.RebuildCommits, which stays the most it can be. Safe to call while the DAG is being
+// read and written. Nothing happens without a file to write to.
+func (d *InMemoryCommitDag) SetResidentCommitLimit(commits int) {
+	if d == nil || commits <= 0 {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.graphLimit = commits
+	d.kickGraphFlushLocked()
+}
+
+// residentCommitLimitLocked is how many commits the resident tier may hold. Must hold mu.
+func (d *InMemoryCommitDag) residentCommitLimitLocked() int {
+	if d.graphLimit > 0 {
+		return min(d.graphLimit, d.graph.RebuildCommits)
+	}
+	return d.graph.RebuildCommits
+}
+
 // kickGraphFlushLocked starts the flusher when the resident tier is past its bound. Must hold mu.
 // The bound counts from what the last flush left behind - commits that cannot be flushed yet
 // (provisional, unlogged) would otherwise start a flush that writes nothing on every commit.
 func (d *InMemoryCommitDag) kickGraphFlushLocked() {
-	if !d.graphAuto || d.graphFlushing || d.nodes.residentLen() < d.graphFlushFloor+d.graph.RebuildCommits {
+	if !d.graphAuto || d.graphFlushing || d.nodes.residentLen() < d.graphFlushFloor+d.residentCommitLimitLocked() {
 		return
 	}
 	if !d.graphRetryAt.IsZero() && time.Now().Before(d.graphRetryAt) {
@@ -248,7 +270,7 @@ func (d *InMemoryCommitDag) graphFlusher() {
 		did, err := d.flushResident(false)
 		d.mu.Lock()
 		d.noteBackgroundErrLocked(err)
-		again := err == nil && did && d.graphAuto && d.nodes.residentLen() >= d.graphFlushFloor+d.graph.RebuildCommits
+		again := err == nil && did && d.graphAuto && d.nodes.residentLen() >= d.graphFlushFloor+d.residentCommitLimitLocked()
 		if did {
 			d.kickGraphMergeLocked()
 		}
@@ -384,7 +406,7 @@ func (d *InMemoryCommitDag) flushResident(force bool) (bool, error) {
 	defer d.graphFlushMu.Unlock()
 
 	d.mu.Lock()
-	if !d.graphWritableLocked() || (!force && d.nodes.residentLen() < d.graph.RebuildCommits) {
+	if !d.graphWritableLocked() || (!force && d.nodes.residentLen() < d.residentCommitLimitLocked()) {
 		d.mu.Unlock()
 		return false, nil
 	}
@@ -506,7 +528,7 @@ func (d *InMemoryCommitDag) pickMergeLocked() []*graphBase {
 	}
 	bySize := append([]*graphBase(nil), segs...)
 	sort.Slice(bySize, func(a, b int) bool { return bySize[a].count < bySize[b].count })
-	pick := sizeTieredBucket(bySize, d.graph.RebuildCommits)
+	pick := sizeTieredBucket(bySize, d.residentCommitLimitLocked())
 	if pick == nil && len(segs) > d.graph.MaxSegments {
 		// Too many segments for every lookup to pass, and no tier full: merge the smallest.
 		pick = bySize[:min(len(bySize), graphMergeMin)]

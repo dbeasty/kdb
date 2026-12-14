@@ -9,6 +9,7 @@ import (
 	"github.com/limidus/kdb/go/kdb/auth"
 	"github.com/limidus/kdb/go/kdb/codec"
 	"github.com/limidus/kdb/go/kdb/document"
+	"github.com/limidus/kdb/go/kdb/sql"
 )
 
 // Whatever the change log answers names every document the trees differ in - it may name more
@@ -17,6 +18,7 @@ import (
 func TestChangeLogCoversTheTreeDiff(t *testing.T) {
 	for name, rt := range immediateRuntimes(t) {
 		t.Run(name, func(t *testing.T) {
+			rt.changesWanted.Store(true)
 			ns := rt.Runtime.DefaultNamespace
 			r := rand.New(rand.NewSource(3))
 			var heads []codec.Hash
@@ -93,5 +95,35 @@ func TestChangeLogRefusesWhatItDidNotRecord(t *testing.T) {
 	}
 	if _, ok := l.changedSince(h(7), h(2), 10, 10); ok {
 		t.Fatal("answered from a commit that is not an ancestor")
+	}
+}
+
+// Only an immediate UPDATE reads the change log, so a namespace that runs none keeps none.
+func TestChangeLogIsKeptOnlyOnceAnImmediateUpdateRan(t *testing.T) {
+	for name, rt := range immediateRuntimes(t) {
+		t.Run(name, func(t *testing.T) {
+			for n := 0; n < 20; n++ {
+				putJob(t, rt, n, "pending", 0, n)
+			}
+			if n := len(rt.changes.order); n != 0 {
+				t.Fatalf("%d commits recorded before any immediate UPDATE", n)
+			}
+			upd := parseImmediate(t, immediateClaimSQL)
+			if _, err := rt.ExecImmediateUpdate(upd, sql.QueryContext{NamespaceID: rt.Runtime.DefaultNamespace, Schema: rt.Schema()}, auth.Principal{}, "s", nil); err != nil {
+				t.Fatal(err)
+			}
+			from, err := rt.Runtime.DAG.Head()
+			if err != nil {
+				t.Fatal(err)
+			}
+			putJob(t, rt, 50, "pending", 0, 1)
+			to, err := rt.Runtime.DAG.Head()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ids, ok := rt.changes.changedSince(from, to, 10, 10); !ok || len(ids) != 1 || ids[0] != immediateJobID(50) {
+				t.Fatalf("after an immediate UPDATE: changed %v, ok=%v", ids, ok)
+			}
+		})
 	}
 }
