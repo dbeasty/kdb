@@ -1,6 +1,8 @@
 package embed
 
 import (
+	"fmt"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -88,8 +90,46 @@ func NewPersistingCommitDAGWithAsyncInterval(
 	d := &PersistingCommitDAG{delegate: delegate, writer: writer}
 	if writer != nil && durability != storage.DurabilityMemoryOnly {
 		d.log = newCommitLogWriter(writer, durability, asyncFlushInterval)
+		delegate.TrackLogQueue(d.settleLog)
 	}
 	return d
+}
+
+// maxQueueWait bounds how long settleLog waits for a published commit to be queued. A writer
+// queues its commit straight after appending it, so this only runs out when it never will.
+var maxQueueWait = 5 * time.Second // a var for tests
+
+// settleLog is dag.SettleLog for this namespace: it returns once every commit now in the graph is
+// durable in the log - synced, whatever the durability mode, since what relies on it is synced.
+//
+// An error means the log cannot be made to hold them: it has failed (and is fenced, see
+// commitLogWriter.Enqueue), or main's head was published and never queued. A commit that was never
+// queued and is no longer the head is not waited for past the bound: its descendants are in the
+// log without it, which no amount of waiting changes.
+func (d *PersistingCommitDAG) settleLog() error {
+	waiting := d.delegate.AwaitingLog()
+	closed := d.log.isClosed()
+	pause := 50 * time.Microsecond
+	for deadline := time.Now().Add(maxQueueWait); !closed && time.Now().Before(deadline); {
+		waiting = slices.DeleteFunc(waiting, func(h codec.Hash) bool { return !d.delegate.IsAwaitingLog(h) })
+		if len(waiting) == 0 || d.log.latched() != nil {
+			break
+		}
+		time.Sleep(pause)
+		pause = min(2*pause, 10*time.Millisecond)
+		closed = d.log.isClosed()
+	}
+	if err := d.log.Sync(); err != nil {
+		return err
+	}
+	head, err := d.delegate.Head()
+	if err != nil {
+		return err
+	}
+	if slices.Contains(waiting, head) && d.delegate.IsAwaitingLog(head) {
+		return fmt.Errorf("commit %s, the head, was never queued for the delta log", head.Hex())
+	}
+	return nil
 }
 
 func (d *PersistingCommitDAG) GetCommit(hash codec.Hash) (document.Commit, bool) {
@@ -182,6 +222,7 @@ func (d *PersistingCommitDAG) PersistAsync(c document.Commit) (wait func() error
 	if err != nil {
 		return nil, err
 	}
+	d.delegate.NoteQueuedForLog(c.Hash)
 	return d.afterDurable(c, chainOnBarrier(wait, d.barrier.Load(), d.log.durability == storage.DurabilitySync)), nil
 }
 
@@ -257,6 +298,7 @@ func (d *PersistingCommitDAG) persistPart(c document.Commit, g *TxnGroup) (wait 
 	if err != nil {
 		return nil, nil, err
 	}
+	d.delegate.NoteQueuedForLog(c.Hash)
 	d.barrier.Store(g)
 	return wait, predecessor, nil
 }
