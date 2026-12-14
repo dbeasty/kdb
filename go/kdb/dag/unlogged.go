@@ -83,6 +83,7 @@ func (d *InMemoryCommitDag) markUnloggedLocked(h codec.Hash) {
 		d.unlogged = make(map[codec.Hash]struct{})
 	}
 	d.unlogged[h] = struct{}{}
+	d.NoteQueuedForLog(h) // a checkpoint leaves an unlogged commit out, so there is nothing to await
 }
 
 // MarkUnlogged puts a commit's mark back - for a caller whose attempt to log it failed after
@@ -106,6 +107,8 @@ func (d *InMemoryCommitDag) MarkLogged(h codec.Hash) {
 		return
 	}
 	delete(d.unlogged, h)
+	// Described by checkpoints from here on, and not queued yet.
+	d.markAwaitingLogLocked(h)
 	// Its operations can be loaded back from the log from now on: they join the budget.
 	if c, ok := d.commitLocked(h); ok && !d.opsEvictedFor(h) {
 		d.trackOpsLocked(c)

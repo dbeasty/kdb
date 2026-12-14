@@ -268,7 +268,7 @@ func saveCheckpointThrough(
 	// really is, and the next open rebuilds that - see dag.CheckpointSnapshotLogged. Under
 	// history=full with graph segments attached, the checkpoint names the segments instead of
 	// carrying their commits - see dag.CheckpointSnapshotWithGraph, which refuses the same way.
-	state, graphRefs, graphHidden, err := d.CheckpointSnapshotWithGraph(commitRetentionFilter(eng))
+	state, graphRefs, graphHidden, liveTree, err := snapshotWithTree(d, eng)
 	if err != nil {
 		return err
 	}
@@ -311,9 +311,14 @@ func saveCheckpointThrough(
 			return err
 		}
 	}
-	liveTree := eng.LiveTree()
 	if d.HasProvisional() || d.ProvisionalGeneration() != provisionalGen {
 		return ErrCheckpointDeferred
+	}
+	// The graph shows a commit before the log holds it. Written now, and followed by a kill before
+	// the frame is, this checkpoint would reopen on documents that exist nowhere, in place of the
+	// acknowledged versions they replaced - so what it describes is made durable first.
+	if err := d.SettleLog(); err != nil {
+		return fmt.Errorf("the delta log does not hold everything the checkpoint would describe: %w", err)
 	}
 	rememberCheckpointFingerprints(r, segments)
 	if err := writeCheckpoint(shim, namespaceCheckpoint{
@@ -337,11 +342,55 @@ func saveCheckpointThrough(
 	return nil
 }
 
-// ErrCheckpointDeferred means a checkpoint was not written because a cross-namespace transaction
-// touching the namespace was still being decided. Nothing is wrong; the next maintenance pass
-// writes it. A pass that meant to reclaim segments behind the checkpoint reclaims nothing this
-// time, since the checkpoint it would stand on does not exist yet.
-var ErrCheckpointDeferred = errors.New("kdb: checkpoint deferred: a cross-namespace transaction is still being decided")
+// snapshotWithTree is the commit graph and the document tree of its main head, as one state.
+//
+// The two are published one after the other, the tree first, so the live tree read beside the
+// graph can already hold the next commit's documents. A checkpoint of that pair describes versions
+// that commit's log record may never be written for. The head's own tree is used instead; it was
+// live a moment ago, and when the engine has let go of it already, another look finds the two
+// level.
+func snapshotWithTree(d *dag.InMemoryCommitDag, eng *engine.ServerEngine) (
+	dag.CheckpointState, []dag.GraphSegmentRef, []codec.Hash, document.DocumentTree, error,
+) {
+	const attempts = 8
+	var none dag.CheckpointState
+	for i := 0; ; i++ {
+		state, refs, hidden, err := d.CheckpointSnapshotWithGraph(commitRetentionFilter(eng))
+		if err != nil {
+			return none, nil, nil, document.DocumentTree{}, err
+		}
+		want, known := headTreeHash(d, state)
+		if !known {
+			return state, refs, hidden, eng.LiveTree(), nil
+		}
+		if tree, ok := eng.CachedTree(want); ok {
+			return state, refs, hidden, tree, nil
+		}
+		if i == attempts-1 {
+			return none, nil, nil, document.DocumentTree{}, ErrCheckpointDeferred
+		}
+		time.Sleep(time.Millisecond << i)
+	}
+}
+
+// headTreeHash is the document tree main's head names in state, if it has one.
+func headTreeHash(d *dag.InMemoryCommitDag, state dag.CheckpointState) (codec.Hash, bool) {
+	for _, b := range state.Branches {
+		if b.Name != "main" {
+			continue
+		}
+		c, err := d.GetCommitOrThrow(b.HeadHash)
+		return c.DocumentTreeHash, err == nil
+	}
+	return codec.Hash{}, false
+}
+
+// ErrCheckpointDeferred means a checkpoint was not written because the namespace was in the middle
+// of a write: a cross-namespace transaction touching it was still being decided, or commits kept
+// moving the head while it was being read. Nothing is wrong; the next maintenance pass writes it.
+// A pass that meant to reclaim segments behind the checkpoint reclaims nothing this time, since
+// the checkpoint it would stand on does not exist yet.
+var ErrCheckpointDeferred = errors.New("kdb: checkpoint deferred: the namespace is in the middle of a write")
 
 // checkpointAfterFullReplay writes a checkpoint immediately after an open
 // that had to read the whole log.

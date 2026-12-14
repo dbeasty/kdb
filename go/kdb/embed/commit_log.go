@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sync"
 	"time"
 
@@ -95,6 +96,8 @@ type logRequest struct {
 	// force asks for this record to be flushed before it is acknowledged even under
 	// DurabilityAsync - see EnqueueDurableAsync.
 	force bool
+	// barrier marks a request with no record: only the flush is wanted. See Sync.
+	barrier bool
 }
 
 func newCommitLogWriter(w storage.DeltaSegmentWriter, durability storage.Durability, asyncFlushInterval time.Duration) *commitLogWriter {
@@ -187,6 +190,34 @@ func (c *commitLogWriter) EnqueueDurableAsync(rec storage.DeltaRecord, treeHash 
 	c.reqs <- req
 	c.sendMu.RUnlock()
 	return func() error { return <-req.ack }, nil
+}
+
+// Sync returns once every record queued before it is on disk, whatever the durability mode, or with
+// the log's failure. On a closed log it waits for the drain Close started: everything that was
+// queued is then written, or the failure says it was not.
+func (c *commitLogWriter) Sync() error {
+	if err := c.latched(); err != nil {
+		return err
+	}
+	req := &logRequest{ack: make(chan error, 1), force: true, barrier: true}
+	c.sendMu.RLock()
+	if c.isClosed() {
+		c.sendMu.RUnlock()
+		<-c.done
+		return c.latched()
+	}
+	c.reqs <- req
+	c.sendMu.RUnlock()
+	return <-req.ack
+}
+
+func (c *commitLogWriter) isClosed() bool {
+	select {
+	case <-c.closed:
+		return true
+	default:
+		return false
+	}
 }
 
 // fence latches err as this log's failure, so every later append is refused with it. Used when a
@@ -361,6 +392,12 @@ func currentSequence(w storage.DeltaSegmentWriter) int64 {
 
 // appendBatch writes each record to the segment without flushing.
 func (c *commitLogWriter) appendBatch(batch []*logRequest) error {
+	if slices.ContainsFunc(batch, func(r *logRequest) bool { return r.barrier }) {
+		batch = slices.DeleteFunc(slices.Clone(batch), func(r *logRequest) bool { return r.barrier })
+		if len(batch) == 0 {
+			return nil
+		}
+	}
 	// Rotate here, before the sequence is read, and never once the loop
 	// below has started: every record in this batch is reported at the one
 	// sequence read on the next line, so a rotation partway through would

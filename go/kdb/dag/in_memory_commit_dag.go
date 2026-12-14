@@ -208,6 +208,13 @@ type InMemoryCommitDag struct {
 	// unlogged holds commits received from a peer that are not in the delta log - see
 	// unlogged.go. Lazily created.
 	unlogged map[codec.Hash]struct{}
+
+	// awaitingLog holds commits published here and not yet queued on the delta log, when there is
+	// one (settleLog, guarded by mu) - see awaiting_log.go. awaitingMu is taken after mu, never
+	// before, and alone by the writer that queues a commit.
+	settleLog   func() error
+	awaitingMu  sync.Mutex
+	awaitingLog map[codec.Hash]struct{}
 }
 
 // publishHeadLocked recomputes the head snapshot from the maps and publishes it. Must be
@@ -1100,6 +1107,7 @@ func (d *InMemoryCommitDag) appendCommitLocked(
 	if err := d.putCommitLocked(commit, true, false); err != nil {
 		return document.Commit{}, err
 	}
+	d.markAwaitingLogLocked(commit.Hash)
 	d.retainPayload(commit.Hash, payload)
 	b, ok := d.branches[branchToAdvance]
 	if !ok {
