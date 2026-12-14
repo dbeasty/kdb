@@ -103,6 +103,7 @@ func (s *KdbServerRuntime) ExecImmediateUpdate(upd sql.UpdateStatement, qctx sql
 		}
 	}
 	if narrow {
+		s.changesWanted.Store(true)
 		// Any recent head is a correct place to find candidates - the gate re-checks whatever
 		// changed after it - so when an index walk could not serve the head read, because claims
 		// committed in between and the index no longer serves that commit exactly, the search is

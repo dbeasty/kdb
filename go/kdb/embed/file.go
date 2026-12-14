@@ -480,7 +480,8 @@ func (h *Host) openNamespace(
 	// yet consider open.
 	var budget storage.BudgetParticipant
 	if eng != nil {
-		budget = namespaceBudget{eng: eng, dag: d, pinnedOps: opts.Storage.CommitOpsBytes > 0}
+		budget = namespaceBudget{eng: eng, dag: d, pinnedOps: opts.Storage.CommitOpsBytes > 0,
+			pinnedGraph: opts.Storage.Graph.RebuildCommits > 0}
 	}
 	if eng != nil && !opts.ReadOnly && !opts.Storage.DisableBackgroundCompaction {
 		bgCompaction = startBackgroundCompaction(eng, namespaceID)

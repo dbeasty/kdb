@@ -850,3 +850,34 @@ func TestGraphCheckpointHidesUnloggedSegmentCommits(t *testing.T) {
 		t.Fatal("the checkpoint names the segment holding an unlogged commit without hiding it")
 	}
 }
+
+// A namespace given a small share holds fewer commits in memory than GraphSettings allows, never
+// more, and answers the same.
+func TestResidentCommitLimitLowersTheFlushThreshold(t *testing.T) {
+	d, _ := lsmDag(t, 5000, 0)
+	d.StartGraphAutoFlush()
+	d.SetResidentCommitLimit(100)
+	head, err := d.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, all := chain(t, d, head, 3000, 1)
+	d.graphWork.Wait()
+	d.mu.Lock()
+	resident, segs := d.nodes.residentLen(), len(d.nodes.segs)
+	d.mu.Unlock()
+	if segs == 0 || resident >= 1000 {
+		t.Fatalf("%d commits resident, %d segments, with a limit of 100", resident, segs)
+	}
+	for _, h := range all {
+		if _, ok := d.GetCommit(h); !ok {
+			t.Fatalf("commit %s is gone", h.Hex())
+		}
+	}
+	d.SetResidentCommitLimit(1 << 30)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if got := d.residentCommitLimitLocked(); got != 5000 {
+		t.Fatalf("limit %d, want RebuildCommits (5000)", got)
+	}
+}

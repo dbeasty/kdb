@@ -19,6 +19,7 @@ import (
 func TestChangeLogCoversTheTreeDiff(t *testing.T) {
 	for name, rt := range immediateRuntimes(t) {
 		t.Run(name, func(t *testing.T) {
+			rt.changesWanted.Store(true)
 			ns := rt.Runtime.DefaultNamespace
 			r := rand.New(rand.NewSource(3))
 			var heads []codec.Hash

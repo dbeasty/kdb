@@ -192,6 +192,7 @@ type InMemoryCommitDag struct {
 	graphFlushing   bool
 	graphMerging    bool
 	graphFlushFloor int       // the resident commits the last flush left behind
+	graphLimit      int       // SetResidentCommitLimit; 0 when nothing has set one
 	graphRetryAt    time.Time // after a failed background write, not before this
 	graphStop       atomic.Bool
 	graphWork       sync.WaitGroup
