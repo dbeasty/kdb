@@ -56,7 +56,10 @@ func (l *changeLog) record(c document.Commit) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.byCommit == nil {
-		l.byCommit = make(map[codec.Hash]changeEntry, changeLogCommits)
+		// Not sized for changeLogCommits up front: that is about 780 KB, and every namespace that
+		// commits once holds a log. A process with a small namespace per tenant or per game paid
+		// it for each one, for entries almost none of them ever had.
+		l.byCommit = make(map[codec.Hash]changeEntry)
 	}
 	if _, seen := l.byCommit[c.Hash]; seen {
 		return
